@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import os
 import re
 import shutil
@@ -244,7 +245,7 @@ class HostedRunSupervisor:
         *,
         work_root: str | Path,
         profiles: Mapping[str, str | Path | Mapping[str, Any]],
-        instance_id: str = "hosted-supervisor",
+        instance_id: str | None = None,
         max_loaded_runs: int = 32,
         lease_ttl_seconds: int = 60,
         snapshot_interval_ticks: int = 5,
@@ -268,7 +269,12 @@ class HostedRunSupervisor:
             raise ValueError("snapshot retention requires filesystem artifacts and at least two copies")
         if not (1 <= int(shutdown_grace_seconds) <= 3600):
             raise ValueError("shutdown_grace_seconds must be between 1 and 3600")
-        if not instance_id.strip() or len(instance_id) > 200:
+        resolved_instance_id = (
+            f"hosted-supervisor-{uuid4().hex[:12]}"
+            if instance_id is None
+            else str(instance_id)
+        )
+        if not resolved_instance_id.strip() or len(resolved_instance_id) > 200:
             raise ValueError("instance_id must be 1 to 200 characters")
         if not profiles:
             raise ValueError("at least one hosted profile must be allowlisted")
@@ -299,7 +305,7 @@ class HostedRunSupervisor:
         self.snapshot_keep_last = snapshot_keep_last
         self.streaming_backup = streaming_backup
         self.profiles = normalized_profiles
-        self.instance_id = instance_id.strip()
+        self.instance_id = resolved_instance_id.strip()
         self.max_loaded_runs = max_loaded_runs
         self.lease_ttl_seconds = int(lease_ttl_seconds)
         self.snapshot_interval_ticks = int(snapshot_interval_ticks)
@@ -700,6 +706,18 @@ class HostedRunSupervisor:
                 world.checkpoint_every = 0
             if opened_run_id != world_run_id:
                 raise HostedRunError("resumed simulator run key changed unexpectedly")
+            recorded_schema = int(_record_value(record, "schema_version", SCHEMA_VERSION))
+            update_schema = getattr(self.catalog, "update_run_schema_version", None)
+            if recorded_schema < SCHEMA_VERSION and callable(update_schema):
+                schema_synced = await asyncio.to_thread(
+                    update_schema,
+                    tenant,
+                    public_id,
+                    lease_token=lease_token,
+                    schema_version=SCHEMA_VERSION,
+                )
+                if not schema_synced:
+                    raise WriterLeaseLost(f"writer lease lost while updating schema for run {public_id}")
             await asyncio.to_thread(
                 self._reconcile_external_connections, world, tenant, public_id
             )
@@ -919,14 +937,22 @@ class HostedRunSupervisor:
                 await self._record_snapshot_failure(handle)
                 raise
             try:
+                pointer_kwargs: dict[str, Any] = {
+                    "lease_token": handle.lease_token,
+                    "object_key": metadata.key,
+                    "sha256": metadata.sha256,
+                    "size_bytes": metadata.size_bytes,
+                }
+                params = inspect.signature(self.catalog.update_snapshot_pointer).parameters
+                if "schema_version" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    pointer_kwargs["schema_version"] = SCHEMA_VERSION
                 updated = await asyncio.to_thread(
                     self.catalog.update_snapshot_pointer,
                     handle.tenant_id,
                     handle.public_run_id,
-                    lease_token=handle.lease_token,
-                    object_key=metadata.key,
-                    sha256=metadata.sha256,
-                    size_bytes=metadata.size_bytes,
+                    **pointer_kwargs,
                 )
             except asyncio.CancelledError:
                 raise

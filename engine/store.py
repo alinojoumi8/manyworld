@@ -87,8 +87,11 @@ class ReadOnlyReplaySnapshot:
         self.conn: sqlite3.Connection | None = None
         self._closed = False
 
+        temp_dir = os.environ.get("AGENT_ECONOMY_TEMP_DIR") or None
+        if temp_dir:
+            Path(temp_dir).mkdir(parents=True, exist_ok=True)
         descriptor, temporary_name = tempfile.mkstemp(
-            prefix="agent-economy-replay-", suffix=".sqlite3")
+            prefix="agent-economy-replay-", suffix=".sqlite3", dir=temp_dir)
         os.close(descriptor)
         self.path = Path(temporary_name)
         source: sqlite3.Connection | None = None
@@ -166,6 +169,8 @@ class Store:
         self.read_only = bool(read_only)
         self.compress_payloads = False
         self._closed = False
+        self._event_phase_override: Optional[str] = None
+        self._savepoint_depth = 0
         if existing_only:
             if read_only:
                 raise ValueError("existing_only and read_only are mutually exclusive")
@@ -255,6 +260,10 @@ class Store:
             f"UPDATE {_quote_identifier(table)} SET {assigns} WHERE id=?", params)
 
     def commit(self) -> None:
+        if getattr(self, "_savepoint_depth", 0) > 0:
+            # Never shatter an enclosing SQLite SAVEPOINT from nested helpers;
+            # the outermost savepoint commits atomically on RELEASE.
+            return
         self.conn.commit()
 
     @contextmanager
@@ -263,13 +272,16 @@ class Store:
         if not safe:
             raise ValueError("savepoint name must contain an alphanumeric character")
         self.conn.execute(f"SAVEPOINT {safe}")
+        self._savepoint_depth = getattr(self, "_savepoint_depth", 0) + 1
         try:
             yield
         except BaseException:
+            self._savepoint_depth = max(0, self._savepoint_depth - 1)
             self.conn.execute(f"ROLLBACK TO {safe}")
             self.conn.execute(f"RELEASE {safe}")
             raise
         else:
+            self._savepoint_depth = max(0, self._savepoint_depth - 1)
             self.conn.execute(f"RELEASE {safe}")
 
     def close(self) -> None:
@@ -326,11 +338,28 @@ class Store:
             "SELECT next_phase FROM run_meta WHERE id=1", default="NIGHT_CLOSE"))
 
     # ── events: the append-only spine ────────────────────────────────────────
+    @contextmanager
+    def event_phase_override(self, phase: Optional[str]):
+        """Temporarily rewrite default NIGHT_CLOSE event phases at INSERT time.
+
+        Keeps the ``events`` table strictly append-only when action-triggered
+        hooks (such as Semantics-20 estate receipts) invoke helpers whose
+        default phase is ``NIGHT_CLOSE``.
+        """
+        previous = getattr(self, "_event_phase_override", None)
+        self._event_phase_override = phase
+        try:
+            yield
+        finally:
+            self._event_phase_override = previous
+
     def log_event(self, tick: int, kind: str, payload: dict | None = None, *,
                   phase: str | None = None, subject_type: str | None = None,
                   subject_id: int | None = None, importance: float = 1.0) -> int:
+        override = getattr(self, "_event_phase_override", None)
+        effective_phase = override if (override is not None and phase == "NIGHT_CLOSE") else phase
         return self.insert(
-            "events", tick=tick, phase=phase, kind=kind,
+            "events", tick=tick, phase=effective_phase, kind=kind,
             subject_type=subject_type, subject_id=subject_id, importance=importance,
             payload_json=json.dumps(payload or {}), created_at=_utcnow(),
         )

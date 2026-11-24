@@ -9,6 +9,7 @@ overspend is realistic behaviour), never a crash.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import logging
 
@@ -397,7 +398,13 @@ class ActionExecutor:
                     purchase_audit.record_purchase(
                         proposal_id, tick, actor_id, int(action.get("firm_id", 0)),
                         int(action.get("qty", 0)), self.e.firms)
-                result = handler(tick, actor_id, action, phase)
+                phase_scope = (
+                    self.store.event_phase_override(phase)
+                    if self.engine_semantics_version >= 20
+                    else nullcontext()
+                )
+                with phase_scope:
+                    result = handler(tick, actor_id, action, phase)
                 if purchase_audit is not None:
                     purchase_audit.complete_purchase(proposal_id, result)
                 # Only the new construction contract has durable accepted receipts.
@@ -411,12 +418,6 @@ class ActionExecutor:
                         and not idempotent_retry):
                     self.e.cognition.record_accepted_action(
                         tick, actor_id, atype, proposal_id=proposal_id)
-                if self.engine_semantics_version >= 20 and result.get("ok"):
-                    # Estate receipts can settle claims and replace stewards
-                    # inside this action. Their nightly defaults must describe
-                    # the triggering action's phase before causal edges bind.
-                    self.store.execute("UPDATE events SET phase=? WHERE id>? AND phase='NIGHT_CLOSE'",
-                                       (phase, last_event_id))
                 if self.engine_semantics_version >= 8 and result.get("ok") and not idempotent_retry:
                     events = self.store.query(
                         "SELECT id FROM events WHERE id>? ORDER BY id", (last_event_id,))

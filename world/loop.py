@@ -141,39 +141,40 @@ class World:
             operational_log(logger, logging.DEBUG, "world.initialize.skipped",
                             run_id=self.gateway.run_id, tick=self.store.tick)
             return
-        # Fresh R21 runs ingest verified supports before genesis. Replays remove
-        # the mutable manifest path and restore these rows from the source DB.
-        if self.config.get("dataset_manifest"):
-            from research.datasets import ingest_manifest
-            ingest_manifest(self.store, self.config["dataset_manifest"])
-        from research.r21 import R21Calibration
-        calibration = R21Calibration(
-            self.store, self.config, int(self.config.get("seed", 42)))
-        Genesis(
-            self.economy, self.config, self.persona_prng,
-            calibration=calibration).build()
-        if self.config.get("behavioral_fixture", {}).get("enabled"):
-            from world.behavioral_fixture import BehavioralFixtureSeeder
-            BehavioralFixtureSeeder(self.economy, self.config).seed()
-        if self.config.get("spec_closure_fixture", {}).get("enabled"):
-            from world.spec_closure_fixture import SpecClosureFixtureSeeder
-            SpecClosureFixtureSeeder(self.economy, self.config).seed()
-        from engine.personal_names import assign_personal_names
-        assign_personal_names(self.store, self.config, 0)
-        self.economy.frontier.run_nightly(0)
-        self.economy.cognition.seed_world(0)
-        self.shocks.load_from_config()
-        if self.population_scenario is not None:
-            self.population_scenario.declare()
-        ok, diag = self.economy.ledger.reconcile()
-        if not ok:
-            raise ReconciliationError(f"genesis does not reconcile: {diag}")
-        self.metrics.snapshot(0)
-        self.store.set_meta(status="paused", tick=0)
-        if self.engine_semantics_version >= 7:
-            # Genesis consumes the persona stream. Persist it immediately so a
-            # resume before tick 1 cannot reset arrival identities.
-            self._save_prng_state()
+        with self.store.savepoint("world_initialize"):
+            # Fresh R21 runs ingest verified supports before genesis. Replays remove
+            # the mutable manifest path and restore these rows from the source DB.
+            if self.config.get("dataset_manifest"):
+                from research.datasets import ingest_manifest
+                ingest_manifest(self.store, self.config["dataset_manifest"])
+            from research.r21 import R21Calibration
+            calibration = R21Calibration(
+                self.store, self.config, int(self.config.get("seed", 42)))
+            Genesis(
+                self.economy, self.config, self.persona_prng,
+                calibration=calibration).build()
+            if self.config.get("behavioral_fixture", {}).get("enabled"):
+                from world.behavioral_fixture import BehavioralFixtureSeeder
+                BehavioralFixtureSeeder(self.economy, self.config).seed()
+            if self.config.get("spec_closure_fixture", {}).get("enabled"):
+                from world.spec_closure_fixture import SpecClosureFixtureSeeder
+                SpecClosureFixtureSeeder(self.economy, self.config).seed()
+            from engine.personal_names import assign_personal_names
+            assign_personal_names(self.store, self.config, 0)
+            self.economy.frontier.run_nightly(0)
+            self.economy.cognition.seed_world(0)
+            self.shocks.load_from_config()
+            if self.population_scenario is not None:
+                self.population_scenario.declare()
+            ok, diag = self.economy.ledger.reconcile()
+            if not ok:
+                raise ReconciliationError(f"genesis does not reconcile: {diag}")
+            self.metrics.snapshot(0)
+            self.store.set_meta(status="paused", tick=0)
+            if self.engine_semantics_version >= 7:
+                # Genesis consumes the persona stream. Persist it immediately so a
+                # resume before tick 1 cannot reset arrival identities.
+                self._save_prng_state()
         self.store.commit()
         operational_log(logger, logging.INFO, "world.initialized",
                         run_id=self.gateway.run_id, seed=self.config.get("seed", 42),

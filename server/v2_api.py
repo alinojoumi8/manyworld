@@ -380,6 +380,14 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         definition = table_and_fields.get(kind)
         if definition is None:
             raise HTTPException(status_code=404, detail="entity not found")
+        if as_of_tick != store.tick:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"historical entity detail for '{kind}' at tick {as_of_tick} is "
+                    f"unavailable from mutable live tables (current tick is {store.tick})"
+                ),
+            )
         row = store.query_one(
             f"SELECT {definition[1]} FROM {definition[0]} WHERE id=?", (int(object_id),))
         if row is None:
@@ -1099,18 +1107,31 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
 
     @router.post("/god/action")
     async def god_action(body: GodActionBody):
-        controller._require_mutable("God-mode action")
-        if controller.is_running():
-            raise HTTPException(status_code=409, detail="pause the run before injecting an action")
-        if body.expected_tick != store.tick:
-            raise HTTPException(status_code=409, detail=f"tick advanced to {store.tick}")
-        action = dict(body.action)
-        if body.rationale_summary:
-            action["rationale_summary"] = body.rationale_summary[:500]
-        result = ActionExecutor(world.economy).execute_action(
-            store.tick, body.actor_id, action, phase="GOD_MODE")
-        store.commit()
-        return {"tick": store.tick, "result": result}
+        async with controller._control_lock:
+            controller._require_mutable("God-mode action")
+            if controller.is_running():
+                raise HTTPException(status_code=409, detail="pause the run before injecting an action")
+            if body.expected_tick != store.tick:
+                raise HTTPException(status_code=409, detail=f"tick advanced to {store.tick}")
+            action = dict(body.action)
+            if body.rationale_summary:
+                action["rationale_summary"] = body.rationale_summary[:500]
+            executor = (
+                getattr(getattr(world, "runtime", None), "executor", None)
+                or ActionExecutor(world.economy)
+            )
+            try:
+                with store.savepoint("god_mode_action"):
+                    result = executor.execute_action(
+                        store.tick, body.actor_id, action, phase="GOD_MODE")
+                    ok, diag = world.economy.ledger.reconcile()
+                    if not ok:
+                        raise RuntimeError(f"god-mode action failed reconciliation: {diag}")
+            except RuntimeError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from None
+            store.commit()
+            controller.projection_cache.clear()
+            return {"tick": store.tick, "result": result}
 
     @router.post("/god/fork")
     async def god_fork(body: ForkBody):

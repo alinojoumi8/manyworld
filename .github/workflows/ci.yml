@@ -135,6 +135,11 @@ jobs:
         run: python -m pip install --require-hashes -r requirements.lock
       - name: Validate dependency environment
         run: python -m pip check
+      - name: Audit locked Python dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/audit-venv"
+          "$RUNNER_TEMP/audit-venv/bin/pip" install -q pip-audit
+          "$RUNNER_TEMP/audit-venv/bin/pip-audit" -r requirements.lock
       - name: Compile Python sources
         run: python -m compileall -q agents engine hosted llm oracle reports server world run.py
       - name: Verify supported in-process TestClient transport
@@ -143,6 +148,7 @@ jobs:
         run: >
           python -m pytest -q
           tests/test_documentation.py
+          tests/test_dependency_lock.py
           tests/test_run_id_containment.py
           tests/test_hosted_deployment.py
           tests/test_review_server_core.py

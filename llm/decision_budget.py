@@ -2,6 +2,7 @@
 from pathlib import Path
 import math
 
+from engine.store import load_json
 from llm.completion_guard import BudgetExceeded
 from llm.decisions import DECISIONS_CONTRACT, decision_hash
 from research.provider_budget import (
@@ -58,9 +59,18 @@ def open_run_budget(store, config, pricing):
         if not witness.is_file() or witness.read_text(encoding="utf-8") != encoded:
             raise BudgetExceeded("typed budget binding is missing or changed")
         return ProviderBudget(path, contract, scope="run", binding_key="typed")
-    if witness.exists() or store.scalar(
-            "SELECT COUNT(*) FROM llm_calls WHERE provider NOT IN ('scripted','mock') "
-            "AND json_extract(request_json,'$.contract')=?", (DECISIONS_CONTRACT,)):
+    def _has_recorded_typed_call() -> bool:
+        # Read request_json through Store so payload_row_factory transparently
+        # unpacks compressed BLOB bodies instead of failing SQL json_extract.
+        for row in store.query(
+                "SELECT request_json FROM llm_calls "
+                "WHERE provider NOT IN ('scripted','mock')"):
+            parsed = load_json(row["request_json"], None)
+            if isinstance(parsed, dict) and parsed.get("contract") == DECISIONS_CONTRACT:
+                return True
+        return False
+
+    if witness.exists() or _has_recorded_typed_call():
         raise BudgetExceeded("original typed budget ledger is missing; refusing a new allowance")
     with witness.open("x", encoding="utf-8") as stream:
         stream.write(encoded)

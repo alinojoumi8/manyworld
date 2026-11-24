@@ -44,6 +44,8 @@ from server.request_limits import (
     LoginRateLimitMiddleware,
     OAuthRegistrationLimitMiddleware,
     RequestBodyLimitMiddleware,
+    client_ip_from_scope,
+    parse_trusted_proxies,
     same_origin,
 )
 from hosted.security import (
@@ -684,6 +686,8 @@ def create_hosted_app(
     metrics_registry: CollectorRegistry | None = None,
     readiness_timeout_seconds: float = DEFAULT_READINESS_TIMEOUT_SECONDS,
     lifespan: Any = None,
+    public_base_url: str | None = None,
+    trusted_proxies: Any = (),
 ) -> FastAPI:
     """Build the authenticated R22 hosted API from injected service boundaries."""
 
@@ -691,6 +695,18 @@ def create_hosted_app(
         raise ValueError("catalog, auth, and supervisor are required")
     if not (0.01 <= float(readiness_timeout_seconds) <= 30.0):
         raise ValueError("readiness_timeout_seconds must be between 0.01 and 30")
+    configured_public_base = (
+        str(public_base_url).strip().rstrip("/")
+        if public_base_url is not None and str(public_base_url).strip()
+        else None
+    )
+    trusted_proxy_networks = parse_trusted_proxies(trusted_proxies)
+
+    def _public_base_url(request: Request) -> str:
+        if configured_public_base is not None:
+            return configured_public_base
+        return str(request.base_url).rstrip("/")
+
     registry = metrics_registry or CollectorRegistry(auto_describe=True)
     metrics = _HostedMetrics(registry)
     checks = dict(readiness_checks or {})
@@ -712,8 +728,14 @@ def create_hosted_app(
     )
     app.state.readiness_tasks = {}
     app.add_middleware(_RequestBodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
-    app.add_middleware(OAuthRegistrationLimitMiddleware)
-    app.add_middleware(LoginRateLimitMiddleware)
+    app.add_middleware(
+        OAuthRegistrationLimitMiddleware,
+        trusted_proxies=trusted_proxy_networks,
+    )
+    app.add_middleware(
+        LoginRateLimitMiddleware,
+        trusted_proxies=trusted_proxy_networks,
+    )
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(_request: Request, _exc: RequestValidationError) -> JSONResponse:
@@ -1033,7 +1055,7 @@ def create_hosted_app(
     @app.post("/auth/login")
     async def login(body: LoginBody, request: Request) -> Response:
         _reject_cross_site_session_start(request)
-        client_host = request.client.host if request.client else "unknown"
+        client_host = client_ip_from_scope(request.scope, trusted_proxy_networks)
         try:
             credentials = await _invoke(
                 auth.login,
@@ -1244,7 +1266,10 @@ def create_hosted_app(
         for record in records:
             public = _public_external_agent(record)
             try:
-                handle = await run_handle(tenant_id, _uuid_attribute(record, "run_id"))
+                # Only enrich from already-loaded runs; listing connections must
+                # never cold-restore stopped runs or exhaust max_loaded_runs.
+                handle = await run_handle(
+                    tenant_id, _uuid_attribute(record, "run_id"), load=False)
                 local = await _invoke_world(
                     handle.world.runtime.external.connection,
                     str(_uuid_attribute(record, "run_connection_id", "id")),
@@ -1635,12 +1660,40 @@ def create_hosted_app(
             record = await _invoke(catalog.lookup_external_agent_by_id, connection_id)
         except Exception:
             raise _generic_error(503, "service_unavailable") from None
-        if record is None or str(_attribute(record, "status", default="")) == "revoked":
+        if record is None or str(_attribute(record, "status", default="")) in {"revoked", "suspended"}:
             raise HTTPException(
                 status_code=401, detail={"code": "invalid_token"},
                 headers={"WWW-Authenticate": "Bearer"})
-        handle = await run_handle(
-            _uuid_attribute(record, "tenant_id"), _uuid_attribute(record, "run_id"))
+        record_tenant = _uuid_attribute(record, "tenant_id")
+        record_run = _uuid_attribute(record, "run_id")
+        authorization = request.headers.get("authorization", "")
+        scheme, _, raw_token = authorization.partition(" ")
+        if scheme.lower() == "bearer" and raw_token.startswith("ae_pat_"):
+            verify_pat = getattr(catalog, "has_active_external_personal_credential", None)
+            if callable(verify_pat):
+                try:
+                    pat_valid = await _invoke(
+                        verify_pat, record_tenant, connection_id,
+                        token_hash=hash_external_credential(raw_token),
+                    )
+                except Exception:
+                    raise _generic_error(503, "service_unavailable") from None
+                if not pat_valid:
+                    base = _public_base_url(request)
+                    raise HTTPException(
+                        status_code=401, detail={"code": "invalid_token"},
+                        headers={
+                            "WWW-Authenticate": (
+                                f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp"'
+                            ),
+                        },
+                    )
+        # Never cold-boot stopped or archived runs on external token traffic.
+        run_record = await tenant_run(record_tenant, record_run)
+        if str(_attribute(run_record, "status", default="")) in {"stopped", "failed", "archived"}:
+            handle = await run_handle(record_tenant, record_run, load=False)
+        else:
+            handle = await run_handle(record_tenant, record_run)
         run_app = getattr(handle, "app", None)
         if run_app is None:
             raise _generic_error(503, "service_unavailable")
@@ -1649,16 +1702,19 @@ def create_hosted_app(
             name: value for name, value in request.headers.items()
             if name.lower() in {"authorization", "accept", "content-type", "mcp-session-id"}
         }
-        transport = httpx.ASGITransport(app=run_app)
+        transport = httpx.ASGITransport(app=_bounded_world_response(run_app))
         try:
-            async with httpx.AsyncClient(
-                transport=transport, base_url="http://run.internal",
-                timeout=httpx.Timeout(65.0),
-            ) as client:
-                upstream = await client.request(
-                    request.method, upstream_path,
-                    params=list(request.query_params.multi_items()),
-                    content=raw, headers=forwarded_headers)
+            async with app.state.world_proxy_slots:
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="http://run.internal",
+                    timeout=httpx.Timeout(65.0),
+                ) as client:
+                    upstream = await client.request(
+                        request.method, upstream_path,
+                        params=list(request.query_params.multi_items()),
+                        content=raw, headers=forwarded_headers)
+        except _ProxyResponseLimitExceeded:
+            raise _generic_error(502, "upstream_response_too_large") from None
         except Exception:
             raise _generic_error(503, "service_unavailable") from None
         if len(upstream.content) > MAX_PROXY_RESPONSE_BYTES:
@@ -1668,7 +1724,7 @@ def create_hosted_app(
             if name in upstream.headers:
                 headers[name] = upstream.headers[name]
         if upstream.status_code == 401:
-            base = str(request.base_url).rstrip("/")
+            base = _public_base_url(request)
             headers["WWW-Authenticate"] = (
                 f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp"')
         return Response(
@@ -1679,7 +1735,7 @@ def create_hosted_app(
     @app.get("/.well-known/oauth-protected-resource")
     @app.get("/.well-known/oauth-protected-resource/mcp")
     async def hosted_protected_resource_metadata(request: Request) -> dict[str, Any]:
-        base = str(request.base_url).rstrip("/")
+        base = _public_base_url(request)
         return {"resource": f"{base}/mcp", "authorization_servers": [base],
                 "scopes_supported": ["world.read", "world.act", "commons.read",
                                      "commons.write", "moderation.act"],
@@ -1687,7 +1743,7 @@ def create_hosted_app(
 
     @app.get("/.well-known/oauth-authorization-server")
     async def hosted_authorization_server_metadata(request: Request) -> dict[str, Any]:
-        base = str(request.base_url).rstrip("/")
+        base = _public_base_url(request)
         return {"issuer": base, "authorization_endpoint": f"{base}/oauth/authorize",
                 "token_endpoint": f"{base}/oauth/token",
                 "revocation_endpoint": f"{base}/oauth/revoke",
@@ -1734,7 +1790,7 @@ def create_hosted_app(
         state: str | None = Query(default=None, max_length=500),
         resource: str = Query(...),
     ) -> Response:
-        base = str(request.base_url).rstrip("/")
+        base = _public_base_url(request)
         if (response_type != "code" or code_challenge_method != "S256"
                 or not 43 <= len(code_challenge) <= 128 or resource != f"{base}/mcp"):
             raise _generic_error(400, "invalid_oauth_request")
@@ -1821,7 +1877,7 @@ def create_hosted_app(
         principal = await authorize(request, tenant_id)
         if principal.role not in {ROLE_AGENT_OWNER, ROLE_ADMIN}:
             raise _generic_error(403, "forbidden")
-        base = str(request.base_url).rstrip("/")
+        base = _public_base_url(request)
         if (fields.get("response_type") != "code"
                 or fields.get("code_challenge_method") != "S256"
                 or fields.get("resource") != f"{base}/mcp"):
@@ -1880,6 +1936,10 @@ def create_hosted_app(
             raise _generic_error(403, "forbidden")
         owner_filter = None if principal.role == ROLE_ADMIN else principal.user_id
         try:
+            registered = await _invoke(catalog.get_external_oauth_client, body.client_id)
+            if registered is None or body.redirect_uri not in set(
+                    _attribute(registered, "redirect_uris", default=()) or ()):
+                raise _generic_error(400, "invalid_client")
             record = await _invoke(
                 catalog.get_external_agent, body.tenant_id, body.connection_id,
                 owner_user_id=owner_filter)
@@ -1915,7 +1975,7 @@ def create_hosted_app(
     @app.post("/oauth/token")
     async def hosted_oauth_token(request: Request) -> Response:
         fields = await oauth_fields(request)
-        expected_resource = f"{str(request.base_url).rstrip('/')}/mcp"
+        expected_resource = f"{_public_base_url(request)}/mcp"
         if str(fields.get("resource", "")) != expected_resource:
             return JSONResponse(
                 status_code=400, content={"error": "invalid_target"},
@@ -1944,7 +2004,7 @@ def create_hosted_app(
         connection_id = (_external_connection_id_from_credential(raw_token)
                          if scheme.lower() == "bearer" else None)
         if connection_id is None:
-            base = str(request.base_url).rstrip("/")
+            base = _public_base_url(request)
             raise HTTPException(
                 status_code=401, detail={"code": "authentication_required"},
                 headers={"WWW-Authenticate":
@@ -1958,7 +2018,7 @@ def create_hosted_app(
         connection_id = (_external_connection_id_from_credential(raw_token)
                          if scheme.lower() == "bearer" else None)
         if connection_id is None:
-            base = str(request.base_url).rstrip("/")
+            base = _public_base_url(request)
             raise HTTPException(
                 status_code=401, detail={"code": "authentication_required"},
                 headers={"WWW-Authenticate":

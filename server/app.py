@@ -649,28 +649,37 @@ def create_app(world: World, *, served_ticks: int | None = None,
 
     @app.post("/api/participant/control")
     async def participant_control(body: ParticipantControlBody):
-        try:
-            return controller.participant.acquire(
-                body.agent_id, body.expected_tick, running=controller.is_running())
-        except ParticipantError as exc:
-            participant_error(exc)
+        async with controller._control_lock:
+            try:
+                result = controller.participant.acquire(
+                    body.agent_id, body.expected_tick, running=controller.is_running())
+                controller.projection_cache.clear()
+                return result
+            except ParticipantError as exc:
+                participant_error(exc)
 
     @app.post("/api/participant/action")
     async def participant_action(body: ParticipantActionBody):
-        try:
-            return controller.participant.queue_action(
-                body.expected_tick, body.action, body.reasoning,
-                running=controller.is_running())
-        except ParticipantError as exc:
-            participant_error(exc)
+        async with controller._control_lock:
+            try:
+                result = controller.participant.queue_action(
+                    body.expected_tick, body.action, body.reasoning,
+                    running=controller.is_running())
+                controller.projection_cache.clear()
+                return result
+            except ParticipantError as exc:
+                participant_error(exc)
 
     @app.post("/api/participant/release")
     async def participant_release(body: ParticipantReleaseBody):
-        try:
-            return controller.participant.release(
-                body.expected_tick, running=controller.is_running())
-        except ParticipantError as exc:
-            participant_error(exc)
+        async with controller._control_lock:
+            try:
+                result = controller.participant.release(
+                    body.expected_tick, running=controller.is_running())
+                controller.projection_cache.clear()
+                return result
+            except ParticipantError as exc:
+                participant_error(exc)
 
     # ── world queries (dashboard panels, PRD R8) ─────────────────────────────
     @app.get("/api/metrics")
@@ -1181,42 +1190,44 @@ def create_app(world: World, *, served_ticks: int | None = None,
 
     @app.post("/api/shocks")
     async def fire_shock(body: ShockBody):
-        controller._require_mutable("shock scheduling")
-        if body.kind not in SHOCK_KINDS:
-            operational_log(logger, logging.WARNING, "shock.rejected",
+        async with controller._control_lock:
+            controller._require_mutable("shock scheduling")
+            if body.kind not in SHOCK_KINDS:
+                operational_log(logger, logging.WARNING, "shock.rejected",
+                                run_id=world.gateway.run_id, tick=store.tick,
+                                kind=body.kind, reason="unknown_kind")
+                return JSONResponse({"error": f"unknown kind {body.kind}"}, status_code=400)
+            if body.trigger_type not in TRIGGER_TYPES:
+                operational_log(logger, logging.WARNING, "shock.rejected",
+                                run_id=world.gateway.run_id, tick=store.tick,
+                                kind=body.kind, trigger_type=body.trigger_type,
+                                reason="unknown_trigger_type")
+                return JSONResponse(
+                    {"error": f"unknown trigger type {body.trigger_type}"}, status_code=400)
+            if body.duration_ticks < 0:
+                operational_log(logger, logging.WARNING, "shock.rejected",
+                                run_id=world.gateway.run_id, tick=store.tick,
+                                kind=body.kind, duration_ticks=body.duration_ticks,
+                                reason="negative_duration")
+                return JSONResponse(
+                    {"error": "duration_ticks must be non-negative"}, status_code=400)
+            trigger = body.trigger or {"tick": store.tick + 1}
+            try:
+                sid = world.shocks.schedule(body.kind, body.trigger_type, trigger,
+                                            duration_ticks=body.duration_ticks, params=body.params,
+                                            label=body.label)
+            except ValueError as exc:
+                operational_log(logger, logging.WARNING, "shock.rejected",
+                                run_id=world.gateway.run_id, tick=store.tick,
+                                kind=body.kind, trigger_type=body.trigger_type,
+                                reason="invalid_fields")
+                return JSONResponse({"error": str(exc)[:300]}, status_code=400)
+            controller.projection_cache.clear()
+            operational_log(logger, logging.INFO, "shock.scheduled",
                             run_id=world.gateway.run_id, tick=store.tick,
-                            kind=body.kind, reason="unknown_kind")
-            return JSONResponse({"error": f"unknown kind {body.kind}"}, status_code=400)
-        if body.trigger_type not in TRIGGER_TYPES:
-            operational_log(logger, logging.WARNING, "shock.rejected",
-                            run_id=world.gateway.run_id, tick=store.tick,
-                            kind=body.kind, trigger_type=body.trigger_type,
-                            reason="unknown_trigger_type")
-            return JSONResponse(
-                {"error": f"unknown trigger type {body.trigger_type}"}, status_code=400)
-        if body.duration_ticks < 0:
-            operational_log(logger, logging.WARNING, "shock.rejected",
-                            run_id=world.gateway.run_id, tick=store.tick,
-                            kind=body.kind, duration_ticks=body.duration_ticks,
-                            reason="negative_duration")
-            return JSONResponse(
-                {"error": "duration_ticks must be non-negative"}, status_code=400)
-        trigger = body.trigger or {"tick": store.tick + 1}
-        try:
-            sid = world.shocks.schedule(body.kind, body.trigger_type, trigger,
-                                        duration_ticks=body.duration_ticks, params=body.params,
-                                        label=body.label)
-        except ValueError as exc:
-            operational_log(logger, logging.WARNING, "shock.rejected",
-                            run_id=world.gateway.run_id, tick=store.tick,
-                            kind=body.kind, trigger_type=body.trigger_type,
-                            reason="invalid_fields")
-            return JSONResponse({"error": str(exc)[:300]}, status_code=400)
-        operational_log(logger, logging.INFO, "shock.scheduled",
-                        run_id=world.gateway.run_id, tick=store.tick,
-                        shock_id=sid, kind=body.kind,
-                        trigger_type=body.trigger_type)
-        return {"shock_id": sid, "scheduled": True}
+                            shock_id=sid, kind=body.kind,
+                            trigger_type=body.trigger_type)
+            return {"shock_id": sid, "scheduled": True}
 
     # ── report (PRD R10) ─────────────────────────────────────────────────────
     @app.post("/api/report")
@@ -1282,9 +1293,18 @@ def create_app(world: World, *, served_ticks: int | None = None,
 
     # ── static dashboard + generated reports ────────────────────────────────
     if not hosted_safe:
+        @app.middleware("http")
+        async def sandbox_generated_reports(request: Request, call_next):
+            response = await call_next(request)
+            if request.url.path == "/reports" or request.url.path.startswith("/reports/"):
+                response.headers["Content-Security-Policy"] = "sandbox"
+                response.headers["X-Content-Type-Options"] = "nosniff"
+            return response
+
         static_dir = Path(__file__).parent / "static"
         if static_dir.exists():
             @app.get("/")
+            @app.get("/observatory", include_in_schema=False)
             @app.get("/runs/{run_id}", include_in_schema=False)
             @app.get("/runs/{run_id}/{workspace_path:path}", include_in_schema=False)
             @app.get("/commons", include_in_schema=False)
