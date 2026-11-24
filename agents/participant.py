@@ -15,10 +15,7 @@ from typing import Any, Optional
 from engine.actions import ActionExecutor
 from engine.store import Store, load_json, open_read_only_connection
 from engine.local_participation import departed_after, is_local
-from engine.commands.registry import POPULATION_MODELS
-from pydantic import ValidationError as CommandModelError
 from .citizen_actions import action_spec, citizen_world_action_types
-from .population_actions import population_action_catalog
 
 
 PARTICIPANT_TYPES = citizen_world_action_types()
@@ -65,7 +62,7 @@ class ParticipantService:
         self.local_currency_action_surfaces = bool(
             config.get("llm", {}).get("local_currency_action_surfaces", False))
         self.engine_semantics_version = int(config.get("engine_semantics_version", 2))
-        self.population = context_builder.e.population if self.engine_semantics_version >= 21 else None
+        self.population = None
         self.enabled = bool(config.get("participant_mode", {}).get("enabled", False))
         if self.enabled and config.get("acceptance"):
             raise ValueError("participant mode cannot be enabled for an acceptance run")
@@ -328,13 +325,8 @@ class ParticipantService:
     def action_catalog(self, agent_id: int) -> list[dict]:
         agent = self.store.query_one("SELECT * FROM agents WHERE id=?", (int(agent_id),))
         if not self._available(agent):
-            if self._controllable(agent):
-                return population_action_catalog(self.population.action_context(int(agent_id), self.store.tick + 1),
-                                                 self.store.tick + 1)
             return []
-        ctx = (self.ctx.build(agent, self.store.tick + 1, retrieve_memories=False, read_only=True)
-               if self.engine_semantics_version >= 21
-               else self.ctx.build(agent, self.store.tick + 1, read_only=True))
+        ctx = self.ctx.build(agent, self.store.tick + 1, read_only=True)
         prices = ctx.get("prices", [])
         jobs = ctx.get("jobs", [])
         listed = ctx.get("listed_firms", [])
@@ -368,12 +360,9 @@ class ParticipantService:
         incoming_job_offers = ctx.get("incoming_job_offers", [])
         firm_job_offers = ctx.get("firm_job_offers", [])
         ipo_offerings = ctx.get("ipo_offerings", [])
-        lawyer_age_filter = "AND age>=18 " if self.engine_semantics_version >= 21 else ""
         lawyers = [dict(row) for row in self.store.query(
             "SELECT id,name FROM agents WHERE alive=1 AND lower(COALESCE(occupation,''))='lawyer' "
-            f"{lawyer_age_filter}ORDER BY id")]
-        if self.engine_semantics_version >= 21:
-            lawyers = [lawyer for lawyer in lawyers if self.population.is_available(lawyer["id"])]
+            "ORDER BY id")]
 
         def select(name: str, label: str, options: list[dict], *, required: bool = True) -> dict:
             return {"name": name, "label": label, "kind": "select", "required": required,
@@ -831,8 +820,6 @@ class ParticipantService:
                      "disabled_reason": "No active IPO book"},
                 ])
             items.extend(firm_items)
-        if self.engine_semantics_version >= 21:
-            items.extend(population_action_catalog(ctx.get('population_boundary'), self.store.tick + 1))
         if (self.engine_semantics_version >= 13 and self.config.get("urban_development", {}).get("enabled")
                 and self.config.get("city", {}).get("enabled")):
             owned = [dict(r) for r in self.store.query(
@@ -850,15 +837,6 @@ class ParticipantService:
                     select("project_id","Project",[{"value":p["id"],"label":f"Project {p['id']}"} for p in projects if p["status"]==status]),
                     text("request_key","Unique request key",maximum=120)]})
 
-        frontier = ctx.get("frontier") or {}
-        for index, option in enumerate(frontier.get("options", [])):
-            item = exact_action(option["action"], option["label"], f"frontier-{index}")
-            if item["type"] == "found_settlement":
-                item["fields"] = [field for field in item["fields"] if field["name"] != "name"]
-                item["fields"].append(text("name", "Settlement name", option["action"]["name"], maximum=48))
-            items.append(item)
-        if frontier.get("task"):
-            items = [item for item in items if item["type"] == "do_nothing"]
         for ballot in (self.ctx.e.ballots.upcoming_choices(agent_id, self.store.tick + 1)
                        if self.config.get("recorded_voting") else []):
             for choice in ballot["choices"]:
@@ -906,7 +884,6 @@ class ParticipantService:
         if action_type not in PARTICIPANT_TYPES:
             raise ParticipantError(400, f"action type {action_type or '<missing>'} is not available")
         exact_bid_terms = self.engine_semantics_version >= 20 and action_type in {"place_estate_property_bid", "place_estate_unlisted_bid"}
-        exact_population_terms = self.engine_semantics_version >= 21 and action_type in POPULATION_MODELS
         variant = str(action.get("variant", "default"))
         descriptors = [item for item in (self.action_catalog(agent_id) if catalog is None else catalog)
                        if item["type"] == action_type and item.get("variant", "default") == variant]
@@ -925,8 +902,8 @@ class ParticipantService:
             if len(path) > 1:
                 nested_allowed.setdefault(path[0], set()).add(path[1])
             kind = field.get("kind")
-            if (exact_population_terms or (action_type in {'found_company', 'pitch_vc'}
-                    and descriptor.get('available') is True)) and kind == 'hidden':
+            if (action_type in {'found_company', 'pitch_vc'}
+                    and descriptor.get('available') is True) and kind == 'hidden':
                 supplied = _path_value(action, path, field.get('default'))
                 if supplied != field.get('default'):
                     raise ParticipantError(409, f'{name} is stale or unavailable')
@@ -944,7 +921,7 @@ class ParticipantService:
                 if isinstance(value, bool):
                     raise ParticipantError(400, f"{name} must be an integer")
                 # Bid prices and deadlines must never be rounded by form coercion.
-                if (exact_bid_terms or exact_population_terms) and not isinstance(value, (int, str)):
+                if exact_bid_terms and not isinstance(value, (int, str)):
                     raise ParticipantError(400, f"{name} must be an integer")
                 try:
                     value = int(value)
@@ -959,13 +936,9 @@ class ParticipantService:
                 if value not in values:
                     raise ParticipantError(409, f"{name} is stale or unavailable")
             elif kind == "text":
-                if exact_population_terms and not isinstance(value, str):
-                    raise ParticipantError(400, f'{name} must be text')
                 value = str(value).strip()
                 if field.get("required", True) and not value:
                     raise ParticipantError(400, f"{name} is required")
-                if exact_population_terms and len(value) > int(field.get('max_length', 500)):
-                    raise ParticipantError(400, f'{name} is too long')
                 value = value[:int(field.get("max_length", 500))]
             elif kind in {'people', 'care'}:
                 if isinstance(value, str):
@@ -988,11 +961,6 @@ class ParticipantService:
         extras = set(action).difference(allowed)
         if extras:
             raise ParticipantError(400, f"unexpected action fields: {sorted(extras)}")
-        if exact_population_terms:
-            try:
-                normalized = POPULATION_MODELS[action_type].model_validate(normalized).model_dump(exclude_none=True)
-            except CommandModelError as exc:
-                raise ParticipantError(400, f'invalid population command: {exc}') from None
         return normalized
 
     def normalize_action(self, agent_id: int, action: Any) -> dict:
@@ -1066,7 +1034,7 @@ class ParticipantService:
                 "SELECT * FROM participant_actions WHERE target_tick=? "
                 "AND status IN ('executed','rejected') ORDER BY id LIMIT 1", (tick,)).fetchone()
             if not source:
-                if self.engine_semantics_version >= 13 or self.ctx.e.frontier.active(tick):
+                if self.engine_semantics_version >= 13:
                     idle = conn.execute("SELECT payload_json FROM events WHERE tick=? AND kind='participant_idle' ORDER BY id LIMIT 1", (tick,)).fetchone()
                     if idle:
                         return {"replay_idle": True, "agent_id": int(json.loads(idle["payload_json"])["agent_id"])}

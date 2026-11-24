@@ -24,8 +24,6 @@ from .ledger import Leg
 from .semantics import semantics_version
 from .types import ActionEnvelope, ValidationError, positive_integer_id
 from .commands import CommandValidationError, default_registry
-from .commands.registry import POPULATION_MODELS
-from .commands.frontier import FRONTIER_MODELS
 from causal import CausalLinkService
 from communications.handlers import CommunicationRejected, CommunicationService
 from communications.privacy import safe_action_for_diagnostic, safe_command_metadata
@@ -80,8 +78,6 @@ ESTATE_BID_TYPES = {
     "place_estate_unlisted_bid", "accept_estate_unlisted_bid", "withdraw_estate_unlisted_bid",
 }
 VALID_TYPES |= ESTATE_BID_TYPES
-VALID_TYPES |= set(POPULATION_MODELS)
-VALID_TYPES |= set(FRONTIER_MODELS)
 
 COMMUNICATION_TYPES = {"send_message", "reply_message", "forward_message"}
 _ACTION_PROVENANCE_FIELDS = {
@@ -104,17 +100,6 @@ def _authorization_payload(action: dict) -> str | None:
 class ActionExecutor:
     def _do_cast_election_vote(self, tick, actor_id, action, phase):
         return self.e.ballots.cast(tick, actor_id, action["ballot_key"], action["choice"])
-
-    def _do_propose_population_movement(self, tick, actor_id, action, phase):
-        result = self.e.population.propose(
-            tick, actor_id, action["cause"], action["member_ids"], action["request_key"],
-            due_tick=action["due_tick"], destination_region_id=action.get("destination_region_id"),
-            care_plan=action.get("care_plan", []), phase=phase)
-        return {'ok': True, **result}
-
-    def _do_respond_population_movement(self, tick, actor_id, action, phase):
-        result = self.e.population.respond(tick, actor_id, action["movement_id"], action["decision"], phase=phase)
-        return {'ok': True, **result}
 
     def _do_place_estate_unlisted_bid(self, tick, actor_id, action, phase):
         return self.e.estate_unlisted_sales.place_bid(tick, actor_id, action)
@@ -253,8 +238,7 @@ class ActionExecutor:
         definition = None
         if (self.engine_semantics_version >= 8 and atype in VALID_TYPES
                 and not (atype in ESTATE_BID_TYPES
-                         and self.engine_semantics_version < 20)
-                and not (atype in POPULATION_MODELS and self.engine_semantics_version < 21)):
+                         and self.engine_semantics_version < 20)):
             try:
                 definition, payload = self.command_registry.validate(
                     atype, envelope.payload, self.engine_semantics_version)
@@ -303,8 +287,7 @@ class ActionExecutor:
                 or (atype == "set_time_plan" and self.engine_semantics_version < 18)
                 or (atype in ESTATE_BID_TYPES
                     and self.engine_semantics_version < 20)
-                or (atype in {"construct_building", "cancel_urban_construction", "demolish_building"} and self.engine_semantics_version < 13)
-                or (atype in POPULATION_MODELS and self.engine_semantics_version < 21)):
+                or (atype in {"construct_building", "cancel_urban_construction", "demolish_building"} and self.engine_semantics_version < 13)):
             result = self._reject(tick, actor_id, action, f"unknown action type: {atype}", phase)
             self.store.update("action_proposals", proposal_id, validation_status="rejected",
                               result_json=json.dumps(result, sort_keys=True))
@@ -320,24 +303,8 @@ class ActionExecutor:
             self.store.update("action_proposals", proposal_id, validation_status="rejected",
                               result_json=json.dumps(result, sort_keys=True))
             return result
-        if (self.engine_semantics_version >= 21 and not self.e.population.is_local(actor_id, tick)
-                and not self.e.population.outside_action_allowed(actor_id, action, tick=tick)):
-            result = self._reject(tick, actor_id, action, "actor is outside the modeled population", phase)
-            self.store.update("action_proposals", proposal_id, validation_status="rejected",
-                              result_json=json.dumps(result, sort_keys=True))
-            return result
         if self.engine_semantics_version >= 15 and int(actor["age"]) < 18 and atype != "do_nothing":
             result = self._reject(tick, actor_id, action, "minor is not eligible for independent actions", phase)
-            self.store.update("action_proposals", proposal_id, validation_status="rejected",
-                              result_json=json.dumps(result, sort_keys=True))
-            return result
-        # Communications-only and historical executors do not load this opt-in
-        # service. Consult it only when the run enables frontier mechanics.
-        if (self.e.config.get("frontier", {}).get("version") == 1
-                and self.e.frontier.active(tick) and self.e.frontier.busy(actor_id)
-                and atype != "do_nothing"
-                and not (atype == "cast_election_vote" and self.e.ballots.active(tick))):
-            result = self._reject(tick, actor_id, action, "citizen is occupied by a frontier task", phase)
             self.store.update("action_proposals", proposal_id, validation_status="rejected",
                               result_json=json.dumps(result, sort_keys=True))
             return result
@@ -520,9 +487,6 @@ class ActionExecutor:
         return bool(v)
 
     # ── household / firm actions ─────────────────────────────────────────────
-    def _do_frontier(self, tick, actor_id, action, phase):
-        return self.e.frontier.execute(tick, actor_id, action, phase)
-
     def _do_do_nothing(self, tick, actor_id, action, phase) -> dict:
         return {"ok": True}
 

@@ -10,7 +10,6 @@ import { useModalFocus } from '../components/useModalFocus';
 import { CityActivityPanel, useCityActivity } from '../city/CityActivityPanel';
 import { UrbanDevelopment, type CityProposal } from '../city/UrbanDevelopment';
 import { CityControls } from '../city/CityControls';
-import { FrontierPanel, type FrontierState } from './FrontierPanel';
 import { useWorkspaceProjection } from './workspaceShared';
 import '../city/city-workspace.css';
 import '../city/city-district.css';
@@ -35,7 +34,7 @@ function CityDetailPanel({title,children,onClose}:{title:string;children:ReactNo
 }
 
 export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNode}) {
-  const projection=useWorkspaceProjection<{frontier?:FrontierState}>('workspace.world','/api/v2/workspaces/world');
+  const projection=useWorkspaceProjection('workspace.world','/api/v2/workspaces/world');
   const {observerState,runId}=projection;
   // Detail routes have their own view/filter parameters. Keep the underlying
   // City on its bookmark so opening a panel does not dispose the 3D renderer.
@@ -119,9 +118,6 @@ export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNo
       />
       <CityActivityPanel activity={activity} runId={runId} tick={tick} onSelect={projection.setObserverState}/>
     </div>
-    <details className="city-secondary"><summary>Regions & settlements</summary>
-      {projection.loading?<p role="status">Reading regions…</p>:projection.error?<p role="alert">{projection.error.message}</p>:<FrontierPanel data={projection.data?.frontier}/>}
-    </details>
     <details className="city-secondary"><summary>Construction & citizen actions</summary>
       <UrbanDevelopment runId={runId} tick={tick} fork={observerState.fork} stale={stale} onPreview={setProposal}/>
       {tick==='live'?<CityControls showClock={false} runId={runId} selectedAgentId={observerState.agent} stale={stale}/>:<p>Historical inspection is read-only. Return to Live to use citizen actions.</p>}

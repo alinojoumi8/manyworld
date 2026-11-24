@@ -15,13 +15,6 @@ class Metrics:
         self.semantics_version = semantics_version
 
     def snapshot(self, tick: int) -> dict:
-        if self.semantics_version >= 21:
-            from engine.population_statistics import current_population_metrics
-            # Validate the complete cohort before CPI/index/metric writes, and
-            # roll the whole snapshot back if any later write fails.
-            with self.store.savepoint('population_economic_snapshot'):
-                population = current_population_metrics(self.e, tick)
-                return self._snapshot(tick, population=population)
         return self._snapshot(tick)
 
     def _snapshot(self, tick: int, *, population: dict | None = None) -> dict:

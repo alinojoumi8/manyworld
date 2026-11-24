@@ -58,11 +58,6 @@ _WORLD_ACTIONS: tuple[tuple[str, str, int], ...] = (
     ("cancel_compute_plan", "compute_plan", 11),
     ("set_compute_sponsorship", "compute_plan", 11),
     ("study_skill", "skill_learning", 11),
-    ("explore_site", "frontier", 11),
-    ("found_settlement", "frontier", 11),
-    ("build_settlement", "frontier", 11),
-    ("move_settlement", "frontier", 11),
-    ("charter_region", "frontier", 11),
     ("apply_business_permit", "civic", 12),
     ("attend_civic_appointment", "civic", 12),
     ("propose_construction", "construction", 13),
@@ -83,8 +78,6 @@ _WORLD_ACTIONS: tuple[tuple[str, str, int], ...] = (
     ("place_estate_unlisted_bid", "finance", 20),
     ("accept_estate_unlisted_bid", "finance", 20),
     ("withdraw_estate_unlisted_bid", "finance", 20),
-    ("propose_population_movement", "population", 21),
-    ("respond_population_movement", "population", 21),
 )
 
 _COMMONS_ACTIONS: tuple[tuple[str, str, bool], ...] = (

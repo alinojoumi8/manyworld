@@ -47,7 +47,6 @@ from .lifecycle import Lifecycle
 from .store import Store
 from .startups import StartupLifecycle
 from .politics import PoliticalEconomy
-from .population import PopulationBoundary
 from .project_rights import ProjectRights
 from .regions import RegionalEconomy
 from .semantics import semantics_version
@@ -146,15 +145,13 @@ class Economy:
             institution.business_control = self.business_control
         self.lifecycle.business_control = self.business_control
         self.cognition.daily_time = self.daily_time
-        self.population = PopulationBoundary(self)
+        self.population = None
         self.labor.population = self.population
         self.gov.population = self.population
         for institution in (self.bank, self.politics, self.cognition, self.information, self.regions):
             institution.population = self.population
         self.urban = UrbanDevelopment(self)
         self.firms.urban = self.urban
-        from .frontier import Frontier
-        self.frontier = Frontier(self)
         self.lifecycle.urban = self.urban
         from .ballots import RecordedBallots
         self.ballots = RecordedBallots(self)

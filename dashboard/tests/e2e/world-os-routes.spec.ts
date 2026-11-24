@@ -737,7 +737,7 @@ test("city business selection and camera survive price inspection and return", a
   await expect(page.getByLabel("Keyboard explorer")).toHaveValue("firm:1");
   await expect(page.getByRole("heading", { name: "Northstar Foods", exact: true })).toBeVisible();
   {const legacy=new URL(page.url());legacy.searchParams.set("view","diorama");await page.goto(legacy.href);}
-  const scene = page.getByTestId("civic-diorama");
+  const scene = page.getByTestId("city-atlas-viewport");
   await expect(scene).toBeVisible();
   await page.getByRole("button", { name: "Focus selection", exact: true }).click();
   await page.getByRole("button", { name: "Zoom into city", exact: true }).click();
@@ -765,8 +765,7 @@ test("city business selection and camera survive price inspection and return", a
   await expect(page.getByLabel("Keyboard explorer")).toHaveValue("firm:1");
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByLabel("Keyboard explorer")).toBeVisible();
-  await page.getByRole("button", { name: "Open selected evidence" }).click();
-  await expect(page.getByRole("heading", { name: "Northstar Foods", exact: true })).toBeInViewport();
+  await expect(page.getByRole("heading", { name: "Northstar Foods", exact: true })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
   expect(writes).toEqual([]);
   expect(diagnostics.consoleErrors).toEqual([]);

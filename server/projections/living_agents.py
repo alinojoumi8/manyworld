@@ -13,7 +13,6 @@ from .construction import (
     hidden_home_place_ids,
 )
 from engine.project_rights import interests_at
-from engine.population_history import ResidenceHistory, ResidenceError
 from .population import PopulationProjectionError, population_at, population_counts, cash_by_person_at
 
 
@@ -594,26 +593,6 @@ def _living_state(
             ))
 
     latest_activity: dict[int, int] = defaultdict(int)
-    if cohort is not None:
-        for aid in agent_ids:
-            for record in store.query(
-                    'SELECT * FROM person_residence_events WHERE agent_id=? AND tick<=? ORDER BY event_id', (aid, tick)):
-                # Validate each displayed event, not just the final residence.
-                try:
-                    ResidenceHistory(store)._validate_record(record)
-                except (ResidenceError, ValueError, TypeError) as exc:
-                    raise PopulationProjectionError() from exc
-                activities.append(_activity(activity_id=f"population:{record['id']}",
-                    tick=record['tick'], kind='residence', stage=record['cause'],
-                    title=('Returned to the modeled economy' if record['cause'] == 'return' else
-                           'Departed the modeled economy' if record['cause'] == 'departure' else
-                           'Recorded as a resident'), agent_id=aid, source='committed',
-                    evidence_ref=_evidence('event', record['event_id'], record['tick'])))
-        for item in projects:
-            residence_state = cohort.get(item['owner_agent_id'], {}).get('state')
-            if (residence_state == 'outside' and item['status'] == 'active'
-                    and item['kind'] in {'skill', 'employment', 'residence', 'workplace', 'migration'}):
-                item.update(status='paused', stage='outside', source='derived')
     for item in activities:
         if item["agent_id"] is not None:
             aid = int(item["agent_id"])

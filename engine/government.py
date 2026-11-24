@@ -20,7 +20,6 @@ from __future__ import annotations
 from .ledger import Ledger, Leg, SYS_GOV
 from .store import Store
 from .business_control import operating_surface
-from .population_history import ResidenceError
 
 DEFAULT_PARAMS = {
     "tax_rate_bps": 1500,                 # 15% flat tax on wages
@@ -70,10 +69,6 @@ class Government:
     def run_nightly(self, tick: int) -> None:
         if not self.enabled:
             return
-        if self.engine_semantics_version >= 21:
-            with self.store.savepoint("population_fiscal_nightly"):
-                self._run_nightly(tick)
-            return
         self._run_nightly(tick)
 
     def _run_nightly(self, tick: int) -> None:
@@ -87,11 +82,7 @@ class Government:
 
     # ── unemployment benefits ────────────────────────────────────────────────
     def _is_local(self, agent_id: int, tick: int) -> bool:
-        if self.engine_semantics_version < 21:
-            return True
-        if self.population is None:
-            raise ResidenceError("local fiscal participation requires population history")
-        return self.population.is_local(agent_id, tick)
+        return True
 
     def _eligible_unemployed(self, tick: int) -> list[int]:
         firm_table, operator_column = operating_surface(self)

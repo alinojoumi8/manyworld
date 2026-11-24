@@ -616,12 +616,6 @@ class ExternalAgentService:
                   "metrics": metrics, "market": prices, "recent_public_events": public_events}
         if actor_id is not None and self.economy.ballots.active(self.store.tick + 1):
             result["upcoming_ballots"] = self.economy.ballots.upcoming_choices(actor_id, self.store.tick + 1)
-        if actor_id is not None:
-            frontier = self.economy.frontier.context(actor_id, self.store.tick + 1)
-            if frontier is not None:
-                result["frontier"] = frontier
-        if self.economy.engine_semantics_version >= 21 and actor_id is not None:
-            result['population_boundary'] = self.economy.population.action_context(actor_id, self.store.tick + 1)
         return result
 
     def _next_wake_tick(self, auth: dict[str, Any], earliest: int) -> int:
@@ -775,9 +769,6 @@ class ExternalAgentService:
         if int(self.config.get("engine_semantics_version", 1)) < 9:
             return
         if self.config.get("replay_source_path"):
-            if self.economy.engine_semantics_version >= 21:
-                self.restore_population_inputs(tick)
-                return
             self._restore_replay_actor_requests(tick)
             # Live clients submit between ticks, before NIGHT_CLOSE begins. Copy
             # recorded submissions at that same boundary so their CONTROL event
@@ -840,13 +831,8 @@ class ExternalAgentService:
 
     def restore_replay_after_morning(self, tick: int) -> None:
         """Restore control-plane writes recorded after MORNING but before EXECUTION."""
-        if self.config.get("replay_source_path") and self.economy.engine_semantics_version < 21:
+        if self.config.get("replay_source_path"):
             self._restore_replay_actor_requests(int(tick) + 1)
-
-    def restore_population_inputs(self, tick: int) -> None:
-        if self.config.get('replay_source_path') and self.economy.engine_semantics_version >= 21:
-            from world.commons_replay import restore_population_inputs
-            restore_population_inputs(self, tick)
 
     def _replay_commons_precedes_control(self, tick: int) -> bool:
         """Preserve the source order of between-tick Commons and action writes."""
@@ -997,10 +983,7 @@ class ExternalAgentService:
 
     def _restore_replay_commons(self, tick: int) -> None:
         """Replay recorded external Commons writes and feed deliveries offline."""
-        if self.economy.engine_semantics_version >= 21:
-            self.restore_population_inputs(tick)
-        else:
-            self._restore_replay_commons_inputs(tick)
+        self._restore_replay_commons_inputs(tick)
 
     def _restore_replay_commons_inputs(self, tick: int) -> None:
         source_path = self.config.get("replay_source_path")

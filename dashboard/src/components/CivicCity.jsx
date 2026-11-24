@@ -6,7 +6,6 @@ FIRST VIEWPORT: Stable civic navigation frames a two-thirds live atlas and a one
 FORM: Civic Weather Room, grounded direction position 4; surveyed evidence-transect staging; seed 5d725ec9.
 */
 import {
-  Component,
   lazy,
   Suspense,
   useEffect,
@@ -26,8 +25,6 @@ import { CityObservationBar, CitySelectionBreadcrumb } from "./CityObservationBa
 import { CityObjectList } from "./CityObjectList.jsx";
 import { cityObjectRows, cityObjectMatches } from "../lib/cityObjectList.js";
 import { DEFAULT_CITY_CAMERA, cityFollowState, normalizeCityCamera } from "../lib/cityCamera.js";
-// Shared controls, place buttons and fallback styles must precede any renderer.
-import "./civic-diorama.css";
 import {
   CITY_DISTRICTS,
   CITY_LAYERS,
@@ -49,34 +46,7 @@ const DISTRICT_PATHS = {
 };
 
 const ACTIVE_RUN_STATUSES = new Set(["active", "running"]);
-const CivicDiorama = lazy(() => import("./CivicDiorama.jsx").then(module => ({
-  default: module.CivicDiorama,
-})));
 const RecordedDayCity = lazy(() => import("./LiveCity").then(module => ({ default: module.RecordedDayCity })));
-
-class DioramaBoundary extends Component {
-  constructor(props) {
-    super(props);
-    this.state = { failed: false };
-  }
-
-  static getDerivedStateFromError() {
-    return { failed: true };
-  }
-
-  render() {
-    return this.state.failed ? this.props.fallback : this.props.children;
-  }
-}
-
-function webGL2Available() {
-  if (typeof document === "undefined") return false;
-  try {
-    return Boolean(document.createElement("canvas").getContext("webgl2"));
-  } catch {
-    return false;
-  }
-}
 
 function initials(name) {
   return String(name || "Agent")
@@ -169,7 +139,6 @@ export function CivicCity(props) {
   const cameraPositionRef = useRef(DEFAULT_CITY_CAMERA);
   const [localPopulation, setLocalPopulation] = useState("core");
   const [localView, setLocalView] = useState("atlas");
-  const [hasWebGL2, setHasWebGL2] = useState(null);
   const activeLayer = observerState?.layer ?? localActiveLayer;
   const query = observerState?.q ?? localQuery;
   const activeOnly = observerState?.activeOnly ?? localActiveOnly;
@@ -181,7 +150,9 @@ export function CivicCity(props) {
   const selectedInstitutionId = observerState ? observerState.institution : localSociety?.institution;
   const societySelected = selectedHouseholdId != null || selectedInstitutionId != null;
   const populationMode = observerState?.population ?? localPopulation;
-  const cityView = observerState?.view ?? localView;
+  const rawCityView = observerState?.view ?? localView;
+  // Retired ?view=diorama bookmarks resolve cleanly to the evidence-safe Atlas.
+  const cityView = rawCityView === "diorama" ? "atlas" : rawCityView;
   const followId = observerState ? observerState.follow : localFollow;
   const savedCamera = normalizeCityCamera(observerState ? observerState.camera : localCamera);
   const [filtersOpen, setFiltersOpen] = useState(Boolean(query || activeLayer !== "all" || activeOnly));
@@ -272,11 +243,6 @@ export function CivicCity(props) {
     selectedProject,
     selectedFirm,
   ]);
-  useEffect(() => {
-    if (cityView === "diorama" && hasWebGL2 === null) {
-      setHasWebGL2(webGL2Available());
-    }
-  }, [cityView, hasWebGL2]);
   const employer = selected?.employer_id == null
     ? null
     : model.firms.find(firm => String(firm.id) === String(selected.employer_id));
@@ -681,45 +647,6 @@ export function CivicCity(props) {
             conversations={conversations} conversationsLoading={conversationsLoading} conversationsError={conversationsError}
           />
         </Suspense>}
-        {cityView === "diorama" && <div className="civic-city__diorama-field">
-          {hasWebGL2 === false ? <div className="civic-city__diorama-fallback" role="status">
-            <strong>2.5D rendering is unavailable in this browser.</strong>
-            <span>The evidence-safe Atlas remains fully available.</span>
-            <button type="button" onClick={() => changeView("atlas")}>Use Atlas</button>
-          </div> : hasWebGL2 === null ? <div className="civic-city__diorama-fallback" role="status">
-            <strong>Checking 2.5D rendering support…</strong>
-          </div> : <DioramaBoundary fallback={<div className="civic-city__diorama-fallback" role="alert">
-            <strong>The 2.5D renderer could not start.</strong>
-            <span>No simulation state was changed. Continue in the Atlas view.</span>
-            <button type="button" onClick={() => changeView("atlas")}>Use Atlas</button>
-          </div>}>
-            <Suspense fallback={<div className="civic-city__diorama-fallback" role="status">
-              <strong>Loading the 2.5D city…</strong>
-              <span>The renderer is loaded only when this view is requested.</span>
-            </div>}>
-              <CivicDiorama
-                model={model}
-                visibleAgents={visibleAgents}
-                showClusters={showClusters}
-                selectedAgentId={selected?.id ?? null}
-                selectedPlaceId={selectedPlace?.id ?? null}
-                selectedProjectId={selectedProject?.id ?? null}
-                selectedFirmId={selectedFirm?.id ?? null}
-                camera={displayCamera}
-                onCameraChange={changeCamera}
-                onOpenEvidence={openMobileLens}
-                onSelectAgent={changeSelection}
-                onSelectPlace={changePlaceSelection}
-                onSelectFirm={changeFirmSelection}
-                onSelectProject={changeProjectSelection}
-                onShowAllResidents={() => changePopulation("all")}
-                animateLiveActivity={animateLiveActivity}
-                tick={tick}
-                historical={historical}
-              />
-            </Suspense>
-          </DioramaBoundary>}
-        </div>}
         <div className="civic-city__map-field" hidden={cityView !== "atlas"}>
           <div className="civic-city__atlas-meta">
             <span className={`civic-city__source civic-city__source--${model.coordinateMode}`}>{coordinateCopy(model.coordinateMode)}</span>
