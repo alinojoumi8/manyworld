@@ -40,6 +40,7 @@ from agents.external_contract import ExternalAgentError, hash_external_credentia
 from engine.storage_policy import StorageBudgetExceeded
 from hosted.auth import AuthFailure
 from hosted.catalog import CatalogConflict
+from hosted.worker_client import WorkerResponseTooLarge
 from server.request_limits import (
     LoginRateLimitMiddleware,
     OAuthRegistrationLimitMiddleware,
@@ -904,6 +905,17 @@ def create_hosted_app(
             except StorageBudgetExceeded:
                 raise _generic_error(507, "storage_capacity_reached") from None
 
+    async def call_external(handle: Any, method: str, *args: Any, **kwargs: Any) -> tuple[Any, str]:
+        worker = getattr(handle, "worker", None)
+        if worker is not None:
+            return await worker.external_rpc(method, *args, **kwargs)
+        world = getattr(handle, "world", None)
+        service = getattr(getattr(world, "runtime", None), "external", None)
+        if service is None:
+            raise _generic_error(503, "service_unavailable")
+        result = await _invoke_world(getattr(service, method), *args, **kwargs)
+        return result, str(getattr(service, "audience", "agent-economy"))
+
     @app.get("/health/live")
     async def health_live() -> dict[str, str]:
         return {"status": "ok"}
@@ -1270,8 +1282,9 @@ def create_hosted_app(
                 # never cold-restore stopped runs or exhaust max_loaded_runs.
                 handle = await run_handle(
                     tenant_id, _uuid_attribute(record, "run_id"), load=False)
-                local = await _invoke_world(
-                    handle.world.runtime.external.connection,
+                local, _ = await call_external(
+                    handle,
+                    "connection",
                     str(_uuid_attribute(record, "run_connection_id", "id")),
                     owner_id=str(principal.user_id), tenant_id=str(tenant_id),
                     admin=principal.role == ROLE_ADMIN)
@@ -1320,14 +1333,11 @@ def create_hosted_app(
             raise _generic_error(403, "forbidden")
         handle = await run_handle(tenant_id, body.run_id)
         await admit_run_write(handle)
-        world = getattr(handle, "world", None)
-        service = getattr(getattr(world, "runtime", None), "external", None)
-        if service is None:
-            raise _generic_error(503, "service_unavailable")
         created: dict[str, Any] | None = None
         try:
-            created = await _invoke_world(
-                service.create_connection,
+            created, audience = await call_external(
+                handle,
+                "create_connection",
                 tenant_id=str(tenant_id), owner_id=str(principal.user_id),
                 display_name=body.display_name, tier=body.tier, scopes=body.scopes,
                 biography=body.biography,
@@ -1347,7 +1357,7 @@ def create_hosted_app(
                 scopes=local_connection["scopes"],
                 token_hash=_hash_external_credential(str(credential["token"])),
                 credential_expires_at=expires_at,
-                audience=str(getattr(service, "audience", "agent-economy")))
+                audience=audience)
         except HTTPException:
             raise
         except ExternalAgentError as exc:
@@ -1357,8 +1367,8 @@ def create_hosted_app(
             # service outage; the run-local connection is rolled back below.
             if created is not None:
                 try:
-                    await _invoke_world(
-                        service.update_connection, created["connection"]["id"],
+                    await call_external(
+                        handle, "update_connection", created["connection"]["id"],
                         owner_id=str(principal.user_id), tenant_id=str(tenant_id),
                         status="revoked", admin=True)
                 except Exception:
@@ -1367,8 +1377,8 @@ def create_hosted_app(
         except Exception:
             if created is not None:
                 try:
-                    await _invoke_world(
-                        service.update_connection, created["connection"]["id"],
+                    await call_external(
+                        handle, "update_connection", created["connection"]["id"],
                         owner_id=str(principal.user_id), tenant_id=str(tenant_id),
                         status="revoked", admin=True)
                 except Exception:
@@ -1395,11 +1405,11 @@ def create_hosted_app(
                 if record is None:
                     raise _generic_error(404, "not_found")
                 handle = await run_handle(tenant_id, _uuid_attribute(record, "run_id"))
-                service = handle.world.runtime.external
                 if body.status not in {"revoked", "suspended"}:
                     await admit_run_write(handle)
-                await _invoke_world(
-                    service.update_connection,
+                await call_external(
+                    handle,
+                    "update_connection",
                     str(_uuid_attribute(record, "run_connection_id", "id")),
                     owner_id=str(principal.user_id), tenant_id=str(tenant_id),
                     status=body.status, admin=principal.role == ROLE_ADMIN)
@@ -1432,11 +1442,10 @@ def create_hosted_app(
                 if record is None:
                     raise _generic_error(404, "not_found")
                 handle = await run_handle(tenant_id, _uuid_attribute(record, "run_id"))
-                service = handle.world.runtime.external
                 local_id = str(_uuid_attribute(record, "run_connection_id", "id"))
                 if body.action == "revoke":
-                    local = await _invoke_world(
-                        service.revoke_credentials, local_id,
+                    local, _ = await call_external(
+                        handle, "revoke_credentials", local_id,
                         owner_id=str(principal.user_id), tenant_id=str(tenant_id),
                         admin=principal.role == ROLE_ADMIN)
                     await _invoke(
@@ -1444,8 +1453,8 @@ def create_hosted_app(
                         owner_user_id=principal.user_id, admin=principal.role == ROLE_ADMIN)
                     return {"ok": True, "revoked": int(local.get("revoked", 0))}
                 await admit_run_write(handle)
-                credential = await _invoke_world(
-                    service.rotate_personal_credential, local_id,
+                credential, audience = await call_external(
+                    handle, "rotate_personal_credential", local_id,
                     owner_id=str(principal.user_id), tenant_id=str(tenant_id),
                     admin=principal.role == ROLE_ADMIN)
                 expires_at = datetime.fromisoformat(
@@ -1455,7 +1464,7 @@ def create_hosted_app(
                     tenant_id, connection_id, owner_user_id=principal.user_id,
                     token_hash=_hash_external_credential(str(credential["token"])),
                     scopes=list(_attribute(record, "scopes", default=()) or ()),
-                    audience=str(getattr(service, "audience", "agent-economy")),
+                    audience=audience,
                     expires_at=expires_at, admin=principal.role == ROLE_ADMIN)
             except HTTPException:
                 raise
@@ -1463,9 +1472,9 @@ def create_hosted_app(
                 # The run-local service is authoritative. If catalog rotation fails,
                 # revoke the just-issued material so no half-created credential lives.
                 try:
-                    if 'service' in locals() and 'local_id' in locals():
-                        await _invoke_world(
-                            service.revoke_credentials, local_id,
+                    if 'handle' in locals() and 'local_id' in locals():
+                        await call_external(
+                            handle, "revoke_credentials", local_id,
                             owner_id=str(principal.user_id), tenant_id=str(tenant_id), admin=True)
                 except Exception:
                     pass
@@ -1613,8 +1622,9 @@ def create_hosted_app(
         ):
             raise _generic_error(413, "query_too_large")
         handle = await run_handle(tenant_id, run_id)
+        worker = getattr(handle, "worker", None)
         run_app = getattr(handle, "app", None)
-        if run_app is None:
+        if worker is None and run_app is None:
             raise _generic_error(503, "service_unavailable")
         slots: asyncio.Semaphore = app.state.world_proxy_slots
         try:
@@ -1623,33 +1633,45 @@ def create_hosted_app(
             except asyncio.TimeoutError:
                 raise _generic_error(429, "world_read_capacity") from None
             try:
-                transport = httpx.ASGITransport(app=_bounded_world_response(run_app))
-                async with httpx.AsyncClient(
-                    transport=transport,
-                    base_url="http://run.internal",
-                    timeout=httpx.Timeout(10.0),
-                ) as client:
-                    upstream = await client.request(
+                if worker is not None:
+                    upstream_status, upstream_body, _ = await worker.request_bounded(
                         "GET" if request.method == "HEAD" else request.method,
-                        upstream_path, params=query_items,
+                        upstream_path,
+                        params=query_items,
                         headers={"accept": "application/json"},
+                        timeout=10.0,
+                        max_bytes=MAX_PROXY_RESPONSE_BYTES,
                     )
+                else:
+                    transport = httpx.ASGITransport(app=_bounded_world_response(run_app))
+                    async with httpx.AsyncClient(
+                        transport=transport,
+                        base_url="http://run.internal",
+                        timeout=httpx.Timeout(10.0),
+                    ) as client:
+                        upstream = await client.request(
+                            "GET" if request.method == "HEAD" else request.method,
+                            upstream_path, params=query_items,
+                            headers={"accept": "application/json"},
+                        )
+                    upstream_status = upstream.status_code
+                    upstream_body = upstream.content
             finally:
                 slots.release()
             try:
-                data = upstream.json()
-            except (ValueError, json.JSONDecodeError):
+                data = json.loads(upstream_body.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
                 raise _generic_error(502, "invalid_upstream_response") from None
-        except _ProxyResponseLimitExceeded:
+        except (_ProxyResponseLimitExceeded, WorkerResponseTooLarge):
             raise _generic_error(502, "upstream_response_too_large") from None
         except HTTPException:
             raise
         except Exception:
             raise _generic_error(502, "upstream_unavailable") from None
         if request.method == "HEAD":
-            return Response(status_code=upstream.status_code, media_type="application/json")
+            return Response(status_code=upstream_status, media_type="application/json")
         return JSONResponse(
-            status_code=upstream.status_code,
+            status_code=upstream_status,
             content=sanitize_public_payload(data),
         )
 
@@ -1694,42 +1716,57 @@ def create_hosted_app(
             handle = await run_handle(record_tenant, record_run, load=False)
         else:
             handle = await run_handle(record_tenant, record_run)
+        worker = getattr(handle, "worker", None)
         run_app = getattr(handle, "app", None)
-        if run_app is None:
+        if worker is None and run_app is None:
             raise _generic_error(503, "service_unavailable")
         raw = await request.body()
         forwarded_headers = {
             name: value for name, value in request.headers.items()
             if name.lower() in {"authorization", "accept", "content-type", "mcp-session-id"}
         }
-        transport = httpx.ASGITransport(app=_bounded_world_response(run_app))
         try:
             async with app.state.world_proxy_slots:
-                async with httpx.AsyncClient(
-                    transport=transport, base_url="http://run.internal",
-                    timeout=httpx.Timeout(65.0),
-                ) as client:
-                    upstream = await client.request(
-                        request.method, upstream_path,
+                if worker is not None:
+                    upstream_status, upstream_content, upstream_headers = await worker.request_bounded(
+                        request.method,
+                        upstream_path,
                         params=list(request.query_params.multi_items()),
-                        content=raw, headers=forwarded_headers)
-        except _ProxyResponseLimitExceeded:
+                        content=raw,
+                        headers=forwarded_headers,
+                        timeout=65.0,
+                        max_bytes=MAX_PROXY_RESPONSE_BYTES,
+                    )
+                else:
+                    transport = httpx.ASGITransport(app=_bounded_world_response(run_app))
+                    async with httpx.AsyncClient(
+                        transport=transport, base_url="http://run.internal",
+                        timeout=httpx.Timeout(65.0),
+                    ) as client:
+                        upstream = await client.request(
+                            request.method, upstream_path,
+                            params=list(request.query_params.multi_items()),
+                            content=raw, headers=forwarded_headers)
+                    upstream_status = upstream.status_code
+                    upstream_content = upstream.content
+                    upstream_headers = {k.lower(): v for k, v in upstream.headers.items()}
+        except (_ProxyResponseLimitExceeded, WorkerResponseTooLarge):
             raise _generic_error(502, "upstream_response_too_large") from None
         except Exception:
             raise _generic_error(503, "service_unavailable") from None
-        if len(upstream.content) > MAX_PROXY_RESPONSE_BYTES:
+        if len(upstream_content) > MAX_PROXY_RESPONSE_BYTES:
             raise _generic_error(502, "upstream_response_too_large")
         headers: dict[str, str] = {"Cache-Control": "no-store"}
         for name in ("mcp-session-id", "www-authenticate"):
-            if name in upstream.headers:
-                headers[name] = upstream.headers[name]
-        if upstream.status_code == 401:
+            if name in upstream_headers:
+                headers[name] = upstream_headers[name]
+        if upstream_status == 401:
             base = _public_base_url(request)
             headers["WWW-Authenticate"] = (
                 f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp"')
         return Response(
-            content=upstream.content, status_code=upstream.status_code,
-            media_type=upstream.headers.get("content-type", "application/json").split(";", 1)[0],
+            content=upstream_content, status_code=upstream_status,
+            media_type=upstream_headers.get("content-type", "application/json").split(";", 1)[0],
             headers=headers)
 
     @app.get("/.well-known/oauth-protected-resource")
@@ -1898,8 +1935,9 @@ def create_hosted_app(
                 raise _generic_error(404, "not_found")
             handle = await run_handle(tenant_id, _uuid_attribute(record, "run_id"))
             await admit_run_write(handle)
-            result = await _invoke_world(
-                handle.world.runtime.external.create_authorization_code,
+            result, _ = await call_external(
+                handle,
+                "create_authorization_code",
                 str(_uuid_attribute(record, "run_connection_id", "id")),
                 tenant_id=str(tenant_id), owner_id=str(principal.user_id),
                 client_id=client_id, redirect_uri=redirect_uri,
@@ -1947,8 +1985,9 @@ def create_hosted_app(
                 raise _generic_error(404, "not_found")
             handle = await run_handle(body.tenant_id, _uuid_attribute(record, "run_id"))
             await admit_run_write(handle)
-            result = await _invoke_world(
-                handle.world.runtime.external.create_authorization_code,
+            result, _ = await call_external(
+                handle,
+                "create_authorization_code",
                 str(_uuid_attribute(record, "run_connection_id", "id")),
                 tenant_id=str(body.tenant_id), owner_id=str(principal.user_id),
                 client_id=body.client_id, redirect_uri=body.redirect_uri,

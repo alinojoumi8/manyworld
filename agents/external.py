@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import secrets
 import sqlite3
+import threading
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -138,6 +139,19 @@ class ExternalAgentService:
         self.lease_seconds = max(10, min(int(gateway.get("lease_seconds", 60)), 300))
         self.decision_seconds = max(10, min(int(gateway.get("decision_seconds", 120)), 600))
         self.requests_per_minute = max(10, min(int(gateway.get("requests_per_minute", 240)), 10_000))
+        self._turn_waiters_lock = threading.Lock()
+        self._turn_waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+
+    def _notify_turn_waiters(self) -> None:
+        """Wake any coroutine waiting in ``collect_online_turns`` immediately."""
+        with self._turn_waiters_lock:
+            waiters = tuple(self._turn_waiters)
+        for loop, event in waiters:
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(event.set)
+                except RuntimeError:
+                    pass
 
     # -- human control plane -------------------------------------------------
     def create_connection(
@@ -270,6 +284,7 @@ class ExternalAgentService:
                 "AND revoked_at IS NULL", (now, connection_id))
         self._audit(connection_id, f"connection.{status}", "changed", {})
         self.store.commit()
+        self._notify_turn_waiters()
         return self.connection(connection_id, owner_id=owner_id,
                                tenant_id=tenant_id, admin=admin)
 
@@ -301,6 +316,7 @@ class ExternalAgentService:
         self._close_pending(connection_id, "credentials_revoked")
         self._audit(connection_id, "credential.revoked", "changed", {})
         self.store.commit()
+        self._notify_turn_waiters()
         return {"ok": True, "revoked": int(cursor.rowcount or 0)}
 
     def bind_arrival(self, schedule_event_id: int, actor_id: int, tick: int) -> dict[str, Any] | None:
@@ -781,28 +797,43 @@ class ExternalAgentService:
                 self._replay_decisions(tick, before_night=True)
                 self._restore_replay_commons(tick)
             return
-        while True:
-            now = _now()
-            rows = self.store.query(
-                "SELECT t.id,t.connection_id,t.deadline_at,t.status,t.event_cursor,c.actor_id "
-                "FROM external_agent_turns t JOIN external_agent_connections c "
-                "ON c.id=t.connection_id JOIN agents a ON a.id=c.actor_id "
-                "WHERE t.target_tick=? AND t.status='open' AND c.status='active' "
-                "AND c.tier='actor' AND a.alive=1 AND c.lease_expires_at>? "
-                "ORDER BY c.actor_id,c.id", (int(tick), _iso(now)))
-            rows = [row for row in rows if self._turn_actor(int(row["actor_id"]))
-                    and not residence_changed_after(self.economy, int(row["actor_id"]), int(row["event_cursor"]))]
-            if not rows:
-                break
-            pending = [row for row in rows if _parse_time(row["deadline_at"]) > now]
-            if not pending:
-                break
-            delay = min(
-                0.25,
-                max(0.01, min(
-                    (_parse_time(row["deadline_at"]) - now).total_seconds()
-                    for row in pending)))
-            await asyncio.sleep(delay)
+        loop = asyncio.get_running_loop()
+        turn_changed = asyncio.Event()
+        waiter = (loop, turn_changed)
+        with self._turn_waiters_lock:
+            self._turn_waiters.add(waiter)
+        try:
+            while True:
+                turn_changed.clear()
+                now = _now()
+                rows = self.store.query(
+                    "SELECT t.id,t.connection_id,t.deadline_at,t.status,t.event_cursor,c.actor_id "
+                    "FROM external_agent_turns t JOIN external_agent_connections c "
+                    "ON c.id=t.connection_id JOIN agents a ON a.id=c.actor_id "
+                    "WHERE t.target_tick=? AND t.status='open' AND c.status='active' "
+                    "AND c.tier='actor' AND a.alive=1 AND c.lease_expires_at>? "
+                    "ORDER BY c.actor_id,c.id", (int(tick), _iso(now)))
+                rows = [row for row in rows if self._turn_actor(int(row["actor_id"]))
+                        and not residence_changed_after(self.economy, int(row["actor_id"]), int(row["event_cursor"]))]
+                if not rows:
+                    break
+                pending = [row for row in rows if _parse_time(row["deadline_at"]) > now]
+                if not pending:
+                    break
+                # Sleep until the earliest deadline or an explicit turn-state
+                # change event, with a coarse safety cap for out-of-band DB edits.
+                delay = min(
+                    5.0,
+                    max(0.005, min(
+                        (_parse_time(row["deadline_at"]) - now).total_seconds()
+                        for row in pending)))
+                try:
+                    await asyncio.wait_for(turn_changed.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            with self._turn_waiters_lock:
+                self._turn_waiters.discard(waiter)
         now = _now()
         open_rows = self.store.query(
             "SELECT t.id,t.connection_id,t.event_cursor,c.actor_id,c.lease_expires_at "
@@ -1263,6 +1294,7 @@ class ExternalAgentService:
         self._audit(auth["id"], "action.submitted", "allowed" if status == "queued" else "denied",
                     {"submission_id": submission_id, "target_tick": target_tick, "status": status})
         self.store.commit()
+        self._notify_turn_waiters()
         receipt = self.receipt(auth, submission_id)
         receipt["submission_event_id"] = event_id
         return receipt

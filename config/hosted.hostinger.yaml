@@ -20,6 +20,7 @@ runtime:
   checkpoint_directory: /var/lib/agent-economy/checkpoints
   writer_lease_seconds: 60
   shutdown_grace_seconds: 30
+  worker_mode: process
   recovery_mode: litestream
   litestream_config: /app/deploy/hostinger/litestream.yml
   litestream_binary: /usr/local/bin/litestream

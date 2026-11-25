@@ -319,6 +319,7 @@ jobs:
           tests/test_hosted_security.py
           tests/test_hosted_storage.py
           tests/test_hosted_supervisor.py
+          tests/test_hosted_worker_isolation.py
           --basetemp "${{ runner.temp }}/ae-hosted-security"
 
   semantics20-core:

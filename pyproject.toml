@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "manyworld"
+version = "0.9.0"
+description = "Deterministic agent-city economic simulation and hosted multi-tenant platform"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "websockets>=12",
+    "PyYAML>=6",
+    "httpx>=0.27",
+    "certifi>=2026.10.18",
+    "pydantic>=2",
+    "python-dotenv>=1.0",
+    "Jinja2>=3.1,<4",
+    "psutil>=7,<8",
+]
+
+[project.optional-dependencies]
+hosted = [
+    "psycopg[binary,pool]>=3.2,<3.4",
+    "boto3>=1.35,<2",
+    "prometheus-client>=0.21,<1",
+]
+research = [
+    "duckdb>=1.1,<2",
+    "pandas>=2.3.3,<4",
+]
+dev = [
+    "httpx2>=2.13.1,<3",
+    "pytest>=8",
+    "hypothesis>=6,<7",
+    "ruff>=0.8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+exclude = ["dashboard", "server/static", "reports/out", ".venv"]
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]

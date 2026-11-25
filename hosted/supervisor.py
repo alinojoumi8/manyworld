@@ -36,6 +36,7 @@ from run import open_run
 from run_config import load_config
 from server.app import create_app
 from hosted.snapshot_retention import prune_local_snapshots
+from hosted.worker_client import WorkerControllerProxy, WorkerProcessClient
 
 logger = get_logger("hosted.supervisor")
 _TERMINAL_RUN_STATUSES = frozenset({"stopped", "failed", "archived"})
@@ -177,7 +178,7 @@ def _profile_slug(value: Any) -> str:
 
 @dataclass
 class RunHandle:
-    """One loaded tenant run and its independently scoped ASGI application."""
+    """One loaded tenant run and its independently scoped ASGI application or worker."""
 
     tenant_id: str
     public_run_id: str
@@ -191,6 +192,7 @@ class RunHandle:
     controller: Any
     lease_token: Any
     catalog_record: Any
+    worker: WorkerProcessClient | None = None
     snapshot_sequence: int = 0
     snapshot_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     snapshot_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
@@ -198,6 +200,7 @@ class RunHandle:
     snapshot_failed: bool = False
     observed_controller_task: asyncio.Task[Any] | None = None
     lease_task: asyncio.Task[Any] | None = None
+    exit_task: asyncio.Task[Any] | None = None
     event_loop: asyncio.AbstractEventLoop | None = None
     lease_lost: bool = False
     closed: bool = False
@@ -205,7 +208,46 @@ class RunHandle:
     @property
     def database_path(self) -> Path:
         """Internal-only path used by snapshot code; never serialize this."""
-        return Path(self.world.store.path)
+        if self.world is not None:
+            return Path(self.world.store.path)
+        return self.data_dir / f"{self.world_run_id}.db"
+
+    @property
+    def worker_pid(self) -> int | None:
+        return self.worker.pid if self.worker is not None else None
+
+    @property
+    def current_tick(self) -> int:
+        if self.world is not None:
+            return int(self.world.store.tick)
+        if self.worker is not None:
+            return int(self.worker.tick)
+        return 0
+
+    @property
+    def current_world_status(self) -> str:
+        if self.world is not None:
+            return str(self.world.status)
+        if self.worker is not None:
+            return str(self.worker.world_status)
+        return "paused"
+
+    async def status(self) -> dict[str, Any]:
+        """Return sanitized run status for hosted WebSocket initial frames."""
+        if self.worker is not None:
+            data = await self.worker.fetch_status()
+            return {
+                key: value
+                for key, value in data.items()
+                if key not in {"pid", "world_run_id", "world_status", "schema_version"}
+            }
+        if self.controller is not None and hasattr(self.controller, "run_status_payload"):
+            return dict(self.controller.run_status_payload())
+        return {
+            "tick": self.current_tick,
+            "status": self.current_world_status,
+            "running": False,
+        }
 
     def status(self) -> dict[str, Any]:
         """Return a path-free status document safe for hosted APIs."""
@@ -214,8 +256,8 @@ class RunHandle:
             "run_id": self.public_run_id,
             "tenant_id": self.tenant_id,
             "profile_slug": self.profile_slug,
-            "status": str(_record_value(record, "status", self.world.status)),
-            "tick": int(self.world.store.tick),
+            "status": str(_record_value(record, "status", self.current_world_status)),
+            "tick": self.current_tick,
             "snapshot_failed": self.snapshot_failed,
             "snapshot": (
                 {
@@ -254,8 +296,12 @@ class HostedRunSupervisor:
         storage_policy: StoragePolicy | None = None,
         snapshot_keep_last: int = 0,
         streaming_backup: Any = None,
+        worker_mode: str = "inprocess",
+        worker_startup_timeout_seconds: float = 30.0,
         run_id_factory: Callable[[], UUID | str] = uuid4,
     ) -> None:
+        if worker_mode not in {"inprocess", "process"}:
+            raise ValueError("worker_mode must be 'inprocess' or 'process'")
         if not isinstance(max_loaded_runs, int) or isinstance(max_loaded_runs, bool):
             raise ValueError("max_loaded_runs must be an integer")
         if not (1 <= max_loaded_runs <= 1000):
@@ -304,6 +350,8 @@ class HostedRunSupervisor:
         self.storage_policy = storage_policy
         self.snapshot_keep_last = snapshot_keep_last
         self.streaming_backup = streaming_backup
+        self.worker_mode = worker_mode
+        self.worker_startup_timeout_seconds = float(worker_startup_timeout_seconds)
         self.profiles = normalized_profiles
         self.instance_id = resolved_instance_id.strip()
         self.max_loaded_runs = max_loaded_runs
@@ -440,25 +488,41 @@ class HostedRunSupervisor:
             work_dir, data_dir = self._run_directories(tenant, public_id)
 
         world = None
+        worker: WorkerProcessClient | None = None
         record = None
         lease_token = None
         try:
             await asyncio.to_thread(self._check_storage, tenant)
             bounded = self._bounded_config(config, work_dir)
-            _, world, world_run_id = await asyncio.to_thread(
-                open_run, bounded, None, None, data_dir=data_dir
-            )
-            world.status = "paused"
-            world.store.set_meta(status="paused")
-            world.store.commit()
-            meta = world.store.get_meta()
+            if self.worker_mode == "process":
+                worker = await WorkerProcessClient.spawn(
+                    mode="create",
+                    config=bounded,
+                    data_dir=data_dir,
+                    snapshot_interval_ticks=self.snapshot_interval_ticks,
+                    streaming_backup_enabled=self.streaming_backup is not None,
+                    tenant_id=tenant,
+                    public_run_id=public_id,
+                    timeout_seconds=self.worker_startup_timeout_seconds,
+                )
+                world_run_id = worker.world_run_id
+                created_schema_version = worker.schema_version
+            else:
+                _, world, world_run_id = await asyncio.to_thread(
+                    open_run, bounded, None, None, data_dir=data_dir
+                )
+                world.status = "paused"
+                world.store.set_meta(status="paused")
+                world.store.commit()
+                meta = world.store.get_meta()
+                created_schema_version = int(meta["schema_version"])
             record = await asyncio.to_thread(
                 self.catalog.create_run,
                 tenant,
                 owner_user_id=owner,
                 run_key=world_run_id,
                 display_name=name,
-                schema_version=int(meta["schema_version"]),
+                schema_version=created_schema_version,
                 engine_semantics_version=semantics_version(bounded, default=2),
                 catalog={
                     "profile_slug": slug,
@@ -487,18 +551,32 @@ class HostedRunSupervisor:
             if updated is None:
                 raise WriterLeaseLost(f"writer lease lost while creating run {public_id}")
             record = updated
-            handle = self._build_handle(
-                tenant=tenant,
-                public_id=public_id,
-                owner=owner,
-                slug=slug,
-                work_dir=work_dir,
-                data_dir=data_dir,
-                world_run_id=world_run_id,
-                world=world,
-                lease_token=lease_token,
-                record=record,
-            )
+            if worker is not None:
+                handle = self._build_worker_handle(
+                    tenant=tenant,
+                    public_id=public_id,
+                    owner=owner,
+                    slug=slug,
+                    work_dir=work_dir,
+                    data_dir=data_dir,
+                    world_run_id=world_run_id,
+                    worker=worker,
+                    lease_token=lease_token,
+                    record=record,
+                )
+            else:
+                handle = self._build_handle(
+                    tenant=tenant,
+                    public_id=public_id,
+                    owner=owner,
+                    slug=slug,
+                    work_dir=work_dir,
+                    data_dir=data_dir,
+                    world_run_id=world_run_id,
+                    world=world,
+                    lease_token=lease_token,
+                    record=record,
+                )
             async with self._handles_lock:
                 if len(self._handles) >= self.max_loaded_runs:
                     raise RunCapacityExceeded("hosted loaded-run limit reached")
@@ -529,6 +607,8 @@ class HostedRunSupervisor:
                     )
                 except Exception:
                     pass
+            if worker is not None:
+                await worker.force_terminate()
             if world is not None:
                 world.close()
             async with self._handles_lock:
@@ -586,6 +666,37 @@ class HostedRunSupervisor:
         world.on_tick = hosted_tick_boundary
         return handle
 
+    def _build_worker_handle(
+        self,
+        *,
+        tenant: str,
+        public_id: str,
+        owner: str,
+        slug: str,
+        work_dir: Path,
+        data_dir: Path,
+        world_run_id: str,
+        worker: WorkerProcessClient,
+        lease_token: Any,
+        record: Any,
+    ) -> RunHandle:
+        return RunHandle(
+            tenant_id=tenant,
+            public_run_id=public_id,
+            owner_user_id=owner,
+            profile_slug=slug,
+            work_dir=work_dir,
+            data_dir=data_dir,
+            world_run_id=world_run_id,
+            world=None,
+            app=None,
+            controller=WorkerControllerProxy(worker),
+            lease_token=lease_token,
+            catalog_record=record,
+            worker=worker,
+            snapshot_sequence=self._snapshot_sequence(record),
+        )
+
     async def get_handle(
         self, tenant_id: Any, run_id: Any, *, load: bool = True
     ) -> RunHandle | None:
@@ -596,9 +707,14 @@ class HostedRunSupervisor:
         if handle is not None:
             if handle.tenant_id != tenant or handle.closed:
                 return None
-            if handle.lease_lost:
-                raise WriterLeaseLost(f"writer lease was lost for run {public_id}")
-            return handle
+            if handle.worker is not None and not handle.worker.alive:
+                await self._handle_worker_crash(handle)
+                handle = None
+            else:
+                if handle.lease_lost:
+                    raise WriterLeaseLost(f"writer lease was lost for run {public_id}")
+                self.bind_event_loop(handle)
+                return handle
         record = await asyncio.to_thread(self.catalog.get_run, tenant, public_id)
         if record is None or not load:
             return None
@@ -686,6 +802,7 @@ class HostedRunSupervisor:
             raise WriterLeaseUnavailable(f"writer lease unavailable for run {public_id}")
 
         world = None
+        worker: WorkerProcessClient | None = None
         try:
             database = data_dir / f"{world_run_id}.db"
             if not database.is_file():
@@ -698,12 +815,37 @@ class HostedRunSupervisor:
             if not renewed:
                 raise WriterLeaseLost("writer lease lost during recovery")
             operational = self._bounded_config({}, work_dir)
-            _, world, opened_run_id = await asyncio.to_thread(
-                open_run, operational, world_run_id, None, data_dir=data_dir)
-            world.config["checkpoint_dir"] = operational["checkpoint_dir"]
-            world.config["report_dir"] = operational["report_dir"]
-            if self.streaming_backup is not None:
-                world.checkpoint_every = 0
+            if self.worker_mode == "process":
+                durable_agents = await asyncio.to_thread(
+                    self.catalog.list_external_agents_for_run, tenant, public_id
+                )
+                reconcile_payload = [
+                    {
+                        "run_connection_id": str(_record_value(item, "run_connection_id")),
+                        "status": str(_record_value(item, "status", "")),
+                    }
+                    for item in durable_agents
+                ]
+                worker = await WorkerProcessClient.spawn(
+                    mode="open",
+                    config=operational,
+                    data_dir=data_dir,
+                    run_key=world_run_id,
+                    snapshot_interval_ticks=self.snapshot_interval_ticks,
+                    streaming_backup_enabled=self.streaming_backup is not None,
+                    tenant_id=tenant,
+                    public_run_id=public_id,
+                    reconcile_external=reconcile_payload,
+                    timeout_seconds=self.worker_startup_timeout_seconds,
+                )
+                opened_run_id = worker.world_run_id
+            else:
+                _, world, opened_run_id = await asyncio.to_thread(
+                    open_run, operational, world_run_id, None, data_dir=data_dir)
+                world.config["checkpoint_dir"] = operational["checkpoint_dir"]
+                world.config["report_dir"] = operational["report_dir"]
+                if self.streaming_backup is not None:
+                    world.checkpoint_every = 0
             if opened_run_id != world_run_id:
                 raise HostedRunError("resumed simulator run key changed unexpectedly")
             recorded_schema = int(_record_value(record, "schema_version", SCHEMA_VERSION))
@@ -718,14 +860,15 @@ class HostedRunSupervisor:
                 )
                 if not schema_synced:
                     raise WriterLeaseLost(f"writer lease lost while updating schema for run {public_id}")
-            await asyncio.to_thread(
-                self._reconcile_external_connections, world, tenant, public_id
-            )
-            world.status = "paused"
-            world._pause_requested = False
-            world._stop_requested = False
-            world.store.set_meta(status="paused")
-            world.store.commit()
+            if world is not None:
+                await asyncio.to_thread(
+                    self._reconcile_external_connections, world, tenant, public_id
+                )
+                world.status = "paused"
+                world._pause_requested = False
+                world._stop_requested = False
+                world.store.set_meta(status="paused")
+                world.store.commit()
             if str(_record_value(record, "status", "")) in _TERMINAL_RUN_STATUSES:
                 # Reading a stopped run reopens its world for projections, but
                 # must not relabel the catalog row: only a control transition
@@ -742,22 +885,39 @@ class HostedRunSupervisor:
                 )
                 if updated is None:
                     raise WriterLeaseLost(f"writer lease lost while opening run {public_id}")
-            handle = self._build_handle(
-                tenant=tenant,
-                public_id=public_id,
-                owner=owner,
-                slug=slug,
-                work_dir=work_dir,
-                data_dir=data_dir,
-                world_run_id=world_run_id,
-                world=world,
-                lease_token=lease_token,
-                record=updated,
-            )
+            if worker is not None:
+                handle = self._build_worker_handle(
+                    tenant=tenant,
+                    public_id=public_id,
+                    owner=owner,
+                    slug=slug,
+                    work_dir=work_dir,
+                    data_dir=data_dir,
+                    world_run_id=world_run_id,
+                    worker=worker,
+                    lease_token=lease_token,
+                    record=updated,
+                )
+            else:
+                handle = self._build_handle(
+                    tenant=tenant,
+                    public_id=public_id,
+                    owner=owner,
+                    slug=slug,
+                    work_dir=work_dir,
+                    data_dir=data_dir,
+                    world_run_id=world_run_id,
+                    world=world,
+                    lease_token=lease_token,
+                    record=updated,
+                )
             async with self._handles_lock:
                 existing = self._handles.get(public_id)
                 if existing is not None:
-                    world.close()
+                    if worker is not None:
+                        await worker.force_terminate()
+                    if world is not None:
+                        world.close()
                     await asyncio.to_thread(
                         self.catalog.release_writer_lease,
                         tenant,
@@ -772,6 +932,8 @@ class HostedRunSupervisor:
             self._start_lease_heartbeat(handle)
             return handle
         except BaseException:
+            if worker is not None:
+                await worker.force_terminate()
             if world is not None:
                 world.close()
             try:
@@ -858,6 +1020,70 @@ class HostedRunSupervisor:
                 prior_loop.call_soon_threadsafe(lease_task.cancel)
             handle.lease_task = None
         self._start_lease_heartbeat(handle)
+        if handle.worker is not None and not handle.closed:
+            handle.worker.start_event_stream(
+                on_boundary=lambda reason, _tick, _status: self._schedule_snapshot_threadsafe(
+                    handle, reason
+                )
+            )
+            self._start_worker_exit_watcher(handle)
+
+    def _start_worker_exit_watcher(self, handle: RunHandle) -> None:
+        if handle.worker is None or handle.closed:
+            return
+        loop = asyncio.get_running_loop()
+        if handle.exit_task is not None:
+            if not handle.exit_task.done() and handle.exit_task.get_loop() is loop:
+                return
+            prior_loop = handle.exit_task.get_loop()
+            if not handle.exit_task.done() and prior_loop.is_running():
+                prior_loop.call_soon_threadsafe(handle.exit_task.cancel)
+            handle.exit_task = None
+
+        async def watch_exit() -> None:
+            assert handle.worker is not None
+            rc = await handle.worker.wait_exit()
+            if handle.closed:
+                return
+            operational_log(
+                logger,
+                logging.ERROR,
+                "hosted.worker.exited_unexpectedly",
+                run_id=handle.public_run_id,
+                pid=handle.worker.pid,
+                returncode=rc,
+            )
+            await self._handle_worker_crash(handle)
+
+        handle.exit_task = asyncio.create_task(watch_exit())
+
+    async def _handle_worker_crash(self, handle: RunHandle) -> None:
+        if handle.closed:
+            return
+        handle.closed = True
+        if handle.worker is not None:
+            await handle.worker.force_terminate()
+        if handle.lease_task is not None:
+            lease_task = handle.lease_task
+            handle.lease_task = None
+            task_loop = lease_task.get_loop()
+            if task_loop is asyncio.get_running_loop() and not lease_task.done():
+                lease_task.cancel()
+                await asyncio.gather(lease_task, return_exceptions=True)
+            elif not lease_task.done() and task_loop.is_running():
+                task_loop.call_soon_threadsafe(lease_task.cancel)
+        try:
+            await asyncio.to_thread(
+                self.catalog.release_writer_lease,
+                handle.tenant_id,
+                handle.public_run_id,
+                token=handle.lease_token,
+            )
+        except Exception:
+            pass
+        async with self._handles_lock:
+            if self._handles.get(handle.public_run_id) is handle:
+                self._handles.pop(handle.public_run_id, None)
 
     def _schedule_snapshot_threadsafe(self, handle: RunHandle, reason: str) -> None:
         loop = handle.event_loop or handle.controller.loop
@@ -919,7 +1145,7 @@ class HostedRunSupervisor:
                         self._check_storage, handle.tenant_id,
                         additional_bytes=2 * database_bytes(handle.database_path))
                 handle.snapshot_sequence += 1
-                tick = int(handle.world.store.tick)
+                tick = handle.current_tick
                 snapshot_id = f"t{tick:012d}-s{handle.snapshot_sequence:08d}-{reason}"
                 metadata = await asyncio.to_thread(
                     publish_sqlite_snapshot,
@@ -975,7 +1201,7 @@ class HostedRunSupervisor:
                     # invalidate a good backup or hide it from the operator.
                     operational_log(logger, logging.WARNING, "hosted.storage.retention_failed",
                                     run_id=handle.public_run_id, error_type=type(exc).__name__)
-            world_status = str(handle.world.status)
+            world_status = handle.current_world_status
             current_status = str(_record_value(handle.catalog_record, "status", ""))
             if reason == "stop" or world_status == "finished":
                 status = "stopped"
@@ -1029,7 +1255,13 @@ class HostedRunSupervisor:
         if handle.snapshot_failed or handle.closed:
             return
         handle.snapshot_failed = True
-        handle.world.request_pause()
+        if handle.world is not None:
+            handle.world.request_pause()
+        elif handle.worker is not None and handle.worker.alive:
+            try:
+                await handle.worker.control("pause", {}, timeout=5.0)
+            except Exception:
+                handle.worker.kill_now()
         current = asyncio.current_task()
         for task in tuple(handle.snapshot_tasks):
             if task is not current and not task.done():
@@ -1075,6 +1307,10 @@ class HostedRunSupervisor:
         if method.upper() != "POST":
             return
         if inner_path not in {"/api/run/start", "/api/run/pause", "/api/run/stop"}:
+            return
+        if handle.worker is not None:
+            # Isolated workers emit explicit _worker_boundary events over their
+            # internal NDJSON stream on tick, pause, and stop transitions.
             return
         task = handle.controller.task
         if task is not None and not task.done():
@@ -1144,7 +1380,10 @@ class HostedRunSupervisor:
     @staticmethod
     def _mark_lease_lost(handle: RunHandle) -> None:
         handle.lease_lost = True
-        handle.world.request_pause()
+        if handle.world is not None:
+            handle.world.request_pause()
+        if handle.worker is not None:
+            handle.worker.kill_now()
 
     async def close_run(self, handle: RunHandle) -> None:
         if handle.closed:
@@ -1155,16 +1394,29 @@ class HostedRunSupervisor:
         def remaining() -> float:
             return max(0.001, deadline - loop.time())
 
-        controller_task = handle.controller.task
-        if controller_task is not None and not controller_task.done():
-            handle.world.request_pause()
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(controller_task), timeout=remaining()
-                )
-            except asyncio.TimeoutError:
-                controller_task.cancel()
-                await asyncio.gather(controller_task, return_exceptions=True)
+        if handle.worker is not None:
+            # Cancel exit watcher before intentional shutdown so it is not
+            # misclassified as a crash.
+            if handle.exit_task is not None and not handle.exit_task.done():
+                exit_loop = handle.exit_task.get_loop()
+                if exit_loop is loop:
+                    handle.exit_task.cancel()
+                    await asyncio.gather(handle.exit_task, return_exceptions=True)
+                elif exit_loop.is_running():
+                    exit_loop.call_soon_threadsafe(handle.exit_task.cancel)
+                handle.exit_task = None
+            await handle.worker.shutdown(timeout_seconds=remaining())
+        else:
+            controller_task = handle.controller.task
+            if controller_task is not None and not controller_task.done():
+                handle.world.request_pause()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(controller_task), timeout=remaining()
+                    )
+                except asyncio.TimeoutError:
+                    controller_task.cancel()
+                    await asyncio.gather(controller_task, return_exceptions=True)
         try:
             if not handle.lease_lost:
                 await asyncio.wait_for(self.drain_snapshots(handle), timeout=remaining())
@@ -1173,7 +1425,7 @@ class HostedRunSupervisor:
                     await asyncio.wait_for(
                         self.snapshot_boundary(
                             handle,
-                            "stop" if handle.world.status == "finished" else "pause",
+                            "stop" if handle.current_world_status == "finished" else "pause",
                         ),
                         timeout=remaining(),
                     )
@@ -1189,6 +1441,15 @@ class HostedRunSupervisor:
                 task.cancel()
             if pending_snapshots:
                 await asyncio.gather(*pending_snapshots, return_exceptions=True)
+            if handle.exit_task is not None:
+                exit_task = handle.exit_task
+                exit_loop = exit_task.get_loop()
+                if exit_loop is asyncio.get_running_loop() and not exit_task.done():
+                    exit_task.cancel()
+                    await asyncio.gather(exit_task, return_exceptions=True)
+                elif not exit_task.done() and exit_loop.is_running():
+                    exit_loop.call_soon_threadsafe(exit_task.cancel)
+                handle.exit_task = None
             if handle.lease_task is not None:
                 lease_task = handle.lease_task
                 task_loop = lease_task.get_loop()
@@ -1204,7 +1465,10 @@ class HostedRunSupervisor:
                 handle.public_run_id,
                 token=handle.lease_token,
             )
-            handle.world.close()
+            if handle.worker is not None:
+                await handle.worker.force_terminate()
+            if handle.world is not None:
+                handle.world.close()
             async with self._handles_lock:
                 self._handles.pop(handle.public_run_id, None)
 

@@ -133,6 +133,7 @@ class HostedRuntimeConfig:
     litestream_binary: str = "litestream"
     instance_id: str | None = None
     trusted_proxies: tuple[str, ...] = ()
+    worker_mode: str = "inprocess"
 
     def __post_init__(self) -> None:
         from server.request_limits import parse_trusted_proxies
@@ -143,6 +144,8 @@ class HostedRuntimeConfig:
         _bounded_int(self.writer_lease_seconds, "writer_lease_seconds", 5, 3_600)
         if self.recovery_mode not in {"snapshot", "litestream"}:
             raise ValueError("recovery_mode must be snapshot or litestream")
+        if self.worker_mode not in {"inprocess", "process"}:
+            raise ValueError("worker_mode must be inprocess or process")
         minimum_interval = 0 if self.recovery_mode == "litestream" else 1
         _bounded_int(self.snapshot_interval_ticks, "snapshot_interval_ticks", minimum_interval, 1_000_000)
         _bounded_int(self.shutdown_grace_seconds, "shutdown_grace_seconds", 1, 3_600)
@@ -232,6 +235,7 @@ class HostedConfig:
                 "storage_policy": self.runtime.storage_policy.as_dict() if self.runtime.storage_policy else None,
                 "snapshot_keep_last": self.runtime.snapshot_keep_last,
                 "recovery_mode": self.runtime.recovery_mode,
+                "worker_mode": self.runtime.worker_mode,
             },
         }
 
@@ -440,9 +444,14 @@ def load_hosted_config(path: str | Path, *, environ: Mapping[str, str] | None = 
         runtime,
         {"run_directory", "snapshot_directory", "writer_lease_seconds", "snapshot_interval_ticks", "shutdown_grace_seconds",
          "checkpoint_directory", "storage_policy", "snapshot_keep_last", "recovery_mode", "litestream_config",
-         "litestream_binary", "instance_id", "trusted_proxies"},
+         "litestream_binary", "instance_id", "trusted_proxies", "worker_mode"},
         label="runtime config",
     )
+    raw_worker_mode = runtime.get("worker_mode")
+    if raw_worker_mode is None:
+        worker_mode = environment.get("AGENT_ECONOMY_WORKER_MODE", "").strip() or "inprocess"
+    else:
+        worker_mode = str(raw_worker_mode).strip()
     raw_proxies = runtime.get("trusted_proxies")
     if raw_proxies is None:
         env_proxies = environment.get("AGENT_ECONOMY_TRUSTED_PROXIES", "").strip()
@@ -507,6 +516,7 @@ def load_hosted_config(path: str | Path, *, environ: Mapping[str, str] | None = 
             litestream_binary=runtime.get("litestream_binary", "litestream"),
             instance_id=instance_id,
             trusted_proxies=trusted_proxies,
+            worker_mode=worker_mode,
         ),
     )
 
@@ -672,6 +682,7 @@ def create_supervisor(
         storage_policy=config.runtime.storage_policy,
         snapshot_keep_last=config.runtime.snapshot_keep_last,
         streaming_backup=create_litestream_backup(config.runtime),
+        worker_mode=config.runtime.worker_mode,
     )
 
 
