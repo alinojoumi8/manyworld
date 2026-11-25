@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createBrowserRouter, useLocation } from "react-router";
 import { RouterProvider } from "react-router/dom";
 import "./design/tokens.css";
-import App from "./App";
+import App, { LocalRoutes } from "./App";
 import "./index.css";
 import "./civic-weather-room.css";
 import "./ui/ui.css";
@@ -30,14 +30,16 @@ function RouteScrollReset() {
 }
 
 const router = createBrowserRouter([{ path: "*", element: <>
-  <App />
+  <LocalRoutes />
   <RouteScrollReset />
 </> }]);
 
+// Keep RouterProvider mounted inside App's local branch so hosted mode owns its
+// own in-memory Data Router without mutating the "/" hosted document path.
 createRoot(document.getElementById("root")).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
+      <App localRouter={router} renderLocalRouter={active => <RouterProvider router={active} />} />
     </QueryClientProvider>
   </StrictMode>,
 );

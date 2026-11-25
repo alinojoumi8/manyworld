@@ -1,10 +1,10 @@
 import { useEffect, useReducer, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { apiRouting, observatoryWebSocketUrl } from "../hostedRouting.js";
 import { announcedCursor, initialCursorState, reduceCursorState } from "./cursorReducer";
 
 function socketUrl(): string {
-  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${window.location.host}/ws`;
+  return observatoryWebSocketUrl(window.location);
 }
 
 export function useProjectionSocket(historical: boolean, enabled = true) {
@@ -47,6 +47,12 @@ export function useProjectionSocket(historical: boolean, enabled = true) {
       socket.addEventListener("message", event => {
         try {
           const message = JSON.parse(event.data);
+          // Hosted WebSockets deliver run_status + tick frames without a local
+          // projection hello handshake; skip raw projection_delta frames when
+          // no hello established a cursor lineage so tick updates stay live.
+          if (apiRouting().hosted && !projectionProtocol.current && message.type === "projection_delta") {
+            return;
+          }
           const before = cursor.current;
           const nextCursor = Number(message.event_cursor);
           if (message.type === "hello") {
@@ -99,9 +105,10 @@ export function useProjectionSocket(historical: boolean, enabled = true) {
             const nextTick = Number(message.tick);
             const previousTick = legacyTick.current;
             legacyTick.current = Number.isFinite(nextTick) ? nextTick : previousTick;
-            if (!historical && !projectionProtocol.current && previousTick !== null
-                && Number.isFinite(nextTick) && nextTick > previousTick) {
+            if (!historical && !projectionProtocol.current && Number.isFinite(nextTick)
+                && (apiRouting().hosted || (previousTick !== null && nextTick > previousTick))) {
               queryClient.invalidateQueries({ queryKey: ["world-os"] });
+              queryClient.invalidateQueries({ queryKey: ["city-run-status"] });
             }
           }
           const deltaAccepted = (

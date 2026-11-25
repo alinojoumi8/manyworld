@@ -10,17 +10,17 @@ from pathlib import Path
 import secrets
 import sqlite3
 import threading
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from engine.core import Economy
-from engine.local_participation import residence_changed_after, is_local
-from engine.store import load_json, open_read_only_connection
-from world.event_visibility import (
+from engine.event_visibility import (
     PUBLIC_REPORTABLE_EVENT_KINDS,
     public_event_payload,
 )
+from engine.local_participation import residence_changed_after, is_local
+from engine.store import load_json, open_read_only_connection
 from .external_contract import MAX_OAUTH_CLIENTS, ExternalAgentError, hash_external_credential
 from .participant import ParticipantError, ParticipantService
 
@@ -125,11 +125,19 @@ class ExternalAgentService:
             if residence_changed_after(self.economy, actor_id, int(turn["event_cursor"])):
                 self._close_pending(connection_id, "residence_changed", target_tick=int(turn["target_tick"]))
 
-    def __init__(self, economy: Economy, participant: ParticipantService, config: dict):
+    def __init__(
+        self,
+        economy: Economy,
+        participant: ParticipantService,
+        config: dict,
+        *,
+        commons_factory: Callable[[Economy], Any] | None = None,
+    ):
         self.economy = economy
         self.store = economy.store
         self.participant = participant
         self.config = config
+        self._commons_factory = commons_factory
         gateway = config.get("external_gateway", {})
         self.enabled = bool(gateway.get("enabled", True))
         self.audience = str(gateway.get("audience", "agent-economy"))[:200]
@@ -1050,9 +1058,9 @@ class ExternalAgentService:
                 "ORDER BY entry_id,agent_id,reaction",
                 (completed_tick,),
             ).fetchall()
-            from world.commons import CommonsService
-
-            commons = CommonsService(self.economy)
+            if self._commons_factory is None:
+                raise RuntimeError("commons_factory is required to replay recorded Commons inputs")
+            commons = self._commons_factory(self.economy)
             if self.economy.engine_semantics_version >= 21:
                 # Inspect every actor before creating even the first entry or
                 # impression. A later invalid input must not leave a partial

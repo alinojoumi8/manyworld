@@ -14,19 +14,11 @@ from typing import Any
 
 from agents.memory import Memory
 from causal import CausalLinkService
+from engine.commons_contract import CommonsError
 from engine.core import Economy
 from engine.local_participation import is_local
 from engine.store import load_json
 from world import commons_journal
-
-
-@dataclass
-class CommonsError(RuntimeError):
-    status_code: int
-    message: str
-
-    def __str__(self) -> str:
-        return self.message
 
 
 def _canonical_hash(value: Any) -> str:

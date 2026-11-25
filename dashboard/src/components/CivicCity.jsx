@@ -1086,7 +1086,7 @@ export function CivicCity(props) {
       </aside>
     </div>
 
-    {compactCity && <CityObservationBar frame={frame} runId={runId} state={observerState}
+    {compactCity && !props.hideObservations && <CityObservationBar frame={frame} runId={runId} state={observerState}
       event={selected?.event || null} disabled={loading || Boolean(error)} onRestore={onObserverStateChange} />}
 
     {!props.hideActivityDock && <section className="civic-city__activity-dock" aria-label="Live agent activity dock">

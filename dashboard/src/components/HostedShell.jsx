@@ -1,4 +1,6 @@
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
+import { createMemoryRouter, Route, Routes } from "react-router";
+import { RouterProvider } from "react-router/dom";
 import { hostedApi, hostedPost } from "../api.js";
 import {
   configureHostedRouting,
@@ -6,9 +8,30 @@ import {
   isUuid,
   tenantApiPath,
 } from "../hostedRouting.js";
-import { Observatory } from "./Observatory";
+import { WorldOSApp } from "../app/WorldOSApp";
 import { AgentConnectionsPanel } from "./AgentConnectionsPanel";
 import { Badge, Empty, Panel } from "./ui";
+
+function HostedCityWorkspace({ session, run }) {
+  const runSlug = encodeURIComponent(run.run_key || run.run_id);
+  const hostedSession = useMemo(
+    () => ({ ...session, run }),
+    [session.tenant_id, session.user_id, session.role, run.run_id, run.run_key, run.display_name, run.status],
+  );
+  const router = useMemo(
+    () => createMemoryRouter(
+      [{
+        path: "*",
+        element: <Routes>
+          <Route path="/runs/:runId/*" element={<WorldOSApp hostedSession={hostedSession} />} />
+        </Routes>,
+      }],
+      { initialEntries: [`/runs/${runSlug}/world?population=all`] },
+    ),
+    [hostedSession, runSlug],
+  );
+  return <RouterProvider router={router} />;
+}
 
 function errorMessage(reason) {
   return reason instanceof Error ? reason.message : String(reason);
@@ -300,7 +323,7 @@ export function HostedShell({ config }) {
       onCreated={created} onMembersChanged={() => refreshDirectory()} />
       : <>
         {(session.role === "agent_owner" || session.role === "admin") && <AgentConnectionsPanel session={session} run={selectedRun} />}
-        <Observatory key={selectedRun.run_id} hostedSession={{ ...session, run: selectedRun }} />
+        <HostedCityWorkspace key={selectedRun.run_id} session={session} run={selectedRun} />
       </>}
   </div>;
 }

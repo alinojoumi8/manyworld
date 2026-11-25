@@ -4,6 +4,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router';
 import { projectionApi, workspaceApi } from '../app/api';
 import { cityActivityMarkers, cityRuntimeMatches, loadCityConversations, loadCityProjection } from '../app/cityProjection.js';
 import { cityEvidenceParams, cityWorkspaceHref } from '../app/cityNavigation.js';
+import { useHostedSession } from '../app/hostedContext';
 import { parseObserverViewState } from '../app/observerViewState';
 import { CivicCity } from '../components/CivicCity';
 import { useModalFocus } from '../components/useModalFocus';
@@ -34,6 +35,8 @@ function CityDetailPanel({title,children,onClose}:{title:string;children:ReactNo
 }
 
 export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNode}) {
+  const hostedSession=useHostedSession();
+  const hosted=Boolean(hostedSession);
   const projection=useWorkspaceProjection('workspace.world','/api/v2/workspaces/world');
   const {observerState,runId}=projection;
   // Detail routes have their own view/filter parameters. Keep the underlying
@@ -76,7 +79,7 @@ export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNo
     queryFn:({signal})=>loadCityConversations(frame,path=>projectionApi(path,signal)),
     enabled:cityState.view==='recorded'&&Boolean(frame),retry:false,
   });
-  const pollRuntime=tick==='live'&&cityState.view!=='recorded'&&Boolean(frame)&&!TERMINAL.has(String(summary?.status));
+  const pollRuntime=!hosted&&tick==='live'&&cityState.view!=='recorded'&&Boolean(frame)&&!TERMINAL.has(String(summary?.status));
   const runtime=useQuery({
     queryKey:['llm-runtime',runId,observerState.fork],
     queryFn:({signal})=>workspaceApi<any>('/api/llm/runtime',{signal}),
@@ -93,7 +96,7 @@ export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNo
   return <section className="world-os-world-workspace city-home">
     <div inert={panel?true:undefined} aria-hidden={panel?true:undefined}>
     <nav className="city-context-actions" aria-label="Explore City details">
-      {PANELS.map(([path,label])=><Link key={path} to={href(path)}>{label}</Link>)}
+      {(hosted ? PANELS.filter(([path]) => path !== 'investigations') : PANELS).map(([path,label])=><Link key={path} to={href(path)}>{label}</Link>)}
     </nav>
     <div className={'city-stage'+(cityState.view==='3d'?' city-stage--district':'')}>
       <CivicCity
@@ -103,7 +106,7 @@ export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNo
         loading={city.isLoading} error={city.error instanceof Error?city.error.message:''}
         connected={projection.transport.status==='live'} historical={tick!=='live'}
         variant="world-os" observerState={cityState} onObserverStateChange={updateCity} suspendSelectionRepair={Boolean(panel)}
-        hideActivityDock activityActorIds={actorScope} activityDay={activity.data?.data}
+        hideActivityDock hideObservations={hosted} activityActorIds={actorScope} activityDay={activity.data?.data}
         recordedAvailable={Boolean(city.data?.map.presence?.length)}
         conversations={!conversations.error&&conversations.data?.mapSnapshot===frame?.snapshot_version?conversations.data?.data:null}
         conversationsLoading={conversations.isLoading} conversationsError={conversations.error instanceof Error?conversations.error.message:''}
@@ -118,16 +121,16 @@ export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNo
       />
       <CityActivityPanel activity={activity} runId={runId} tick={tick} onSelect={projection.setObserverState}/>
     </div>
-    <details className="city-secondary"><summary>Construction & citizen actions</summary>
+    {!hosted&&<details className="city-secondary"><summary>Construction & citizen actions</summary>
       <UrbanDevelopment runId={runId} tick={tick} fork={observerState.fork} stale={stale} onPreview={setProposal}/>
       {tick==='live'?<CityControls showClock={false} runId={runId} selectedAgentId={observerState.agent} stale={stale}/>:<p>Historical inspection is read-only. Return to Live to use citizen actions.</p>}
-    </details>
-    <details className="city-secondary"><summary>Provider diagnostics</summary>
+    </details>}
+    {!hosted&&<details className="city-secondary"><summary>Provider diagnostics</summary>
       {tick!=='live'?<p>Current provider activity is unavailable in historical views.</p>:runtime.error?<p role="alert">Runtime telemetry is unavailable.</p>:currentRuntime?<>
         <p>{currentRuntime.global.in_flight} calls in flight · {currentRuntime.global.queue_depth} queued. These are live provider requests, separate from recorded agent actions.</p>
         {(currentRuntime.providers||[]).map((lane:any)=><p key={lane.provider}>{lane.provider}: {lane.in_flight}/{lane.capacity} active · {lane.queue_depth} queued · {lane.failures} failures</p>)}
       </>:<p>{TERMINAL.has(String(summary?.status))?'This run has ended. Current provider activity is unavailable.':runtime.data?"Runtime telemetry does not match this city's run and fork context.":'Live provider telemetry is unavailable for this frame.'}</p>}
-    </details>
+    </details>}
     </div>
     {panel&&<CityDetailPanel title={panel} onClose={closePanel}>{children}</CityDetailPanel>}
   </section>;

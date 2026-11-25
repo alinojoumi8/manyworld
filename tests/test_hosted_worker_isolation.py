@@ -332,6 +332,22 @@ def test_process_workers_isolate_tenants_reject_unauthenticated_port_probes_and_
             assert recovered_a.json()["tick"] == 1
             new_pid_a = supervisor._handles[run_a_id].worker_pid
             assert new_pid_a is not None and new_pid_a != pid_a and new_pid_a != pid_b
+
+            # Read-only World OS projection route proxies cleanly through the worker.
+            world_map = client.get(
+                f"/api/v2/tenants/{TENANT_A}/runs/{run_a_id}/world/v2/world-map?layers=regions,agents&population=all"
+            )
+            assert world_map.status_code == 200, world_map.text
+            assert world_map.json()["projection"] == "world.map"
+
+            # Prometheus /metrics exposes live worker count, spawn modes, and unexpected exit count.
+            metrics_resp = client.get("/metrics")
+            assert metrics_resp.status_code == 200
+            metrics_text = metrics_resp.text
+            assert "agent_economy_hosted_active_workers 2.0" in metrics_text
+            assert 'agent_economy_hosted_worker_spawns_total{mode="create"} 2.0' in metrics_text
+            assert 'agent_economy_hosted_worker_spawns_total{mode="respawn"} 1.0' in metrics_text
+            assert "agent_economy_hosted_worker_unexpected_exits_total 1.0" in metrics_text
     finally:
         asyncio.run(supervisor.shutdown())
 
@@ -495,6 +511,9 @@ def test_lease_loss_terminates_isolated_worker_process(tmp_path: Path) -> None:
         rc = await asyncio.wait_for(handle.worker.wait_exit(), timeout=5.0)
         assert rc is not None
         assert handle.lease_lost is True
+        stats = supervisor.worker_metrics_snapshot()
+        assert stats["lease_fences"] == 1
+        assert stats["active_workers"] == 0
         await supervisor.close_run(handle)
         assert pid > 0
 

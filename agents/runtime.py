@@ -21,7 +21,7 @@ from engine.local_participation import is_local
 from engine.store import load_json
 from engine.types import positive_integer_id
 from causal import CausalLinkService
-from world.recovery import (
+from engine.recovery import (
     RecoveryAssessment,
     assess_recovery,
     minimum_viable_price_cents,
@@ -206,7 +206,14 @@ def _normalize_model_action(action: object) -> object:
 
 
 class AgentRuntime:
-    def __init__(self, economy: Economy, gateway: Gateway, config: dict):
+    def __init__(
+        self,
+        economy: Economy,
+        gateway: Gateway,
+        config: dict,
+        *,
+        commons_factory=None,
+    ):
         self.e = economy
         self.store = economy.store
         self.gw = gateway
@@ -216,7 +223,9 @@ class AgentRuntime:
         self.mem = Memory(self.store, config)
         self.ctx = ContextBuilder(economy, self.mem, config)
         self.participant = ParticipantService(self.store, self.ctx, config)
-        self.external = ExternalAgentService(economy, self.participant, config)
+        self.external = ExternalAgentService(
+            economy, self.participant, config, commons_factory=commons_factory
+        )
         gateway_width = max(1, int(getattr(gateway, "max_in_flight", 8)))
         llm_config = config.get("llm", {})
         self.decision_preparation_width = max(1, int(

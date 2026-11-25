@@ -8,7 +8,18 @@ from __future__ import annotations
 import hashlib
 import re
 
-from agents.personas.base import FIRST_NAMES, LAST_NAMES
+
+FIRST_NAMES = (
+    "Ada Ben Carmen Devi Ezra Fiona Gus Hana Iris Jamal Kira Leo Mara Nate "
+    "Omar Priya Quinn Rosa Sam Tara Uma Vic Wren Xu Yara Zane Amir Bea Cole "
+    "Dara Enzo Faye Gita Hugo Ivy Jonas Kai Lena Milo Nadia Otis Pia Rhea "
+    "Silas Thea Ugo Vera Wade Ximena Yusuf Zoe"
+).split()
+LAST_NAMES = (
+    "Nguyen Patel Garcia Cohen Okafor Ahmed Rossi Kim Silva Haddad Novak Tan "
+    "Diaz Ford Ivanov Mensah Reyes Bauer Costa Adeyemi Larsen Popov Farah "
+    "Bianchi Sato Weber Khan Moreau Vargas Holm"
+).split()
 
 
 def is_role_label(name: str) -> bool:

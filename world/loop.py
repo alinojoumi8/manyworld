@@ -97,7 +97,9 @@ class World:
         self.economy = Economy(store, config, self.engine_prng, self.lifecycle_prng)
         self.population_scenario = None
         self.gateway = Gateway(store, cfg, completion_guard=completion_guard)
-        self.runtime = AgentRuntime(self.economy, self.gateway, config)
+        self.runtime = AgentRuntime(
+            self.economy, self.gateway, config, commons_factory=CommonsService
+        )
         self.commons = CommonsService(self.economy, self.runtime.mem)
         self.communication_delivery = CommunicationDelivery(store, config)
         self.metrics = Metrics(

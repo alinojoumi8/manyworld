@@ -172,6 +172,21 @@ test("hosted roles present exactly the bounded control surface", () => {
   });
 });
 
+test("hosted shell mounts unified WorldOSApp 3D city shell with in-memory router", () => {
+  assert.match(hostedShellSource, /import \{ WorldOSApp \} from "\.\.\/app\/WorldOSApp"/);
+  assert.match(hostedShellSource, /createMemoryRouter/);
+  assert.doesNotMatch(hostedShellSource, /<Observatory\b/);
+  hosted();
+  assert.equal(
+    resolveApiRequest("/api/v2/world-map?layers=regions,agents&population=all").path,
+    `/api/v2/tenants/${TENANT}/runs/${RUN}/world/v2/world-map?layers=regions,agents&population=all`,
+  );
+  assert.equal(
+    resolveApiRequest("/api/v2/workspaces/world?tick=live").path,
+    `/api/v2/tenants/${TENANT}/runs/${RUN}/world/v2/workspaces/world?tick=live`,
+  );
+});
+
 test("dashboard source contains no persistent browser credential storage", () => {
   const root = new URL("../src/", import.meta.url);
   const files = [];

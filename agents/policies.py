@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 from engine.types import positive_integer_id
 from engine.legal import DECISION_ROLES
-from world.recovery import assess_recovery, minimum_viable_price_cents
+from engine.recovery import assess_recovery, minimum_viable_price_cents
 
 
 SUPPLIER_WARNING_POLICY_ID = "supplier-warning-policy-v1"

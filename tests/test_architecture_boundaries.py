@@ -1,5 +1,7 @@
+import ast
 from importlib import import_module
 from inspect import Parameter, signature
+from pathlib import Path
 from typing import get_type_hints
 
 
@@ -73,3 +75,33 @@ def test_prepared_attach_uses_an_optional_concrete_passport_repository():
     assert repository.kind is Parameter.KEYWORD_ONLY
     assert repository.default is None
     assert get_type_hints(constructor)["repository"] == passports.SqlitePassportRepository | None
+
+
+def test_backend_package_layering_is_strictly_acyclic():
+    """Enforce strict downward-only imports: engine <- agents <- world <- server <- hosted."""
+    repo_root = Path(__file__).resolve().parents[1]
+    layer_rank = {
+        "engine": 0,
+        "agents": 1,
+        "world": 2,
+        "server": 3,
+        "hosted": 4,
+    }
+    violations: list[str] = []
+    for pkg, src_rank in layer_rank.items():
+        for path in sorted((repo_root / pkg).rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            rel = path.relative_to(repo_root).as_posix()
+            for node in ast.walk(tree):
+                targets: list[str] = []
+                if isinstance(node, ast.Import):
+                    targets = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                    targets = [node.module]
+                for target in targets:
+                    dst_pkg = target.split(".", 1)[0]
+                    if dst_pkg in layer_rank and layer_rank[dst_pkg] > src_rank:
+                        violations.append(f"{rel}:{node.lineno} imports {target}")
+    assert not violations, (
+        "Upward or cyclic backend package imports detected:\n" + "\n".join(violations)
+    )

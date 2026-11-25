@@ -23,7 +23,7 @@ from engine.store import load_json
 from communications.projections import AgentKnowledgeProjection
 from engine.types import positive_integer_id
 from llm.decision_config import POLICY_VERSION_V3, POLICY_VERSION_V4
-from world.recovery import assess_recovery, recovery_settings
+from engine.recovery import assess_recovery, recovery_settings
 from .memory import Memory
 from .numeric_grounding import model_grounding_active
 

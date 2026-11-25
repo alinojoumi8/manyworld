@@ -71,6 +71,12 @@ const CONTROLS = new Map([
   ["/api/run/speed", "speed"],
 ]);
 
+/**
+ * @param {string} path
+ * @param {string} [method]
+ * @param {any} [body]
+ * @param {{ bypass?: boolean }} [options]
+ */
 export function resolveApiRequest(path, method = "GET", body = undefined, { bypass = false } = {}) {
   const verb = String(method || "GET").toUpperCase();
   if (routing.hosted && routing.tenantId && path.startsWith("/api/v2/tenants/")) {

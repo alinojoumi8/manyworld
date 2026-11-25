@@ -60,6 +60,10 @@ export function reduceCursorState(state, message, { historical = false } = {}) {
       staleReason: "cursor_ahead",
     };
   }
+  if (message.type === "run_status") {
+    if (state.status === "stale") return state;
+    return { ...state, status: "live", staleReason: null };
+  }
   if (message.type === "tick") {
     // A tick frame only says the simulation advanced. While a recovery is still
     // outstanding (gap backfill, cursor reset, lineage reconnect, or a truncated

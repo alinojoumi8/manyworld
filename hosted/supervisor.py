@@ -232,23 +232,6 @@ class RunHandle:
             return str(self.worker.world_status)
         return "paused"
 
-    async def status(self) -> dict[str, Any]:
-        """Return sanitized run status for hosted WebSocket initial frames."""
-        if self.worker is not None:
-            data = await self.worker.fetch_status()
-            return {
-                key: value
-                for key, value in data.items()
-                if key not in {"pid", "world_run_id", "world_status", "schema_version"}
-            }
-        if self.controller is not None and hasattr(self.controller, "run_status_payload"):
-            return dict(self.controller.run_status_payload())
-        return {
-            "tick": self.current_tick,
-            "status": self.current_world_status,
-            "running": False,
-        }
-
     def status(self) -> dict[str, Any]:
         """Return a path-free status document safe for hosted APIs."""
         record = self.catalog_record
@@ -363,6 +346,28 @@ class HostedRunSupervisor:
         self._pending_run_ids: set[str] = set()
         self._handles_lock = asyncio.Lock()
         self._closing = False
+        self._worker_spawns: dict[str, int] = {"create": 0, "open": 0, "respawn": 0}
+        self._worker_unexpected_exits: int = 0
+        self._worker_lease_fences: int = 0
+        self._crashed_run_ids: set[str] = set()
+
+    def worker_metrics_snapshot(self) -> dict[str, Any]:
+        """Return live supervision counters for Prometheus scraping and diagnostics."""
+        handles = tuple(self._handles.values())
+        active_workers = sum(
+            1
+            for handle in handles
+            if not handle.closed and handle.worker is not None and handle.worker.alive
+        )
+        loaded_runs = sum(1 for handle in handles if not handle.closed)
+        return {
+            "worker_mode": self.worker_mode,
+            "active_workers": active_workers,
+            "loaded_runs": loaded_runs,
+            "spawns": dict(self._worker_spawns),
+            "unexpected_exits": self._worker_unexpected_exits,
+            "lease_fences": self._worker_lease_fences,
+        }
 
     @property
     def loaded_runs(self) -> tuple[RunHandle, ...]:
@@ -505,6 +510,7 @@ class HostedRunSupervisor:
                     public_run_id=public_id,
                     timeout_seconds=self.worker_startup_timeout_seconds,
                 )
+                self._worker_spawns["create"] += 1
                 world_run_id = worker.world_run_id
                 created_schema_version = worker.schema_version
             else:
@@ -838,6 +844,11 @@ class HostedRunSupervisor:
                     reconcile_external=reconcile_payload,
                     timeout_seconds=self.worker_startup_timeout_seconds,
                 )
+                if public_id in self._crashed_run_ids:
+                    self._crashed_run_ids.discard(public_id)
+                    self._worker_spawns["respawn"] += 1
+                else:
+                    self._worker_spawns["open"] += 1
                 opened_run_id = worker.world_run_id
             else:
                 _, world, opened_run_id = await asyncio.to_thread(
@@ -1061,6 +1072,8 @@ class HostedRunSupervisor:
         if handle.closed:
             return
         handle.closed = True
+        self._worker_unexpected_exits += 1
+        self._crashed_run_ids.add(handle.public_run_id)
         if handle.worker is not None:
             await handle.worker.force_terminate()
         if handle.lease_task is not None:
@@ -1377,12 +1390,14 @@ class HostedRunSupervisor:
 
         handle.lease_task = asyncio.create_task(heartbeat())
 
-    @staticmethod
-    def _mark_lease_lost(handle: RunHandle) -> None:
+    def _mark_lease_lost(self, handle: RunHandle) -> None:
+        was_lost = handle.lease_lost
         handle.lease_lost = True
         if handle.world is not None:
             handle.world.request_pause()
         if handle.worker is not None:
+            if not was_lost:
+                self._worker_lease_fences += 1
             handle.worker.kill_now()
 
     async def close_run(self, handle: RunHandle) -> None:

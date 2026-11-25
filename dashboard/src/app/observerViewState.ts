@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef } from "react";
 import { useLocation, useSearchParams } from "react-router";
+import { apiRouting } from "../hostedRouting.js";
 import {
   commonObserverParamsFromState as commonObserverParamsFromStateCore,
   commonObserverSearchParams as commonObserverSearchParamsCore,
@@ -100,16 +101,20 @@ export function useObserverViewState(): [
     // navigation is still waiting for React to render. That older view must
     // not restore its URL. Interactive updates (including an ongoing drag)
     // continue to accumulate against the latest pending parameters.
-    if (window.location.pathname !== location.pathname) return;
+    const hosted = apiRouting().hosted;
+    if (!hosted && window.location.pathname !== location.pathname) return;
     // Router navigation updates browser history before its deferred render.
     // An intermediate render or another hook instance can still hold older
-    // params, so compose interactive updates against the current browser URL.
-    const browserParams = new URLSearchParams(window.location.search);
+    // params, so compose interactive updates against the current browser URL
+    // in local mode or the in-memory router location in hosted mode.
+    const currentParams = hosted
+      ? new URLSearchParams(location.search)
+      : new URLSearchParams(window.location.search);
     if (options.onlyIfCurrent) {
       if (renderedLocation.current !== location) return;
-      if (browserParams.toString() !== search) return;
+      if (currentParams.toString() !== search) return;
     }
-    const next = patchObserverViewState(browserParams, update);
+    const next = patchObserverViewState(currentParams, update);
     setParams(next, { replace: options.replace });
   }, [location, search, setParams]);
   return [state, patch];

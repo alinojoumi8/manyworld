@@ -7,8 +7,8 @@ from copy import deepcopy
 
 from agents.external import ExternalAgentError, SCOPE_COMMONS_READ, SCOPE_COMMONS_WRITE, SCOPE_MODERATION
 from agents.selection_services import SelectionService
+from engine.commons_contract import CommonsError
 from llm.decisions import decision_hash
-from world.commons import CommonsError
 
 
 def observation(service, commons, auth):
