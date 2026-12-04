@@ -968,13 +968,23 @@ def _recorded_acceptance_side_effects(
     return checkpoints, completion_events, missed_events
 
 
-async def replay_headless(world: World, target_tick: int) -> None:
+async def replay_headless(
+    world: World,
+    target_tick: int,
+    *,
+    recorded_side_effects_fn=None,
+) -> None:
     """Replay world ticks plus externally orchestrated Oracle side effects."""
     source = world.gateway.replay_conn
     if source is None:
         await headless(world, target_tick)
         return
-    checkpoints, completion_events, missed_events = _recorded_acceptance_side_effects(
+    side_effects_loader = (
+        _recorded_acceptance_side_effects
+        if recorded_side_effects_fn is None
+        else recorded_side_effects_fn
+    )
+    checkpoints, completion_events, missed_events = side_effects_loader(
         source, target_tick)
     predictions = source.execute(
         "SELECT id, asked_tick, question FROM predictions WHERE asked_tick<=? "

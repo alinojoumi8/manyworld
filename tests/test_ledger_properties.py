@@ -462,7 +462,7 @@ def test_kernel_v2_clearing_overdraft_estate_receipts_and_solvency_request(tmp_p
             )
         elif loans > target_loans:
             # Top up a deposit at b1 so deposits sits cleanly between net_reserves+loans and reserves+loans.
-            need_dep = (loans - deposits) + (overdraft // 2)
+            need_dep = (loans - deposits) - (overdraft // 2)
             eco.ledger.transfer(1, cb_res, eco.ledger.create_account("agent", 9999, "checking", bank_id=b1_id), need_dep, kind="mint")
         raw_reserves = eco.bank.reserves(b1_id)
         deposits = eco.bank.deposits(b1_id)

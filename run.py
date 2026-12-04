@@ -57,7 +57,7 @@ from world.bootstrap import (
     headless,
     open_run as _bootstrap_open_run,
     provider_preflight as _bootstrap_provider_preflight,
-    replay_headless,
+    replay_headless as _bootstrap_replay_headless,
     require_live_inference_approval,
     validate_open_oracle_campaign_source,
 )
@@ -80,6 +80,14 @@ def _contained_run_database(value: str, data_dir: Path | None = None, *,
 
 async def provider_preflight(config: dict, *, live: bool = False) -> dict:
     return await _bootstrap_provider_preflight(config, live=live, data_dir=DATA_DIR)
+
+
+async def replay_headless(world: World, target_tick: int) -> None:
+    await _bootstrap_replay_headless(
+        world,
+        target_tick,
+        recorded_side_effects_fn=_recorded_acceptance_side_effects,
+    )
 
 
 def open_run(config: dict, resume: str | None, replay: str | None, *,
