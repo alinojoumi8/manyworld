@@ -64,12 +64,26 @@ def _semantic_row(
         row = store.query_one(
             "SELECT tick,kind,memo,currency_code FROM transactions WHERE id=?", (object_id,))
         if row:
-            amount_cents = int(store.scalar(
-                "SELECT COALESCE(SUM(CASE WHEN delta_cents > 0 THEN delta_cents ELSE 0 END), 0) "
-                "FROM ledger_entries WHERE txn_id=?",
+            # Exclude interbank reserve settlement legs posted alongside cross-bank transfers
+            # so a single customer transfer is never double-counted; fall back to full positive
+            # sum for pure bank-reserve transactions.
+            non_reserve_amount = int(store.scalar(
+                "SELECT COALESCE(SUM(CASE WHEN le.delta_cents > 0 THEN le.delta_cents ELSE 0 END), 0) "
+                "FROM ledger_entries le JOIN accounts a ON a.id=le.account_id "
+                "WHERE le.txn_id=? AND NOT (a.owner_type='bank' AND a.kind='reserve')",
                 (object_id,),
                 default=0,
             ) or 0)
+            amount_cents = (
+                non_reserve_amount
+                if non_reserve_amount > 0
+                else int(store.scalar(
+                    "SELECT COALESCE(SUM(CASE WHEN delta_cents > 0 THEN delta_cents ELSE 0 END), 0) "
+                    "FROM ledger_entries WHERE txn_id=?",
+                    (object_id,),
+                    default=0,
+                ) or 0)
+            )
             base.update({
                 "tick": int(row["tick"]),
                 "label": row["kind"],

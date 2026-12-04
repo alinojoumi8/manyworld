@@ -1112,10 +1112,22 @@ def create_app(world: World, *, served_ticks: int | None = None,
         limit: int = Query(default=80, ge=1, le=500),
         min_importance: float = Query(default=0.0, ge=0.0, le=1.0),
     ):
+        from server.projections.decisions import observer_event_payload
         rows = store.recent_events(limit=limit, min_importance=min_importance)
-        return [{"id": int(r["id"]), "tick": int(r["tick"]), "phase": r["phase"],
-                 "kind": r["kind"], "importance": r["importance"],
-                 "payload": load_json(r["payload_json"], {})} for r in rows]
+        out = []
+        for r in rows:
+            raw_payload = load_json(r["payload_json"], {})
+            payload = (
+                observer_event_payload(r["kind"], raw_payload if isinstance(raw_payload, dict) else {})
+                if hosted_safe
+                else raw_payload
+            )
+            out.append({
+                "id": int(r["id"]), "tick": int(r["tick"]), "phase": r["phase"],
+                "kind": r["kind"], "importance": r["importance"],
+                "payload": payload,
+            })
+        return out
 
     @app.get("/api/trades")
     async def trades(limit: int = Query(default=50, ge=1, le=500)):
