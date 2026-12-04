@@ -137,6 +137,8 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
     install_research_routes(app, world, controller, csrf_token=csrf_token, workspace_path=workspace_path)
     from server.household_finances_api import install_household_finance_routes
     install_household_finance_routes(app, world, controller, csrf_token=csrf_token)
+    from server.multiverse_api import install_multiverse_routes
+    install_multiverse_routes(app, world, controller, csrf_token=csrf_token)
 
     def projection_principal(
         *, agent_id: int | None = None, disclosure_case_id: int | None = None,

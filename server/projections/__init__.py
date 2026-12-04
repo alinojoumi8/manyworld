@@ -1,5 +1,6 @@
 """Shared Semantics-8 live, replay, REST, and WebSocket projections."""
 
+from .branch_diff import build_branch_diff
 from .causal import build_causal_projection
 from .communications import build_message, build_threads, build_unsealing_feed
 from .envelope import build_envelope, current_cursor, resolve_tick
@@ -32,6 +33,7 @@ from .construction import (
 )
 
 __all__ = [
+    "build_branch_diff",
     "build_causal_projection",
     "build_envelope",
     "build_events",
