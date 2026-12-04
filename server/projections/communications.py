@@ -241,26 +241,25 @@ def build_unsealing_feed(
         }
 
     cutoff = tick - int(lag)
+    lag_int = int(lag)
     policy = CommunicationPolicy(store, truth_audit=truth_audit)
-    params: list = [tick, tick, cutoff, tick]
-    before_clause = ""
-    if before_id is not None:
-        before_clause = "AND m.id<? "
-        params.append(int(before_id))
-    params.extend([int(lag), int(lag), limit + 1])
-    rows = store.query(
-        "SELECT m.id, m.created_tick, m.deliver_at_tick "
-        "FROM comm_messages m "
-        "WHERE m.visibility<>'public' AND m.created_tick<=? "
-        "AND m.deliver_at_tick<=? AND m.created_tick<=? "
-        "AND EXISTS(SELECT 1 FROM comm_audiences a "
-        "WHERE a.message_id=m.id AND a.resolution_status<>'queued' AND a.resolved_tick<=?) "
-        + before_clause +
-        "ORDER BY CASE WHEN m.created_tick + ? >= m.deliver_at_tick "
-        "THEN m.created_tick + ? ELSE m.deliver_at_tick END DESC, m.id DESC "
-        "LIMIT ?",
-        tuple(params),
+    unseal_expr = (
+        "CASE WHEN m.created_tick + ? >= m.deliver_at_tick "
+        "THEN m.created_tick + ? ELSE m.deliver_at_tick END"
     )
+    cursor_unseal: int | None = None
+    cursor_id: int | None = None
+    if before_id is not None:
+        anchor = store.query_one(
+            "SELECT id, created_tick, deliver_at_tick FROM comm_messages WHERE id=?",
+            (int(before_id),),
+        )
+        if anchor is not None:
+            cursor_unseal = max(int(anchor["created_tick"]) + lag_int, int(anchor["deliver_at_tick"]))
+            cursor_id = int(anchor["id"])
+        else:
+            cursor_id = int(before_id)
+
     items: list[dict] = []
     truncated = False
     recipient_name_cache: dict[int, str] = {}
@@ -271,117 +270,151 @@ def build_unsealing_feed(
             recipient_name_cache[agent_id] = str(row["name"]) if row else f"Agent {agent_id}"
         return recipient_name_cache[agent_id]
 
-    for row in rows:
-        message_id = int(row["id"])
-        decision = policy.can_read_field(principal, message_id, MessageField.BODY, tick)
-        if not decision.allowed or decision.basis is not AccessBasis.PUBLIC_UNSEALING:
-            continue
-        if len(items) >= limit:
-            truncated = True
-            break
-        msg = build_message(
-            store, principal, message_id, as_of_tick=tick,
-            include_body=True, truth_audit=truth_audit,
-        )
-        if msg is None:
-            continue
-        recipients = [
-            {
-                "agent_id": int(delivery["recipient_agent_id"]),
-                "name": _agent_name(int(delivery["recipient_agent_id"])),
-                "delivery_tick": int(delivery["delivery_tick"]),
-                "read_tick": delivery["read_tick"],
-                "status": str(delivery["status"]),
-            }
-            for delivery in msg.get("deliveries", [])
-        ]
-        causal = build_causal_projection(
-            store, principal, "message", message_id, as_of_tick=tick, depth=4,
-            truth_audit=truth_audit,
-        )
-        incoming_edge_by_node: dict[tuple[str, str], dict] = {}
-        outgoing_edge_by_node: dict[tuple[str, str], dict] = {}
-        outgoing: dict[tuple[str, str], list[tuple[str, str]]] = {}
-        for edge in causal["edges"]:
-            src = (str(edge["source"]["kind"]), str(edge["source"]["id"]))
-            target = (str(edge["target"]["kind"]), str(edge["target"]["id"]))
-            outgoing.setdefault(src, []).append(target)
-            if target not in incoming_edge_by_node:
-                incoming_edge_by_node[target] = edge
-            if src not in outgoing_edge_by_node:
-                outgoing_edge_by_node[src] = edge
-        root_key = ("message", str(message_id))
-        depth_by_node: dict[tuple[str, str], int] = {root_key: 0}
-        queue = [root_key]
-        while queue:
-            current = queue.pop(0)
-            cur_depth = depth_by_node[current]
-            for nxt in outgoing.get(current, ()):
-                if nxt not in depth_by_node:
-                    depth_by_node[nxt] = cur_depth + 1
-                    queue.append(nxt)
-        chain_steps: list[dict] = []
-        ledger_total_cents = 0
-        ledger_totals_by_currency: dict[str, int] = {}
-        ordered_rows = sorted(
-            causal["semantic_rows"],
-            key=lambda item: (
-                depth_by_node.get((str(item.get("kind")), str(item.get("id"))), 999),
-                int(item.get("tick") or 0),
-                str((item.get("stable_ref") or {}).get("order_key") or ""),
-                int(item.get("id") or 0),
-            ),
-        )
-        for sem in ordered_rows:
-            node_key = (str(sem["kind"]), str(sem["id"]))
-            if node_key == root_key:
-                rel, auth, conf = "root", "engine", 1.0
-            elif node_key in incoming_edge_by_node:
-                edge = incoming_edge_by_node[node_key]
-                rel = str(edge["relation"])
-                auth = str(edge["authority"])
-                conf = float(edge["confidence"])
-            elif node_key in outgoing_edge_by_node:
-                edge = outgoing_edge_by_node[node_key]
-                rel = str(edge["relation"])
-                auth = str(edge["authority"])
-                conf = float(edge["confidence"])
+    chunk_size = max(limit * 4, 64)
+    exhausted = False
+    while not exhausted and not truncated:
+        params: list = [lag_int, lag_int, tick, tick, cutoff, tick]
+        cursor_clause = ""
+        if cursor_id is not None:
+            if cursor_unseal is not None:
+                cursor_clause = (
+                    f"AND ({unseal_expr} < ? OR ({unseal_expr} = ? AND m.id < ?)) "
+                )
+                params.extend([lag_int, lag_int, cursor_unseal, lag_int, lag_int, cursor_unseal, cursor_id])
             else:
-                rel, auth, conf = "linked", "unverified", 0.0
-            step = {
-                "kind": str(sem["kind"]),
-                "id": int(sem["id"]),
-                "tick": int(sem.get("tick") or 0),
-                "label": str(sem.get("label") or sem["kind"]),
-                "summary": _step_summary(sem),
-                "relation": rel,
-                "authority": auth,
-                "confidence": conf,
-            }
-            if sem["kind"] == "ledger_transaction":
-                amt = int(sem.get("amount_cents") or 0)
-                cur = str(sem.get("currency_code") or "USD").upper()
-                ledger_total_cents += amt
-                ledger_totals_by_currency[cur] = ledger_totals_by_currency.get(cur, 0) + amt
-                step["amount_cents"] = amt
-                step["currency_code"] = cur
-            chain_steps.append(step)
+                cursor_clause = "AND m.id < ? "
+                params.append(cursor_id)
+        params.extend([lag_int, lag_int, chunk_size])
+        rows = store.query(
+            f"SELECT m.id, m.created_tick, m.deliver_at_tick, {unseal_expr} AS effective_unseal_tick "
+            "FROM comm_messages m "
+            "WHERE m.visibility<>'public' AND m.created_tick<=? "
+            "AND m.deliver_at_tick<=? AND m.created_tick<=? "
+            "AND EXISTS(SELECT 1 FROM comm_audiences a "
+            "WHERE a.message_id=m.id AND a.resolution_status<>'queued' AND a.resolved_tick<=?) "
+            + cursor_clause +
+            f"ORDER BY {unseal_expr} DESC, m.id DESC "
+            "LIMIT ?",
+            tuple(params),
+        )
+        if not rows:
+            break
+        if len(rows) < chunk_size:
+            exhausted = True
+        last_row = rows[-1]
+        cursor_unseal = int(last_row["effective_unseal_tick"])
+        cursor_id = int(last_row["id"])
+        for row in rows:
+            message_id = int(row["id"])
+            decision = policy.can_read_field(principal, message_id, MessageField.BODY, tick)
+            if not decision.allowed or decision.basis is not AccessBasis.PUBLIC_UNSEALING:
+                continue
+            if len(items) >= limit:
+                truncated = True
+                break
+            msg = build_message(
+                store, principal, message_id, as_of_tick=tick,
+                include_body=True, truth_audit=truth_audit,
+            )
+            if msg is None:
+                continue
+            recipients = [
+                {
+                    "agent_id": int(delivery["recipient_agent_id"]),
+                    "name": _agent_name(int(delivery["recipient_agent_id"])),
+                    "delivery_tick": int(delivery["delivery_tick"]),
+                    "read_tick": delivery["read_tick"],
+                    "status": str(delivery["status"]),
+                }
+                for delivery in msg.get("deliveries", [])
+            ]
+            causal = build_causal_projection(
+                store, principal, "message", message_id, as_of_tick=tick, depth=4,
+                truth_audit=truth_audit,
+            )
+            incoming_edge_by_node: dict[tuple[str, str], dict] = {}
+            outgoing_edge_by_node: dict[tuple[str, str], dict] = {}
+            outgoing: dict[tuple[str, str], list[tuple[str, str]]] = {}
+            for edge in causal["edges"]:
+                src = (str(edge["source"]["kind"]), str(edge["source"]["id"]))
+                target = (str(edge["target"]["kind"]), str(edge["target"]["id"]))
+                outgoing.setdefault(src, []).append(target)
+                if target not in incoming_edge_by_node:
+                    incoming_edge_by_node[target] = edge
+                if src not in outgoing_edge_by_node:
+                    outgoing_edge_by_node[src] = edge
+            root_key = ("message", str(message_id))
+            depth_by_node: dict[tuple[str, str], int] = {root_key: 0}
+            queue = [root_key]
+            while queue:
+                current = queue.pop(0)
+                cur_depth = depth_by_node[current]
+                for nxt in outgoing.get(current, ()):
+                    if nxt not in depth_by_node:
+                        depth_by_node[nxt] = cur_depth + 1
+                        queue.append(nxt)
+            chain_steps: list[dict] = []
+            ledger_total_cents = 0
+            ledger_totals_by_currency: dict[str, int] = {}
+            ordered_rows = sorted(
+                causal["semantic_rows"],
+                key=lambda item: (
+                    depth_by_node.get((str(item.get("kind")), str(item.get("id"))), 999),
+                    int(item.get("tick") or 0),
+                    str((item.get("stable_ref") or {}).get("order_key") or ""),
+                    int(item.get("id") or 0),
+                ),
+            )
+            for sem in ordered_rows:
+                node_key = (str(sem["kind"]), str(sem["id"]))
+                if node_key == root_key:
+                    rel, auth, conf = "root", "engine", 1.0
+                elif node_key in incoming_edge_by_node:
+                    edge = incoming_edge_by_node[node_key]
+                    rel = str(edge["relation"])
+                    auth = str(edge["authority"])
+                    conf = float(edge["confidence"])
+                elif node_key in outgoing_edge_by_node:
+                    edge = outgoing_edge_by_node[node_key]
+                    rel = str(edge["relation"])
+                    auth = str(edge["authority"])
+                    conf = float(edge["confidence"])
+                else:
+                    rel, auth, conf = "linked", "unverified", 0.0
+                step = {
+                    "kind": str(sem["kind"]),
+                    "id": int(sem["id"]),
+                    "tick": int(sem.get("tick") or 0),
+                    "label": str(sem.get("label") or sem["kind"]),
+                    "summary": _step_summary(sem),
+                    "relation": rel,
+                    "authority": auth,
+                    "confidence": conf,
+                }
+                if sem["kind"] == "ledger_transaction":
+                    amt = int(sem.get("amount_cents") or 0)
+                    cur = str(sem.get("currency_code") or "USD").upper()
+                    ledger_total_cents += amt
+                    ledger_totals_by_currency[cur] = ledger_totals_by_currency.get(cur, 0) + amt
+                    step["amount_cents"] = amt
+                    step["currency_code"] = cur
+                chain_steps.append(step)
 
-        items.append({
-            **msg,
-            "untrusted_world_data": True,
-            "recipients": recipients,
-            "receipt": {
-                "root": {"kind": "message", "id": message_id},
-                "chain_steps": chain_steps,
-                "ledger_total_cents": ledger_total_cents,
-                "ledger_totals_by_currency": ledger_totals_by_currency,
-                "has_causal_chain": len(causal["edges"]) > 0,
-                "node_count": len(causal["nodes"]),
-                "edge_count": len(causal["edges"]),
-                "truncated": bool(causal["truncated"]),
-            },
-        })
+            items.append({
+                **msg,
+                "untrusted_world_data": True,
+                "recipients": recipients,
+                "receipt": {
+                    "root": {"kind": "message", "id": message_id},
+                    "chain_steps": chain_steps,
+                    "ledger_total_cents": ledger_total_cents,
+                    "ledger_totals_by_currency": ledger_totals_by_currency,
+                    "has_causal_chain": len(causal["edges"]) > 0,
+                    "node_count": len(causal["nodes"]),
+                    "edge_count": len(causal["edges"]),
+                    "truncated": bool(causal["truncated"]),
+                },
+            })
 
     return {
         **summary,

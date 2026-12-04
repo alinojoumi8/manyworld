@@ -200,9 +200,17 @@ def build_causal_projection(
             continue
         if not _node_allowed(store, policy, principal, node, cutoff_tick):
             continue
-        nodes.append({**node, "tick": effective_tick} if effective_tick != int(node["tick"]) else node)
+        if effective_tick != int(node["tick"]):
+            raw_order_key = str(node.get("order_key") or "")
+            fixed_order_key = (
+                f"{effective_tick:012d}:{raw_order_key.split(':', 1)[1]}"
+                if ":" in raw_order_key else raw_order_key
+            )
+            nodes.append({**node, "tick": effective_tick, "order_key": fixed_order_key})
+        else:
+            nodes.append(node)
     allowed = {(str(node["kind"]), str(node["id"])) for node in nodes}
-    edges = []
+    time_eligible_edges = []
     for row in raw["edges"]:
         created = row.get("created_tick")
         if created is not None and int(created) > cutoff_tick:
@@ -213,6 +221,31 @@ def build_causal_projection(
             tgt_tick is not None and int(tgt_tick) > cutoff_tick
         ):
             continue
+        if (str(row["source_kind"]), str(row["source_id"])) not in allowed:
+            continue
+        if (str(row["target_kind"]), str(row["target_id"])) not in allowed:
+            continue
+        time_eligible_edges.append(row)
+    root_key = (str(raw["root"]["kind"]), str(raw["root"]["id"]))
+    if root_key in allowed:
+        adj: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        for row in time_eligible_edges:
+            s = (str(row["source_kind"]), str(row["source_id"]))
+            t = (str(row["target_kind"]), str(row["target_id"]))
+            adj.setdefault(s, []).append(t)
+            adj.setdefault(t, []).append(s)
+        reachable: set[tuple[str, str]] = {root_key}
+        frontier = [root_key]
+        while frontier:
+            cur = frontier.pop(0)
+            for nxt in adj.get(cur, ()):
+                if nxt not in reachable:
+                    reachable.add(nxt)
+                    frontier.append(nxt)
+        nodes = [n for n in nodes if (str(n["kind"]), str(n["id"])) in reachable]
+        allowed = reachable
+    edges = []
+    for row in time_eligible_edges:
         if (str(row["source_kind"]), str(row["source_id"])) not in allowed:
             continue
         if (str(row["target_kind"]), str(row["target_id"])) not in allowed:
@@ -237,9 +270,9 @@ def build_causal_projection(
         item for item in raw["cycles"]
         if (str(item.get("kind")), str(item.get("id"))) in allowed
     ]
+    nodes_by_key = {(str(n["kind"]), str(n["id"])): n for n in nodes}
     return {
-        "root": raw["root"] if (
-            str(raw["root"]["kind"]), str(raw["root"]["id"])) in allowed else None,
+        "root": nodes_by_key.get(root_key),
         "nodes": nodes,
         "edges": edges,
         "semantic_rows": [

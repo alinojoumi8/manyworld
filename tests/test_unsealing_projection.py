@@ -144,6 +144,7 @@ def _build_unsealing_app(economy, tmp_path: Path, *, unseal_lag_ticks: int | Non
         "public_id": int(public["message_id"]),
         "memory_id": memory_id,
         "belief_id": int(belief_id),
+        "proposal_id": int(proposal_id),
         "txn_id": int(txn_id),
         "sender_id": sender_id,
         "recipient_id": recipient_id,
@@ -306,6 +307,35 @@ def test_unsealing_enforces_lag_unlocks_receipts_and_keeps_view_key_consistent(e
             assert "0.91" not in json.dumps(after_unseal_t5)
             # Non-root steps never get mislabeled as root/engine/1.0.
             assert all(s["relation"] != "root" for s in after_steps[1:])
+            # Belief order_key in tick=5 causal projection must not carry future tick 6.
+            causal_t5 = client.get(
+                f"/api/v2/causal/message/{ctx['private_id']}", params={"tick": 5, "depth": 4},
+            ).json()
+            belief_nodes_t5 = [n for n in causal_t5["data"]["nodes"] if n["kind"] == "belief"]
+            assert belief_nodes_t5 and belief_nodes_t5[0]["tick"] == 4
+            assert str(belief_nodes_t5[0]["order_key"]).startswith("000000000004:")
+            # Future edge (tick 6) connecting a tick-4 transaction must not leak into tick=5 receipt or totals.
+            old_txn_id = economy.ledger.transfer(
+                4,
+                int(economy.store.scalar("SELECT checking_account_id FROM agents WHERE id=?", (ctx["recipient_id"],))),
+                int(economy.store.scalar("SELECT checking_account_id FROM agents WHERE id=?", (ctx["sender_id"],))),
+                99_900,
+                "unrelated_early_transfer",
+                "linked later",
+            )
+            CausalLinkService(economy.store).create(
+                "action_proposal", ctx["proposal_id"],
+                "ledger_transaction", old_txn_id,
+                "settled", "engine",
+                created_tick=6,
+            )
+            economy.store.commit()
+            t5_after_future_edge = client.get("/api/v2/communications/unsealing", params={"tick": 5}).json()
+            assert t5_after_future_edge["data"]["items"][0]["receipt"]["ledger_totals_by_currency"] == {"USD": 12_500}
+            assert str(old_txn_id) not in {
+                str(s["id"]) for s in t5_after_future_edge["data"]["items"][0]["receipt"]["chain_steps"]
+                if s["kind"] == "ledger_transaction"
+            }
             # At tick 6, the tick-6 read_tick becomes visible.
             at_t6 = client.get("/api/v2/communications/unsealing", params={"tick": 6}).json()
             assert at_t6["data"]["items"][0]["recipients"][0]["read_tick"] == 6
@@ -337,6 +367,29 @@ def test_unsealing_enforces_lag_unlocks_receipts_and_keeps_view_key_consistent(e
             }) == 1
             assert snap_env["data"]["communications"]["unsealed_total"] == 1
             assert ws_delta["payload"]["communications"]["unsealed_total"] == 1
+
+            # Composite cursor pagination: a lower-id message that unseals LATER (tick 6) sorts before
+            # a higher-id message that unseals EARLIER (tick 5). Page 2 must still return the higher-id message.
+            higher_id_earlier = ActionExecutor(economy).execute_action(2, ctx["sender_id"], {
+                "type": "send_message",
+                "audience": {"kind": "direct", "agent_ids": [ctx["recipient_id"]]},
+                "subject": "Higher ID earlier unseal",
+                "body": "Delivered at tick 3, unseals at tick 5.",
+            })
+            CommunicationDelivery(economy.store, economy.config).deliver_due(3)
+            economy.store.execute(
+                "UPDATE comm_messages SET deliver_at_tick=6 WHERE id=?", (ctx["private_id"],),
+            )
+            economy.store.commit()
+            page1 = client.get("/api/v2/communications/unsealing", params={"tick": 6, "limit": 1}).json()["data"]
+            assert [item["id"] for item in page1["items"]] == [ctx["private_id"]]
+            assert page1["truncated"] is True and page1["next_before_id"] == ctx["private_id"]
+            page2 = client.get(
+                "/api/v2/communications/unsealing",
+                params={"tick": 6, "limit": 10, "before_id": page1["next_before_id"]},
+            ).json()["data"]
+            assert [item["id"] for item in page2["items"]] == [higher_id_earlier["message_id"]]
+            assert page2["truncated"] is False and page2["next_before_id"] is None
     finally:
         app.state.operator_workspace.close()
 
@@ -447,19 +500,43 @@ def test_hosted_proxy_allows_read_only_unsealing_and_blocks_truth_and_agent_quer
             assert exec_res.get("ok") is True and exec_res.get("message_id"), exec_res
             CommunicationDelivery(handle.world.store, handle.world.config).deliver_due(4)
             handle.world.store.commit()
+            handle.world.store.insert(
+                "memories",
+                agent_id=recip_id,
+                tick=4,
+                kind="summary",
+                text=f"Daily summary: I decided to act on {sealed_canary}",
+                importance=1.0,
+            )
+            handle.world.store.insert(
+                "action_proposals",
+                tick=4,
+                actor_id=sender_id,
+                action_type="send_message",
+                rationale_summary=f"Private rationale mentioning {sealed_canary}",
+                payload_json=json.dumps({"type": "send_message", "body": sealed_canary, "subject": "Secret"}),
+                validation_status="accepted",
+                result_json=json.dumps({"ok": True, "message_id": exec_res["message_id"]}),
+            )
+            handle.world.store.commit()
             raw_comm_mems = handle.world.store.query(
                 "SELECT text FROM memories WHERE agent_id=? AND kind='communication' AND text LIKE ?",
                 (recip_id, f"%{sealed_canary}%"),
             )
             assert raw_comm_mems, "Expected delivered sealed communication memory in SQLite"
 
-            agent_detail = client.get(f"/api/v2/tenants/{TENANT_A}/runs/{run_id}/world/agents/{recip_id}")
-            assert agent_detail.status_code == 200, agent_detail.text
-            detail_json = json.dumps(agent_detail.json())
-            assert sealed_canary not in detail_json
-            assert not any(
-                str(m.get("text", "")).startswith("I decided:")
-                for m in agent_detail.json().get("memories", [])
-            )
+            for target_agent_id in (recip_id, sender_id):
+                agent_detail = client.get(
+                    f"/api/v2/tenants/{TENANT_A}/runs/{run_id}/world/agents/{target_agent_id}"
+                )
+                assert agent_detail.status_code == 200, agent_detail.text
+                body_payload = agent_detail.json()
+                assert sealed_canary not in json.dumps(body_payload)
+                assert not any(
+                    str(m.get("text", "")).startswith("I decided:")
+                    or str(m.get("kind", "")) in {"summary", "weekly_summary"}
+                    for m in body_payload.get("memories", [])
+                )
+                assert all(a.get("rationale") is None for a in body_payload.get("recent_actions", []))
     finally:
         asyncio.run(supervisor.shutdown())

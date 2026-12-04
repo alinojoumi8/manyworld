@@ -814,18 +814,48 @@ def create_app(world: World, *, served_ticks: int | None = None,
             rows = store.query(
                 "SELECT * FROM action_proposals WHERE actor_id=?" + cursor_clause
                 + " ORDER BY id DESC LIMIT ?", params)
-            items = [{
-                "id": int(row["id"]),
-                "tick": int(row["tick"]),
-                "action_type": row["action_type"],
-                "validation_status": row["validation_status"],
-                "model_call_id": row["model_call_id"],
-                "rationale": row["rationale_summary"],
-                "payload": load_json(row["payload_json"], {}),
-                "evidence_event_ids": load_json(
-                    row["evidence_event_ids_json"], []),
-                "result": load_json(row["result_json"], None),
-            } for row in rows[:limit]]
+            comm_policy = None
+            comm_principal = None
+            current_tick = int(store.tick)
+            if hosted_safe:
+                from communications.policy import CommunicationPolicy, MessageField
+                from server.projections.envelope import ordinary_principal_for_store
+                comm_policy = CommunicationPolicy(store)
+                comm_principal = ordinary_principal_for_store(store, getattr(world, "config", None))
+            items = []
+            for row in rows[:limit]:
+                payload = load_json(row["payload_json"], {})
+                result = load_json(row["result_json"], None)
+                rationale = None if hosted_safe else row["rationale_summary"]
+                if hosted_safe and isinstance(payload, dict):
+                    payload = dict(payload)
+                    payload.pop("rationale_summary", None)
+                    if str(row["action_type"] or "") in {"send_message", "reply_message", "forward_message"}:
+                        msg_id = result.get("message_id") if isinstance(result, dict) else None
+                        body_ok = (
+                            msg_id is not None
+                            and comm_policy is not None
+                            and comm_principal is not None
+                            and comm_policy.can_read_field(
+                                comm_principal, int(msg_id), MessageField.BODY, current_tick,
+                            ).allowed
+                        )
+                        if not body_ok:
+                            payload.pop("body", None)
+                            payload.pop("subject", None)
+                            payload.pop("audience", None)
+                items.append({
+                    "id": int(row["id"]),
+                    "tick": int(row["tick"]),
+                    "action_type": row["action_type"],
+                    "validation_status": row["validation_status"],
+                    "model_call_id": row["model_call_id"],
+                    "rationale": rationale,
+                    "payload": payload,
+                    "evidence_event_ids": load_json(
+                        row["evidence_event_ids_json"], []),
+                    "result": result,
+                })
         return {
             "kind": kind,
             "items": items,
@@ -899,7 +929,9 @@ def create_app(world: World, *, served_ticks: int | None = None,
                     comm_principal, int(msg_id), MessageField.BODY, current_tick,
                 ).allowed:
                     continue
-            if hosted_safe and text.startswith("I decided:"):
+            if hosted_safe and (
+                text.startswith("I decided:") or kind in {"summary", "weekly_summary"}
+            ):
                 continue
             memories.append({
                 "tick": int(r["tick"]),

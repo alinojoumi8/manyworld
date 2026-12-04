@@ -418,8 +418,8 @@ class WorkerProcessClient:
             self.event_task = None
 
         async def consume() -> None:
-            client = self._client_for_loop()
             try:
+                client = self._client_for_loop()
                 async with client.stream(
                     "GET",
                     "/_worker/events",
