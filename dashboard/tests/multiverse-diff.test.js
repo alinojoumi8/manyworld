@@ -47,8 +47,9 @@ test("buildForkRequestPayload produces valid shock interventions and policy over
   assert.deepEqual(hike.interventions[0].params, { rate_bps: 1050 });
   assert.deepEqual(hike.policy_overrides, {
     central_bank: { neutral_rate_bps: 600 },
-    llm: { default_model: "gemini-2.5-flash" },
+    llm: { default_route: "gemini-2.5-flash" },
   });
+  assert.equal(hike.create_control, false);
 
   const rumor = buildForkRequestPayload({
     forkTick: "2",

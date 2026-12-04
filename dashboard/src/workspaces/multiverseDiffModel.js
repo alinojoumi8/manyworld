@@ -139,7 +139,7 @@ export function buildForkRequestPayload(form, fallbackTick = 0) {
     }
   }
   if (f.modelOverride && String(f.modelOverride).trim()) {
-    policyOverrides.llm = { default_model: String(f.modelOverride).trim().slice(0, 120) };
+    policyOverrides.llm = { default_route: String(f.modelOverride).trim().slice(0, 120) };
   }
 
   const preset = SHOCK_PRESETS.find(p => p.key === presetKey);
@@ -151,6 +151,7 @@ export function buildForkRequestPayload(form, fallbackTick = 0) {
     advance_ticks: advanceTicks,
     interventions,
     policy_overrides: policyOverrides,
+    create_control: Boolean(f.createControl),
   };
   if (parsedForkTick !== null && Number.isFinite(parsedForkTick)) {
     payload.fork_tick = parsedForkTick;

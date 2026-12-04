@@ -270,15 +270,14 @@ export class CityScene {
   private updateMarkers(){
     this.clearMarkers();
     const batches=new Map<MeshLambertMaterial,Array<{key:string;position:readonly number[];until:number}>>();
+    const overlayActive=this.deltaOverlay!==null;
     for(const item of this.filtered){
       const selected=item.key===this.selected||item.renderKey===this.projection?.instances.find(i=>i.key===this.selected)?.renderKey;
-      const overlayFate=this.deltaOverlay?this.deltaOverlay[`${item.entityType}:${item.entityId}`]:undefined;
-      const activity=this.events.find(e=>e.targets.includes(item.key));
+      const overlayFate=overlayActive?this.deltaOverlay![`${item.entityType}:${item.entityId}`]:undefined;
+      const activity=overlayActive?undefined:this.events.find(e=>e.targets.includes(item.key));
       if(!selected&&!overlayFate&&!activity)continue;
       const material=selected?this.selectionMaterial
-        :overlayFate==='improved'?this.settledMaterial
-        :overlayFate==='distressed'?this.rejectedMaterial
-        :overlayFate==='unchanged'?this.recordedMaterial
+        :overlayActive?(overlayFate==='improved'?this.settledMaterial:overlayFate==='distressed'?this.rejectedMaterial:this.recordedMaterial)
         :activity?.state==='rejected'?this.rejectedMaterial
         :activity?.state==='pending'?this.pendingMaterial
         :activity?.state==='settled'?this.settledMaterial
@@ -312,7 +311,7 @@ export class CityScene {
   }
   clear(){
     this.playback(false);this.day=null;this.citizens.clear();this.followed=null;this.hovered=null;
-    this.running=false;this.projection=null;this.filtered=[];this.events=[];
+    this.running=false;this.projection=null;this.filtered=[];this.events=[];this.deltaOverlay=null;
     this.landmarks.clear();
     this.clearInstances();this.clearGround();this.clearMarkers();this.preview(null);this.requestRender();
   }

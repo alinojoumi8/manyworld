@@ -151,27 +151,55 @@ def test_multiverse_api_fork_diff_overlay_privacy_and_security(tmp_path: Path) -
             )
             assert no_csrf.status_code == 403
 
-            # 3. Unsafe policy override keys and unknown sections are rejected with 422.
-            bad_override = client.post(
-                "/api/v2/operator/branches/fork",
-                headers={"X-CSRF-Token": csrf},
-                json={
+            # 3. Unsafe policy overrides (NaN, llm.pricing, unknown sections, bad intervention shapes) return 422.
+            for bad_body in (
+                {
                     "fork_tick": 2,
                     "advance_ticks": 1,
                     "policy_overrides": {"central_bank": {"checkpoint_dir": "/tmp/evil"}},
                 },
-            )
-            assert bad_override.status_code == 422
-            bad_section = client.post(
-                "/api/v2/operator/branches/fork",
-                headers={"X-CSRF-Token": csrf},
-                json={
+                {
                     "fork_tick": 2,
                     "advance_ticks": 1,
                     "policy_overrides": {"storage": {"root": "/tmp"}},
                 },
-            )
-            assert bad_section.status_code == 422
+                {
+                    "fork_tick": 2,
+                    "advance_ticks": 1,
+                    "policy_overrides": {"llm": {"pricing": {"fast": 0.0}}},
+                },
+                {
+                    "fork_tick": 2,
+                    "advance_ticks": 1,
+                    "policy_overrides": {"central_bank": {"taylor_inflation_weight": float("nan")}},
+                },
+                {
+                    "fork_tick": 2,
+                    "advance_ticks": 1,
+                    "interventions": [{"kind": "policy_rate", "trigger_params": 5}],
+                },
+                {
+                    "fork_tick": 2,
+                    "advance_ticks": 1,
+                    "interventions": [{"kind": "policy_rate", "tick": 3, "duration_ticks": None}],
+                },
+            ):
+                if bad_body.get("policy_overrides", {}).get("central_bank", {}).get("taylor_inflation_weight") is not None:
+                    # Send raw JSON with NaN via bytes to exercise Python json NaN parsing or FastAPI validation.
+                    resp = client.post(
+                        "/api/v2/operator/branches/fork",
+                        headers={"X-CSRF-Token": csrf, "Content-Type": "application/json"},
+                        content=b'{"fork_tick":2,"advance_ticks":1,"policy_overrides":{"central_bank":{"taylor_inflation_weight":NaN}}}',
+                    )
+                else:
+                    resp = client.post(
+                        "/api/v2/operator/branches/fork",
+                        headers={"X-CSRF-Token": csrf},
+                        json=bad_body,
+                    )
+                assert resp.status_code == 422, f"{bad_body}: {resp.status_code} {resp.text}"
+            # Ensure failed attempts never polluted the branch family.
+            assert client.get("/api/v2/branches").json()["data"]["family_count"] == 1
 
             # 4. Valid operator fork at checkpoint tick 2 with rumor + policy_rate shock.
             fork_resp = client.post(
@@ -203,10 +231,14 @@ def test_multiverse_api_fork_diff_overlay_privacy_and_security(tmp_path: Path) -
             assert "db_path" not in fork_body["branch"]
             assert fork_body["family"]["family_count"] == 2
 
+            # Newly published fork DB starts completely standalone without -wal/-shm sidecars.
+            branch_db = parent_path.parent / f"{branch_id}.db"
+            assert not Path(f"{branch_db}-wal").exists()
+            assert not Path(f"{branch_db}-shm").exists()
+
             # Inject a sealed private message directly into the branch at tick 3 (unseals at tick 8 > 4)
             # and confirm it NEVER leaks into /api/v2/branches/diff!
             sealed_secret = "MULTIVERSE-SEALED-CANARY-9042"
-            branch_db = parent_path.parent / f"{branch_id}.db"
             b_store = Store(str(branch_db))
             try:
                 import random
@@ -224,6 +256,8 @@ def test_multiverse_api_fork_diff_overlay_privacy_and_security(tmp_path: Path) -
                 assert res.get("ok") is True
                 CommunicationDelivery(b_store, b_cfg).deliver_due(4)
                 b_store.commit()
+                b_store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                b_store.conn.execute("PRAGMA journal_mode=DELETE")
             finally:
                 b_store.close()
 
@@ -254,12 +288,17 @@ def test_multiverse_api_fork_diff_overlay_privacy_and_security(tmp_path: Path) -
             assert any(k.startswith("agent:") for k in overlay)
             assert set(overlay.values()).issubset({"improved", "distressed", "unchanged"})
 
-            # First divergence occurs at tick 3 and carries a policy-filtered causal trace.
+            # First divergence occurs at tick 3 and carries a policy-filtered inline causal trace.
+            # Sealed base communication events are redacted (no subject_id/body leak), and causal_path
+            # stays None instead of pointing active-run /investigations at a branch-only event ID.
             div = data["first_divergence"]
             assert div["diverged"] is True
             assert div["tick"] == 3
-            assert div["causal_path"] is not None
+            assert div["causal_source_run_id"] == branch_id
             assert div["causal_trace"] is not None
+            if div["base_event"] and div["base_event"]["redacted"]:
+                assert div["base_event"]["subject_id"] is None
+                assert div["causal_path"] is None
             assert sealed_secret not in json.dumps(env)
 
             # Determinism: repeating the diff produces an identical snapshot_version.
@@ -269,13 +308,19 @@ def test_multiverse_api_fork_diff_overlay_privacy_and_security(tmp_path: Path) -
             )
             assert diff_resp2.json()["snapshot_version"] == env["snapshot_version"]
 
-            # 6. Path traversal and unrelated-run diffing are strictly rejected.
-            for bad_id in ("../evil", "a/b", unrelated_run_id, "nonexistent-branch"):
+            # 6. Path traversal, self-diff (base == branch), and unrelated-run diffing are strictly rejected.
+            for bad_id in ("../evil", "a/b", parent_run_id, unrelated_run_id, "nonexistent-branch"):
                 resp = client.get(
                     "/api/v2/branches/diff",
                     params={"base_run_id": parent_run_id, "branch_run_id": bad_id},
                 )
                 assert resp.status_code in (400, 404), f"{bad_id}: {resp.status_code}"
+
+            # 6b. Family scan must not leave -wal/-shm sidecars on closed DBs.
+            assert not Path(f"{other_store.path}-wal").exists()
+            assert not Path(f"{other_store.path}-shm").exists()
+            assert not Path(f"{branch_db}-wal").exists()
+            assert not Path(f"{branch_db}-shm").exists()
 
             # 7. Privileged query params are blocked with 403.
             for q in (
@@ -328,19 +373,22 @@ def test_multiverse_hosted_safe_and_running_guards(tmp_path: Path) -> None:
         world.close()
 
 
-def test_multiverse_fork_at_live_tick_branch_ahead_diff(tmp_path: Path) -> None:
-    store, world = _build_local_run(tmp_path, ticks=3, checkpoint_every=0)
+def test_multiverse_fork_at_live_tick_aligned_and_control_pair(tmp_path: Path) -> None:
+    # Include '#' in path to verify escaped SQLite URIs work cleanly (Opus Minor).
+    work = tmp_path / "run#1"
+    store, world = _build_local_run(work, ticks=3, checkpoint_every=0)
     parent_run_id = str(store.get_meta()["run_id"])
     app = _make_app(world, hosted_safe=False, running=False, csrf_token="live-tok")
     try:
         with TestClient(app) as client:
-            # Fork at live tick 3 (no checkpoint required) and advance 3 ticks to day 6.
+            # Fork at live tick 3 WITH create_control=True so both control & shock advance to Day 6.
             fork_resp = client.post(
                 "/api/v2/operator/branches/fork",
                 headers={"X-CSRF-Token": "live-tok"},
                 json={
                     "label": "Oil shock continuation",
                     "advance_ticks": 3,
+                    "create_control": True,
                     "interventions": [{
                         "kind": "oil",
                         "tick": 4,
@@ -351,19 +399,105 @@ def test_multiverse_fork_at_live_tick_branch_ahead_diff(tmp_path: Path) -> None:
             )
             assert fork_resp.status_code == 201, fork_resp.text
             branch = fork_resp.json()["branch"]
-            assert branch["fork_tick"] == 3
-            assert branch["tick"] == 6
+            control = fork_resp.json()["control_branch"]
+            assert branch["fork_tick"] == 3 and branch["tick"] == 6
+            assert control is not None and control["fork_tick"] == 3 and control["tick"] == 6
 
-            diff = client.get(
+            # Diffing paused base (Day 3) vs branch (Day 6) strictly clamps compare_tick=3 (no fake divergence!).
+            paused_diff = client.get(
                 "/api/v2/branches/diff",
                 params={"base_run_id": parent_run_id, "branch_run_id": branch["run_id"]},
+            ).json()["data"]
+            assert paused_diff["comparison_mode"] == "same_boundary_only"
+            assert paused_diff["compare_tick"] == 3
+            assert paused_diff["branch_ahead_ticks"] == 3
+            assert paused_diff["first_divergence"]["diverged"] is False
+
+            # Diffing control (Day 6) vs shock branch (Day 6) yields exact aligned-tick divergence at Day 4!
+            aligned = client.get(
+                "/api/v2/branches/diff",
+                params={"base_run_id": control["run_id"], "branch_run_id": branch["run_id"]},
+            ).json()["data"]
+            assert aligned["comparison_mode"] == "aligned_tick"
+            assert aligned["compare_tick"] == 6
+            assert aligned["first_divergence"]["diverged"] is True
+            assert aligned["first_divergence"]["tick"] == 4
+
+            # Grandchild fork at tick 5 off branch: LCA between root and grandchild must be tick 3, NOT 5!
+            grandchild_resp = client.post(
+                "/api/v2/operator/branches/fork",
+                headers={"X-CSRF-Token": "live-tok"},
+                json={
+                    "source_run_id": branch["run_id"],
+                    "label": "Grandchild follow-up",
+                    "advance_ticks": 1,
+                    "interventions": [{
+                        "kind": "policy_rate",
+                        "tick": 7,
+                        "params": {"rate_bps": 1200},
+                    }],
+                },
             )
-            assert diff.status_code == 200, diff.text
-            body = diff.json()["data"]
-            assert body["comparison_mode"] == "branch_ahead"
-            assert body["compare_tick"] == 6
-            assert body["first_divergence"]["diverged"] is True
-            assert body["first_divergence"]["tick"] == 4
+            assert grandchild_resp.status_code == 201, grandchild_resp.text
+            grandchild = grandchild_resp.json()["branch"]
+            assert grandchild["parent_run_id"] == branch["run_id"]
+            assert grandchild["fork_tick"] == 6
+
+            gc_diff = client.get(
+                "/api/v2/branches/diff",
+                params={"base_run_id": control["run_id"], "branch_run_id": grandchild["run_id"]},
+            ).json()["data"]
+            assert gc_diff["fork_tick"] == 3
+            assert gc_diff["first_divergence"]["tick"] == 4
     finally:
         app.state.operator_workspace.close()
+        world.close()
+
+
+def test_fork_from_running_checkpoint_saved_by_world_run(tmp_path: Path) -> None:
+    """World.run() writes interval checkpoints with status='running'; forking them must succeed (Major 1)."""
+    cfg = tiny_profile()
+    cfg["engine_semantics_version"] = 8
+    cfg["checkpoint_every"] = 2
+    cfg["checkpoint_dir"] = str(tmp_path / "checkpoints")
+    store, world, _ = open_run(cfg, None, None, data_dir=tmp_path / "data")
+    try:
+        asyncio.run(world.run(max_ticks=4))
+        world.status = "paused"
+        store.set_meta(status="paused")
+        store.commit()
+
+        # Verify checkpoint at tick 2 indeed had status='running' when written by World.run().
+        cp_path = tmp_path / "checkpoints" / f"{store.get_meta()['run_id']}_t2.db"
+        assert cp_path.exists()
+        cp_store = Store(str(cp_path), read_only=True)
+        try:
+            assert cp_store.get_meta()["status"] == "running"
+        finally:
+            cp_store.close()
+
+        # Forking from tick 2 must succeed cleanly and preserve the checkpoint.
+        res = fork_branch(
+            store,
+            fork_tick=2,
+            label="Fork from World.run checkpoint",
+            advance_ticks=2,
+            interventions=[{"kind": "policy_rate", "tick": 3, "params": {"rate_bps": 875}}],
+            policy_overrides={"central_bank": {"neutral_rate_bps": 625}},
+        )
+        assert res["fork_tick"] == 2
+        assert res["tick"] == 4
+        assert res["policy_overrides"] == {"central_bank": {"neutral_rate_bps": 625}}
+
+        # An unknown llm.default_route must fail cleanly with MultiverseError (422) and leave no temp files.
+        import pytest
+        from world.multiverse import MultiverseError
+        with pytest.raises(MultiverseError, match="not defined"):
+            fork_branch(
+                store,
+                fork_tick=2,
+                advance_ticks=0,
+                policy_overrides={"llm": {"default_route": "nonexistent-route"}},
+            )
+    finally:
         world.close()

@@ -128,7 +128,9 @@ async function mockMultiverseApis(page: Page, state: { forked: boolean; captured
       tick: 5,
       base_event: { id: 41, tick: 5, phase: "MORNING", kind: "macro_tick", subject_type: null, subject_id: null, details: {} },
       branch_event: { id: 42, tick: 5, phase: "MORNING", kind: "shock_fired", subject_type: "bank", subject_id: 1, details: { kind: "policy_rate", rate_bps: 950 } },
-      causal_path: "/api/v2/causal/event/42",
+      causal_source_run_id: "fork-hike-t4",
+      active_evidence_event_id: 41,
+      causal_path: "/api/v2/causal/event/41",
       causal_trace: {
         root: { kind: "event", id: "42", tick: 5, order_key: "000000000005:001:001:00000000000000000042:event" },
         nodes: [
@@ -263,7 +265,7 @@ async function mockMultiverseApis(page: Page, state: { forked: boolean; captured
         json: { ...baseEnvelope, projection: "civic.summary", data: { households: [], institutions: [] } },
       });
     }
-    if (path === "/api/v2/causal/event/42") {
+    if (path === "/api/v2/causal/event/41" || path === "/api/v2/causal/event/42") {
       return route.fulfill({
         json: { ...baseEnvelope, projection: "causal.graph", data: diffPayload.first_divergence.causal_trace },
       });
@@ -299,7 +301,7 @@ test("fork at Day T, split-timeline diff, 3D City Delta Overlay, and causal trac
 
   // Split-timeline macro diff, entity fate diff, and first divergence appear.
   await expect(page.getByRole("heading", { name: "Split-timeline macro diff" })).toBeVisible();
-  await expect(page.getByText("+450 bps")).toBeVisible();
+  await expect(page.getByRole("button", { name: /Policy rate \+450 bps/ })).toBeVisible();
   await expect(page.getByText("First-Divergence Causal Trace — Day 5")).toBeVisible();
   await expect(page.getByRole("link", { name: /First Civic Bank/ })).toBeVisible();
   await expect(page.getByRole("link", { name: /Northside Mill/ })).toBeVisible();
@@ -316,9 +318,9 @@ test("fork at Day T, split-timeline diff, 3D City Delta Overlay, and causal trac
   await expect(page.getByText("Improved / survived")).toBeVisible();
   await expect(page.getByText("Distressed / failed")).toBeVisible();
 
-  // Return to Multiverse Diff and click through First-Divergence Causal Trace to Evidence workspace.
+  // Return to Multiverse Diff and click through First-Divergence active base event to Evidence workspace.
   await page.getByRole("link", { name: "Back to Multiverse Diff" }).click();
   await expect(page.getByRole("heading", { name: "Multiverse — Git for Worlds" })).toBeVisible();
   await page.getByRole("link", { name: /Inspect in Evidence workspace/ }).click();
-  await expect(page).toHaveURL(/\/runs\/run-demo\/investigations\?event=42/);
+  await expect(page).toHaveURL(/\/runs\/run-demo\/investigations\?event=41/);
 });

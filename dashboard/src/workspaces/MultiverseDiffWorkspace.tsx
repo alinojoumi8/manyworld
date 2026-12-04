@@ -102,11 +102,13 @@ type BranchDiffData = {
   fork_tick: number;
   compare_tick: number;
   overlap_end_tick: number;
-  comparison_mode: "aligned_tick" | "branch_ahead";
+  branch_ahead_ticks?: number;
+  comparison_mode: "aligned_tick" | "same_boundary_only";
   macro: {
     summary_cards: MacroCard[];
     series: Array<{
       tick: number;
+      aligned?: boolean;
       base: Record<string, number | null>;
       branch: Record<string, number | null>;
       delta: Record<string, number | null>;
@@ -124,6 +126,8 @@ type BranchDiffData = {
     tick: number | null;
     base_event: EventSummary | null;
     branch_event: EventSummary | null;
+    causal_source_run_id?: string | null;
+    active_evidence_event_id?: number | null;
     causal_path: string | null;
     causal_trace: {
       root: StableReference | null;
@@ -164,7 +168,10 @@ export function MultiverseDiffWorkspace() {
     [familyQuery.data?.data],
   );
   const branches = family.branches as BranchInfo[];
-  const activeBranch = branches.find(b => b.run_id === family.activeRunId) || branches[0];
+  const activeBranch =
+    (observerState.fork ? branches.find(b => b.run_id === observerState.fork) : undefined)
+    || branches.find(b => b.run_id === family.activeRunId)
+    || branches[0];
 
   const baseRunId = searchParams.get("diffBase") || family.defaultBase;
   const branchRunId = searchParams.get("diffBranch") || family.defaultBranch;
@@ -175,6 +182,11 @@ export function MultiverseDiffWorkspace() {
   const [entityTypeFilter, setEntityTypeFilter] = useState<string>("all");
   const [fateFilter, setFateFilter] = useState<string>("changed");
   const [selectedCausalNode, setSelectedCausalNode] = useState<string | null>(null);
+  const [tickDraft, setTickDraft] = useState<string>(compareTickParam);
+
+  useEffect(() => {
+    setTickDraft(compareTickParam);
+  }, [compareTickParam]);
 
   // Local operator CSRF token for creating counterfactual forks.
   const operatorSession = useQuery({
@@ -188,6 +200,7 @@ export function MultiverseDiffWorkspace() {
 
   // Fork form state.
   const [forkTick, setForkTick] = useState<string>("");
+  const [forkTickTouched, setForkTickTouched] = useState<boolean>(false);
   const [label, setLabel] = useState<string>("");
   const [presetKind, setPresetKind] = useState<string>("policy_rate");
   const [advanceTicks, setAdvanceTicks] = useState<number>(5);
@@ -198,6 +211,7 @@ export function MultiverseDiffWorkspace() {
   const [firmId, setFirmId] = useState<number>(1);
   const [neutralRateBps, setNeutralRateBps] = useState<string>("");
   const [modelOverride, setModelOverride] = useState<string>("");
+  const [createControl, setCreateControl] = useState<boolean>(false);
 
   const availableTicks = useMemo(() => {
     const set = new Set<number>();
@@ -209,13 +223,14 @@ export function MultiverseDiffWorkspace() {
   }, [activeBranch]);
 
   useEffect(() => {
-    if (forkTick === "" && activeBranch) {
+    if (!activeBranch) return;
+    if (!forkTickTouched || !availableTicks.includes(Number(forkTick))) {
       setForkTick(String(activeBranch.tick));
     }
-  }, [activeBranch, forkTick]);
+  }, [activeBranch, availableTicks, forkTick, forkTickTouched]);
 
   const diffQuery = useQuery({
-    queryKey: ["world-os", runId, "multiverse-diff", baseRunId, branchRunId, compareTickParam],
+    queryKey: ["world-os", runId, observerState.fork, "multiverse-diff", baseRunId, branchRunId, compareTickParam],
     queryFn: ({ signal }) => {
       const q = new URLSearchParams({
         base_run_id: baseRunId,
@@ -241,7 +256,13 @@ export function MultiverseDiffWorkspace() {
   }, [macroCards, selectedMetric]);
 
   const chartSeries = useMemo(
-    () => buildTimelineChartSeries(diffData, selectedMetric),
+    () => buildTimelineChartSeries(diffData, selectedMetric) as Array<{
+      id?: number;
+      tick: number;
+      base: number | null;
+      branch: number | null;
+      delta: number | null;
+    }>,
     [diffData, selectedMetric],
   );
   const activeCard = macroCards.find(c => c.metric === selectedMetric) || macroCards[0];
@@ -268,10 +289,16 @@ export function MultiverseDiffWorkspace() {
           firmId,
           neutralRateBps,
           modelOverride,
+          createControl,
+          sourceRunId: activeBranch?.run_id || "",
         },
         activeBranch?.tick ?? 0,
       );
-      return workspaceApi<{ branch: BranchInfo; family: BranchFamilyData }>(
+      return workspaceApi<{
+        branch: BranchInfo;
+        control_branch?: BranchInfo | null;
+        family: BranchFamilyData;
+      }>(
         "/api/v2/operator/branches/fork",
         {
           method: "POST",
@@ -284,7 +311,10 @@ export function MultiverseDiffWorkspace() {
       queryClient.invalidateQueries({ queryKey: ["world-os", runId, observerState.fork, "multiverse-branches"] });
       setSearchParams(current => {
         const next = new URLSearchParams(current);
-        next.set("diffBase", result.branch.parent_run_id || family.rootRunId || runId);
+        next.set(
+          "diffBase",
+          result.control_branch?.run_id || result.branch.parent_run_id || family.rootRunId || runId,
+        );
         next.set("diffBranch", result.branch.run_id);
         next.delete("diffTick");
         return next;
@@ -312,7 +342,12 @@ export function MultiverseDiffWorkspace() {
     next.set("view", "3d");
     next.set("diffBase", baseRunId);
     next.set("diffBranch", branchRunId);
-    if (compareTickParam !== "live") next.set("diffTick", compareTickParam);
+    if (compareTickParam !== "live") {
+      next.set("diffTick", compareTickParam);
+      if (diffData) next.set("tick", String(diffData.compare_tick));
+    } else if (diffData && activeBranch && diffData.compare_tick < activeBranch.tick) {
+      next.set("tick", String(diffData.compare_tick));
+    }
     next.set("deltaOverlay", "1");
     if (observerState.fork) next.set("fork", observerState.fork);
     navigate(`/runs/${encodeURIComponent(runId)}/world?${next}`, { flushSync: true });
@@ -327,14 +362,19 @@ export function MultiverseDiffWorkspace() {
     if (canDiff) {
       q.set("diffBase", baseRunId);
       q.set("diffBranch", branchRunId);
+      if (compareTickParam !== "live") {
+        q.set("diffTick", compareTickParam);
+        if (diffData) q.set("tick", String(diffData.compare_tick));
+      }
       q.set("deltaOverlay", "1");
     }
+    if (observerState.fork) q.set("fork", observerState.fork);
     return `/runs/${encodeURIComponent(runId)}/world?${q}`;
   };
 
-  const divergenceEvent = diffData?.first_divergence?.branch_event || diffData?.first_divergence?.base_event;
-  const causalEvidenceUrl = divergenceEvent
-    ? `/runs/${encodeURIComponent(runId)}/investigations?event=${encodeURIComponent(String(divergenceEvent.id))}`
+  const activeEvidenceId = diffData?.first_divergence?.active_evidence_event_id ?? null;
+  const causalEvidenceUrl = activeEvidenceId !== null
+    ? `/runs/${encodeURIComponent(runId)}/investigations?event=${encodeURIComponent(String(activeEvidenceId))}`
     : null;
 
   return (
@@ -396,7 +436,10 @@ export function MultiverseDiffWorkspace() {
                   <select
                     aria-label="Fork at tick"
                     value={forkTick}
-                    onChange={e => setForkTick(e.target.value)}
+                    onChange={e => {
+                      setForkTickTouched(true);
+                      setForkTick(e.target.value);
+                    }}
                   >
                     {availableTicks.map(t => (
                       <option key={t} value={String(t)}>
@@ -539,6 +582,14 @@ export function MultiverseDiffWorkspace() {
                 >
                   {forkMutation.isPending ? "Forking & stepping timeline…" : "Create & run fork"}
                 </button>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={createControl}
+                    onChange={e => setCreateControl(e.target.checked)}
+                  />
+                  Also run matching no-shock baseline fork (recommended for live-tick forks)
+                </label>
                 <span className="multiverse-mono">
                   Parent DB stays bit-for-bit unmodified · max {family.maxAdvanceTicks} advance ticks
                 </span>
@@ -622,16 +673,26 @@ export function MultiverseDiffWorkspace() {
               </select>
             </label>
 
-            <label className="multiverse-field">
+            <form
+              className="multiverse-field"
+              onSubmit={e => {
+                e.preventDefault();
+                updateDiffSelection({ tick: tickDraft.trim() || "live" });
+              }}
+            >
               <span>Compare at tick</span>
-              <input
-                aria-label="Compare at tick"
-                type="text"
-                value={compareTickParam}
-                onChange={e => updateDiffSelection({ tick: e.target.value.trim() || "live" })}
-                placeholder="live"
-              />
-            </label>
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  aria-label="Compare at tick"
+                  type="text"
+                  value={tickDraft}
+                  onChange={e => setTickDraft(e.target.value)}
+                  placeholder="live"
+                  style={{ flex: 1 }}
+                />
+                <button type="submit" className="multiverse-btn">Apply</button>
+              </div>
+            </form>
           </div>
         </article>
 
@@ -655,9 +716,16 @@ export function MultiverseDiffWorkspace() {
                         Fork @ Day {diffData.fork_tick} · Comparing Day {diffData.compare_tick} ·{" "}
                         {diffData.comparison_mode === "aligned_tick"
                           ? "Aligned tick comparison"
-                          : `Branch ran ahead to Day ${diffData.branch.tick} (base at Day ${diffData.base.tick})`}
+                          : `Aligned through Day ${diffData.overlap_end_tick}; branch ran +${diffData.branch_ahead_ticks ?? 0} days ahead`}
                       </p>
                       <h3>Split-timeline macro diff</h3>
+                      {diffData.comparison_mode === "same_boundary_only" && (
+                        <p className="multiverse-card__sub">
+                          Base is paused at Day {diffData.base.tick} while the branch ran to Day {diffData.branch.tick}.
+                          Only aligned ticks (≤ Day {diffData.overlap_end_tick}) are diffed; enable “Also run matching
+                          no-shock baseline fork” above or advance the base run to compare post-fork days.
+                        </p>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -679,6 +747,7 @@ export function MultiverseDiffWorkspace() {
                       >
                         <span className="multiverse-kpi__label">{card.label}</span>
                         <span className={`multiverse-kpi__delta multiverse-kpi__delta--${card.direction}`}>
+                          {card.direction === "improved" ? "▲ " : card.direction === "distressed" ? "▼ " : ""}
                           {formatMetricDelta(card.delta, card.unit)}
                         </span>
                         <span className="multiverse-kpi__pair">
@@ -690,45 +759,61 @@ export function MultiverseDiffWorkspace() {
                   </div>
 
                   {chartSeries.length > 0 && activeCard && (
-                    <div className="multiverse-chart-wrap" role="img" aria-label={`${activeCard.label} timeline comparison chart`}>
-                      <ResponsiveContainer width="100%" height="100%">
-                        <LineChart data={chartSeries} margin={{ top: 8, right: 20, bottom: 4, left: 6 }}>
-                          <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,144,160,0.22)" />
-                          <XAxis dataKey="tick" tickFormatter={t => `D${t}`} fontSize={11} />
-                          <YAxis fontSize={11} width={64} />
-                          <Tooltip
-                            labelFormatter={t => `Day ${t}`}
-                            formatter={(val: unknown) => formatMetricValue(val, activeCard.unit)}
-                          />
-                          <Legend />
-                          <ReferenceLine
-                            x={diffData.fork_tick}
-                            stroke="#48AEB0"
-                            strokeDasharray="4 4"
-                            label={{ value: `Fork D${diffData.fork_tick}`, position: "top", fill: "#48AEB0", fontSize: 11 }}
-                          />
-                          <Line
-                            type="monotone"
-                            dataKey="base"
-                            name={diffData.base.label}
-                            stroke="#2457D6"
-                            strokeWidth={2}
-                            dot={{ r: 2.5 }}
-                            isAnimationActive={false}
-                          />
-                          <Line
-                            type="monotone"
-                            dataKey="branch"
-                            name={diffData.branch.label}
-                            stroke="#E44732"
-                            strokeWidth={2}
-                            strokeDasharray="5 3"
-                            dot={{ r: 2.5 }}
-                            isAnimationActive={false}
-                          />
-                        </LineChart>
-                      </ResponsiveContainer>
-                    </div>
+                    <>
+                      <div className="multiverse-chart-wrap" role="img" aria-label={`${activeCard.label} timeline comparison chart`}>
+                        <ResponsiveContainer width="100%" height="100%">
+                          <LineChart data={chartSeries} margin={{ top: 8, right: 20, bottom: 4, left: 6 }}>
+                            <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,144,160,0.22)" />
+                            <XAxis dataKey="tick" tickFormatter={t => `D${t}`} fontSize={11} />
+                            <YAxis fontSize={11} width={64} />
+                            <Tooltip
+                              labelFormatter={t => `Day ${t}`}
+                              formatter={(val: unknown) => formatMetricValue(val, activeCard.unit)}
+                            />
+                            <Legend />
+                            <ReferenceLine
+                              x={diffData.fork_tick}
+                              stroke="#48AEB0"
+                              strokeDasharray="4 4"
+                              label={{ value: `Fork D${diffData.fork_tick}`, position: "top", fill: "#48AEB0", fontSize: 11 }}
+                            />
+                            <Line
+                              type="monotone"
+                              dataKey="base"
+                              name={diffData.base.label}
+                              stroke="#2457D6"
+                              strokeWidth={2}
+                              dot={{ r: 2.5 }}
+                              isAnimationActive={false}
+                            />
+                            <Line
+                              type="monotone"
+                              dataKey="branch"
+                              name={diffData.branch.label}
+                              stroke="#E44732"
+                              strokeWidth={2}
+                              strokeDasharray="5 3"
+                              dot={{ r: 2.5 }}
+                              isAnimationActive={false}
+                            />
+                          </LineChart>
+                        </ResponsiveContainer>
+                      </div>
+                      <details className="multiverse-notice">
+                        <summary>Accessible chart data table ({activeCard.label}, {chartSeries.length} ticks)</summary>
+                        <WorkspaceTable
+                          caption={`${activeCard.label} series`}
+                          rows={chartSeries}
+                          rowKey={row => row.tick}
+                          columns={[
+                            { key: "tick", label: "Day", render: row => `Day ${row.tick}` },
+                            { key: "base", label: diffData.base.label, render: row => formatMetricValue(row.base, activeCard.unit) },
+                            { key: "branch", label: diffData.branch.label, render: row => formatMetricValue(row.branch, activeCard.unit) },
+                            { key: "delta", label: "Delta", render: row => formatMetricDelta(row.delta, activeCard.unit) },
+                          ]}
+                        />
+                      </details>
+                    </>
                   )}
                 </article>
 
@@ -836,6 +921,9 @@ export function MultiverseDiffWorkspace() {
                         3D Delta Overlay source · {diffData.entity_fates.counts.improved} improved ·{" "}
                         {diffData.entity_fates.counts.distressed} distressed ·{" "}
                         {diffData.entity_fates.counts.unchanged} unchanged
+                        {diffData.entity_fates.truncated
+                          ? ` · Showing top ${diffData.entity_fates.items.length} of ${diffData.entity_fates.total}`
+                          : ""}
                       </p>
                       <h3>Entity fate diff</h3>
                     </div>
