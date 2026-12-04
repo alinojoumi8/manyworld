@@ -4,6 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 import sqlite3
 
+import pytest
+
 from agents.memory import Memory, build_fts5_query
 from engine.schema import SCHEMA_VERSION
 from engine.store import Store
@@ -101,7 +103,7 @@ def test_fts5_query_sanitization_handles_operators_and_punctuation(tmp_path: Pat
     assert build_fts5_query("AND OR NOT NEAR") == ""
     q = build_fts5_query('bank:1 AND "run*" OR (insolvency) -panic^2 NEAR/3 deposit')
     assert "AND" not in q.split('"')[0]
-    assert '"bank"' in q
+    assert '"bank 1"' in q
     assert '"insolvency"' in q
     assert '"deposit"' in q
 
@@ -269,3 +271,67 @@ def test_v029_migration_backfills_existing_memories_from_v28(tmp_path: Path) -> 
         assert len(hits) == 1
     finally:
         upgraded.close()
+
+
+def test_fts5_readonly_unsynced_fallback_gap_insert_unicode_and_batch_abort(tmp_path: Path) -> None:
+    """Verify read-only fallback on unsynced DBs, gap-ID insert trigger, Unicode/entity queries,
+    and batch_access_updates not flushing partial writes on exception.
+    """
+    db_path = tmp_path / "fts_edge.db"
+    store = Store(str(db_path))
+    try:
+        store.init_run_meta("fts-edge", 1, {"seed": 1})
+        store.execute("INSERT INTO agents (id, name, kind) VALUES (1, 'Edge Agent', 'citizen')")
+        mem = Memory(store, {"memory": {"fts5_enabled": False}})
+        target_id = mem.observe(
+            1, 1, "Molybdenum foundry in café München 東京 negotiated with bank:2.", importance=1.0
+        )
+        for t in range(2, 240):
+            mem.observe(1, t, f"Routine daily errand number {t}.", importance=1.0)
+        store.commit()
+
+        # Unicode + entity:id query builder preserves Unicode letters and entity phrase.
+        q = build_fts5_query(query_text="café München 東京", query_entities=["bank:2"])
+        assert '"café"' in q and '"münchen"' in q and '"東京"' in q
+        assert '"bank 2"' in q and '"2"' not in q.split(" OR ")
+
+        # Batch access updates must NOT flush when the wrapped block raises.
+        with pytest.raises(RuntimeError, match="abort batch"):
+            with mem.batch_access_updates():
+                mem.retrieve(1, 250, k=3, use_fts5=False)
+                raise RuntimeError("abort batch")
+        assert int(store.scalar("SELECT COUNT(*) FROM memories WHERE last_accessed_tick=250")) == 0
+
+        # Gap-ID insert below max_synced_id marks memories_fts_state dirty and syncs cleanly.
+        mem.sync_fts5()
+        store.execute("DELETE FROM memories WHERE id=?", (target_id + 1,))
+        mem.sync_fts5()
+        store.execute(
+            "INSERT INTO memories (id, agent_id, tick, kind, text, importance, entities_json, last_accessed_tick, demoted) "
+            "VALUES (?, 1, 2, 'observation', 'Gap inserted zirconium contract.', 2.0, '[]', 2, 0)",
+            (target_id + 1,),
+        )
+        assert int(store.scalar("SELECT dirty FROM memories_fts_state WHERE id=1")) == 1
+        mem.sync_fts5()
+        gap_hits = mem.retrieve(1, 260, k=5, query_text="zirconium contract", use_fts5=True)
+        assert any(int(r["id"]) == target_id + 1 for r in gap_hits)
+
+        # Write a fresh unsynced historical row (with fts5_enabled=False so it stays unsynced).
+        store.execute("UPDATE memories_fts_state SET max_synced_id=0, dirty=0 WHERE id=1")
+        store.commit()
+    finally:
+        store.close()
+
+    # Reopen strictly read-only with max_synced_id=0; FTS5 retrieval must still recall target_id!
+    ro_store = Store(str(db_path), create=False, read_only=True)
+    try:
+        ro_mem = Memory(ro_store, {"memory": {"fts5_enabled": True}})
+        hits = ro_mem.retrieve(
+            1, 260, k=5, query_text="molybdenum café München 東京",
+            query_entities=["bank:2"], use_fts5=True, mark_access=False,
+        )
+        assert any(int(r["id"]) == target_id for r in hits), (
+            f"read-only fallback missed target_id={target_id}; got {[r['id'] for r in hits]}"
+        )
+    finally:
+        ro_store.close()

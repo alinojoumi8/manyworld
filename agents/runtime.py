@@ -357,9 +357,25 @@ class AgentRuntime:
             await asyncio.sleep(0)
             return res
         loop = asyncio.get_running_loop()
-        if kwargs:
-            return await loop.run_in_executor(executor, lambda: fn(*args, **kwargs))
-        return await loop.run_in_executor(executor, fn, *args)
+        fut = (
+            loop.run_in_executor(executor, lambda: fn(*args, **kwargs))
+            if kwargs
+            else loop.run_in_executor(executor, fn, *args)
+        )
+        try:
+            return await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            # Wait for the worker thread to finish before returning to the event
+            # loop so cleanup on the main thread never races with an active
+            # SQLite / WorldState / Memory writer call.
+            while not fut.done():
+                try:
+                    await asyncio.shield(fut)
+                except asyncio.CancelledError:
+                    pass
+                except BaseException:
+                    break
+            raise
 
     # ── MORNING: decide (concurrent) ─────────────────────────────────────────
     async def decide_all(self, tick: int) -> list[dict]:
@@ -405,7 +421,7 @@ class AgentRuntime:
         with self.mem.batch_access_updates():
             semantics = int(self.config.get("engine_semantics_version", 1))
             can_fast_periphery = (
-                7 <= semantics < 11
+                semantics == 7
                 and getattr(self._decide_one, "__func__", None) is AgentRuntime._decide_one
             )
             if can_fast_periphery:
@@ -2048,30 +2064,35 @@ class AgentRuntime:
             weekly_obs_by_agent: Optional[dict[int, list[dict]]] = None
             if weekly_ids:
                 weekly_daily_by_agent = {}
-                marks = ",".join("?" for _ in weekly_ids)
-                for w_aid, w_tick, w_text, w_imp in self.store.query_tuples(
-                    f"SELECT agent_id, tick, text, importance FROM memories "
-                    f"WHERE agent_id IN ({marks}) AND kind='summary' AND demoted=0 "
-                    f"AND tick BETWEEN ? AND ? ORDER BY tick, id",
-                    (*weekly_ids, rollup_start, tick),
-                ):
-                    weekly_daily_by_agent.setdefault(int(w_aid), []).append({
-                        "tick": int(w_tick),
-                        "text": w_text,
-                        "importance": float(w_imp),
-                    })
+                for start_i in range(0, len(weekly_ids), 500):
+                    chunk = weekly_ids[start_i:start_i + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    for w_aid, w_tick, w_text, w_imp in self.store.query_tuples(
+                        f"SELECT agent_id, tick, text, importance FROM memories "
+                        f"WHERE agent_id IN ({marks}) AND kind='summary' AND demoted=0 "
+                        f"AND tick BETWEEN ? AND ? ORDER BY tick, id",
+                        (*chunk, rollup_start, tick),
+                    ):
+                        weekly_daily_by_agent.setdefault(int(w_aid), []).append({
+                            "tick": int(w_tick),
+                            "text": w_text,
+                            "importance": float(w_imp),
+                        })
                 if model_grounding_active(self.config, tick):
                     weekly_obs_by_agent = {}
-                    for o_aid, o_tick, o_text in self.store.query_tuples(
-                        f"SELECT agent_id, tick, text FROM memories "
-                        f"WHERE agent_id IN ({marks}) AND kind='observation' "
-                        f"AND tick BETWEEN ? AND ? ORDER BY tick, id",
-                        (*weekly_ids, rollup_start, tick),
-                    ):
-                        weekly_obs_by_agent.setdefault(int(o_aid), []).append({
-                            "tick": int(o_tick),
-                            "text": o_text,
-                        })
+                    for start_i in range(0, len(weekly_ids), 500):
+                        chunk = weekly_ids[start_i:start_i + 500]
+                        marks = ",".join("?" for _ in chunk)
+                        for o_aid, o_tick, o_text in self.store.query_tuples(
+                            f"SELECT agent_id, tick, text FROM memories "
+                            f"WHERE agent_id IN ({marks}) AND kind='observation' "
+                            f"AND tick BETWEEN ? AND ? ORDER BY tick, id",
+                            (*chunk, rollup_start, tick),
+                        ):
+                            weekly_obs_by_agent.setdefault(int(o_aid), []).append({
+                                "tick": int(o_tick),
+                                "text": o_text,
+                            })
                 else:
                     weekly_obs_by_agent = {}
             weekly_results = await _gather_fail_fast(

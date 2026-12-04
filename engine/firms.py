@@ -311,7 +311,10 @@ class Firms:
             cache: dict[int, tuple[dict, dict]] = {}
             for row in self.store.query("SELECT * FROM firms"):
                 fdict = dict(row)
-                cache[int(fdict["id"])] = (fdict, load_json(fdict["product_json"], {}) or {})
+                cache[int(fdict["id"])] = (
+                    fdict,
+                    {**DEFAULT_PRODUCT, **(load_json(fdict["product_json"], {}) or {})},
+                )
             prev = getattr(self, "_firm_batch_cache", None)
             self._firm_batch_cache = cache
             try:

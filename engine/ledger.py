@@ -64,6 +64,7 @@ class Ledger:
     def __init__(self, store: Store):
         self.store = store
         self._bank_reserve_cache: dict[int, int] = {}
+        self._bank_reserve_cache_gen: int = -1
         self._account_currency_cache: dict[int, str] = {}
         self._currency_cache_gen: int = -1
 
@@ -483,6 +484,8 @@ class Ledger:
                 (from_acct, to_acct),
             )
         }
+        if int(from_acct) == int(to_acct):
+            raise LedgerError("direct transfer requires two distinct accounts")
         f = rows.get(int(from_acct))
         t = rows.get(int(to_acct))
         if f is None or t is None or f[2] != t[2]:
@@ -497,6 +500,10 @@ class Ledger:
         return self.post(tick, kind, legs, memo=memo)
 
     def _bank_reserve(self, bank_id: int) -> Optional[int]:
+        gen = int(getattr(self.store, "_rollback_generation", 0))
+        if self._bank_reserve_cache_gen != gen:
+            self._bank_reserve_cache.clear()
+            self._bank_reserve_cache_gen = gen
         cached = self._bank_reserve_cache.get(bank_id)
         if cached is not None:
             return cached

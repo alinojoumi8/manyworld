@@ -652,13 +652,13 @@ class Conversations:
             list[int],
             dict[tuple[str, str, str], list[int]],
         ]] = {}
-        self._shared_topic_cache_tick: int | None = None
+        self._shared_topic_cache_tick: tuple | None = None
         self._shared_topic_cache_pool: list[str] = []
         self._ties_cache_key: tuple[int, int] | None = None
         self._ties_cache_edges: list[tuple[int, int, float]] = []
         self._base_pool_sig: tuple | None = None
         self._base_pool: list[tuple[float, int, int]] = []
-        self._base_pool_total: float = 0.0
+        self._base_pool_raw: list[tuple[float, bool]] = []
         self._base_pool_adj: dict[int, list[int]] = {}
         for row in self.store.query(
                 "SELECT m.agent_id, m.text, c.topic FROM messages m "
@@ -737,14 +737,21 @@ class Conversations:
             check_local = self.e.engine_semantics_version >= 21
             if not check_local:
                 tie_meta = self.store.query_tuples(
-                    "SELECT COALESCE(MAX(id),0), COUNT(*) FROM social_ties"
+                    "SELECT COALESCE(MAX(id),0), COUNT(*), "
+                    "COALESCE(SUM(weight),0.0), COALESCE(SUM(weight * id),0.0) "
+                    "FROM social_ties"
                 )[0]
                 pop_sig = self.store.query_tuples(
                     "SELECT COUNT(*), COALESCE(SUM(id),0), COALESCE(SUM(retired),0), "
                     "COALESCE(SUM(CASE WHEN age < 18 THEN 1 ELSE 0 END),0) "
                     "FROM agents WHERE alive=1"
                 )[0]
-                full_sig = ((int(tie_meta[0]), int(tie_meta[1])), pop_sig, retiree_mult, skip_minors)
+                full_sig = (
+                    (int(tie_meta[0]), int(tie_meta[1]), float(tie_meta[2]), float(tie_meta[3])),
+                    pop_sig,
+                    retiree_mult,
+                    skip_minors,
+                )
                 if self._base_pool_sig != full_sig:
                     # Execute the exact canonical JOIN once per population/tie
                     # snapshot so SQLite row scan order matches recorded runs.
@@ -753,8 +760,8 @@ class Conversations:
                         if skip_minors else set()
                     )
                     base_pool: list[tuple[float, int, int]] = []
+                    base_raw: list[tuple[float, bool]] = []
                     adj: dict[int, list[int]] = {}
-                    base_total = 0.0
                     for a_id, b_id, w_raw, a_ret, b_ret in self.store.query_tuples(
                         "SELECT t.agent_a, t.agent_b, t.weight, "
                         "x.retired AS a_retired, y.retired AS b_retired "
@@ -767,10 +774,11 @@ class Conversations:
                         if skip_minors and (a_int in minors or b_int in minors):
                             continue
                         w = float(w_raw)
-                        bw = w * retiree_mult if (retiree_mult != 1.0 and (bool(a_ret) or bool(b_ret))) else w
+                        has_retiree = retiree_mult != 1.0 and (bool(a_ret) or bool(b_ret))
+                        bw = w * retiree_mult if has_retiree else w
                         idx = len(base_pool)
                         base_pool.append((bw, a_int, b_int))
-                        base_total += bw
+                        base_raw.append((w, has_retiree))
                         lst_a = adj.get(a_int)
                         if lst_a is None:
                             adj[a_int] = [idx]
@@ -783,29 +791,31 @@ class Conversations:
                             else:
                                 lst_b.append(idx)
                     self._base_pool = base_pool
-                    self._base_pool_total = base_total
+                    self._base_pool_raw = base_raw
                     self._base_pool_adj = adj
                     self._base_pool_sig = full_sig
                 if not self._base_pool:
                     return []
                 if not salient:
                     weighted = self._base_pool
-                    precomputed_total: float | None = self._base_pool_total
                 else:
                     weighted = self._base_pool.copy()
+                    base_raw = self._base_pool_raw
                     touched: set[int] = set()
                     adj = self._base_pool_adj
                     for aid in salient:
                         idxs = adj.get(aid)
                         if idxs:
                             touched.update(idxs)
-                    extra_w = 0.0
                     for idx in touched:
-                        bw, a_id, b_id = weighted[idx]
-                        nw = bw * 3.0
-                        extra_w += nw - bw
+                        _, a_id, b_id = weighted[idx]
+                        raw_w, has_retiree = base_raw[idx]
+                        # Match original order: salient (*3.0) before retiree_mult.
+                        nw = raw_w * 3.0
+                        if has_retiree:
+                            nw *= retiree_mult
                         weighted[idx] = (nw, a_id, b_id)
-                    precomputed_total = self._base_pool_total + extra_w
+                precomputed_total: float | None = None
             else:
                 ties_raw = self.store.query_tuples(
                     "SELECT t.agent_a, t.agent_b, t.weight, "
@@ -872,13 +882,9 @@ class Conversations:
             n_pool = len(pool)
             weights = [item[0] for item in pool]
             removed_idx: set[int] = set()
-            total = (
-                precomputed_total
-                if precomputed_total is not None
-                else sum(weights)
-            )
             remaining = n_pool
             while remaining > 0 and len(chosen) < k:
+                total = sum(weights)
                 r = self.e.prng.random() * total
                 prefix = list(accumulate(weights))
                 pick_idx = bisect_left(prefix, r)
@@ -892,8 +898,7 @@ class Conversations:
                 removed_idx.add(pick_idx)
                 weights[pick_idx] = 0.0
                 remaining -= 1
-                w, a, b = pool[pick_idx]
-                total -= w
+                _, a, b = pool[pick_idx]
                 if a in used or b in used:
                     continue
                 used.add(a); used.add(b)
@@ -1449,7 +1454,16 @@ class Conversations:
         """Rotate recent headlines across pairs instead of saturating a day with one topic."""
         cfg = self.config.get("conversations", {})
         lookback = max(1, int(cfg.get("topic_lookback_ticks", 3)))
-        if self._shared_topic_cache_tick == int(tick):
+        art_meta = self.store.query_tuples(
+            "SELECT COALESCE(MAX(id),0), COUNT(*) FROM news_articles"
+        )[0]
+        topic_sig = (
+            int(tick),
+            int(art_meta[0]),
+            int(art_meta[1]),
+            int(getattr(self.store, "_rollback_generation", 0)),
+        )
+        if self._shared_topic_cache_tick == topic_sig:
             topics = list(self._shared_topic_cache_pool)
         else:
             limit = max(2, int(cfg.get("topic_pool_size", 12)))
@@ -1486,7 +1500,7 @@ class Conversations:
                     self.config.get("budget", {}).get("conversation_pairs", 1)))
                 theme_offset = (max(0, tick - 1) * daily_advance) % len(theme_topics)
                 topics.extend(theme_topics[theme_offset:] + theme_topics[:theme_offset])
-            self._shared_topic_cache_tick = int(tick)
+            self._shared_topic_cache_tick = topic_sig
             self._shared_topic_cache_pool = list(topics)
         if not topics:
             return None

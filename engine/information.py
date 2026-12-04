@@ -208,8 +208,7 @@ class InformationEconomy:
         effective_phase = override if override is not None else "NIGHT_CLOSE"
 
         exposure_rows: list[tuple] = []
-        claim_belief_rows: list[tuple] = []
-        sentiment_updates: dict[int, float] = {}
+        belief_upsert_rows: list[tuple] = []
         event_rows: list[tuple] = []
 
         for item in items:
@@ -248,11 +247,11 @@ class InformationEconomy:
                     exposure_id, item_id, agent_id, tick, channel, 1,
                     perceived_json, distortion,
                 ))
-                claim_belief_rows.append((agent_id, claim_key, confidence, tick))
+                belief_upsert_rows.append((agent_id, claim_key, confidence, tick))
                 previous = sentiment_by_agent.get(agent_id, 0.0)
                 sentiment = max(-1.0, min(1.0, previous * 0.85 + tone * confidence * 0.15))
                 sentiment_by_agent[agent_id] = sentiment
-                sentiment_updates[agent_id] = sentiment
+                belief_upsert_rows.append((agent_id, "sentiment", sentiment, tick))
                 event_rows.append((
                     tick, effective_phase, "information_exposed", "agent", agent_id,
                     0.4,
@@ -278,12 +277,7 @@ class InformationEconomy:
             self.store.executemany(
                 "INSERT INTO beliefs (agent_id,key,value,updated_tick) VALUES (?,?,?,?) "
                 "ON CONFLICT(agent_id,key) DO UPDATE SET value=excluded.value, updated_tick=excluded.updated_tick",
-                claim_belief_rows,
-            )
-            self.store.executemany(
-                "INSERT INTO beliefs (agent_id,key,value,updated_tick) VALUES (?,'sentiment',?,?) "
-                "ON CONFLICT(agent_id,key) DO UPDATE SET value=excluded.value, updated_tick=excluded.updated_tick",
-                [(aid, val, tick) for aid, val in sentiment_updates.items()],
+                belief_upsert_rows,
             )
             self.store.log_events_many(event_rows)
 

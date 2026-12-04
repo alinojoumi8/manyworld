@@ -2529,24 +2529,24 @@ class Gateway:
 
     @staticmethod
     @lru_cache(maxsize=64)
-    def _schema_hint_keys(schema_hint: str) -> Optional[tuple[str, ...]]:
+    def _schema_hint_keys(schema_hint: str) -> Optional[tuple[bool, tuple[str, ...]]]:
+        """Return ``None`` for non-JSON hints, ``(False, ())`` for non-dict JSON, else ``(True, keys)``."""
         try:
             expected = json.loads(schema_hint)
         except (TypeError, ValueError, json.JSONDecodeError):
             return None
         if not isinstance(expected, dict):
-            return ()
-        return tuple(expected.keys())
+            return False, ()
+        return True, tuple(expected.keys())
 
     @classmethod
     def _matches_schema(cls, parsed: dict, schema_hint: str) -> bool:
         """Validate required top-level keys from a JSON example schema hint."""
-        keys = cls._schema_hint_keys(schema_hint)
-        if keys is None:
+        spec = cls._schema_hint_keys(schema_hint)
+        if spec is None:
             return True
-        if not isinstance(parsed, dict):
-            return False
-        if not keys and schema_hint.strip() != "{}":
+        is_dict_schema, keys = spec
+        if not is_dict_schema or not isinstance(parsed, dict):
             return False
         return all(key in parsed for key in keys)
 

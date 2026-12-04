@@ -34,7 +34,13 @@ AFTER DELETE ON memories BEGIN
     UPDATE memories_fts_state SET dirty = 1 WHERE id = 1;
 END;
 CREATE TRIGGER IF NOT EXISTS trg_memories_fts_au
-AFTER UPDATE OF text ON memories BEGIN
+AFTER UPDATE OF id, text ON memories BEGIN
+    UPDATE memories_fts_state SET dirty = 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_memories_fts_ai_gap
+AFTER INSERT ON memories
+WHEN NEW.id <= (SELECT max_synced_id FROM memories_fts_state WHERE id = 1)
+BEGIN
     UPDATE memories_fts_state SET dirty = 1 WHERE id = 1;
 END;
 INSERT INTO memories_fts(memories_fts) VALUES('rebuild');
@@ -55,10 +61,10 @@ def verify(conn) -> None:
         row[0]
         for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='trigger' "
-            "AND name IN ('trg_memories_fts_ad','trg_memories_fts_au')"
+            "AND name IN ('trg_memories_fts_ad','trg_memories_fts_au','trg_memories_fts_ai_gap')"
         )
     }
-    expected = {"trg_memories_fts_ad", "trg_memories_fts_au"}
+    expected = {"trg_memories_fts_ad", "trg_memories_fts_au", "trg_memories_fts_ai_gap"}
     missing = sorted(expected - triggers)
     if missing:
         raise RuntimeError("missing memories_fts triggers: " + ",".join(missing))

@@ -80,6 +80,14 @@ SEMANTICS_8_PHASES = tuple(spec.name for spec in SEMANTICS_8_PHASE_SPECS)
 logger = get_logger("world")
 
 
+class _CancelledAfterWriterCompleted(BaseException):
+    """Internal signal that cancellation landed after an atomic writer call finished."""
+
+    def __init__(self, result: Any) -> None:
+        super().__init__()
+        self.result = result
+
+
 class World:
     def __init__(self, store: Store, config: dict, *, replay: bool = False,
                  completion_guard: CompletionGuard | None = None):
@@ -140,6 +148,7 @@ class World:
         self.resource_guard = dict(config.get("resource_guard", {}) or {})
         self._pause_requested = False
         self._stop_requested = False
+        self._shared_store_server = False
         self._last_engine_prng_raw = None
         self._last_persona_prng_raw = None
         self._last_lifecycle_prng_raw = None
@@ -240,14 +249,40 @@ class World:
         executor = self._ensure_writer_executor() if use_executor else None
         if executor is None:
             res = fn(*args, **kwargs)
-            await asyncio.sleep(0)
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                raise _CancelledAfterWriterCompleted(res) from None
             return res
         loop = asyncio.get_running_loop()
-        if kwargs:
-            return await loop.run_in_executor(executor, functools.partial(fn, *args, **kwargs))
-        return await loop.run_in_executor(executor, fn, *args)
+        fut = (
+            loop.run_in_executor(executor, functools.partial(fn, *args, **kwargs))
+            if kwargs
+            else loop.run_in_executor(executor, fn, *args)
+        )
+        try:
+            return await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            # Wait for the worker thread to finish before returning to the event
+            # loop so the main thread never races on SQLite or WorldState.
+            while not fut.done():
+                try:
+                    await asyncio.shield(fut)
+                except asyncio.CancelledError:
+                    pass
+                except BaseException:
+                    break
+            if fut.cancelled():
+                raise
+            if fut.exception() is not None:
+                # Worker rolled back / failed before committing; safe to unwind.
+                raise
+            # Worker committed its savepoint before cancellation could interrupt it.
+            raise _CancelledAfterWriterCompleted(fut.result()) from None
 
     def _can_batch_inference_phase_writes(self) -> bool:
+        if getattr(self, "_shared_store_server", False):
+            return False
         ws_cfg = self.config.get("world_state") or {}
         if not bool(ws_cfg.get("batched_commits", True)):
             return False
@@ -525,15 +560,13 @@ class World:
         persisted_state_json: str | None = None
         state_dirty = True
         batch_inference_writes = self._can_batch_inference_phase_writes()
-        tick_commit_batch: str | None = (
-            self.store.begin_write_batch(f"tick_{tick}_commit_batch")
-            if (
-                batch_inference_writes
-                and pause_after_phase is None
-                and self.economy.world_state is not None
-            )
-            else None
+        use_tick_commit_batch = (
+            batch_inference_writes
+            and pause_after_phase is None
+            and self.economy.world_state is not None
         )
+        tick_commit_batch: str | None = None
+        last_safe_prng = self._capture_prng_snapshot()
 
         def _flush_tick_commit_batch(*, persist_frontier: bool = False) -> None:
             nonlocal tick_commit_batch
@@ -558,9 +591,13 @@ class World:
                 return
             if not state_dirty and persisted_state_json is not None:
                 cached_json = persisted_state_json
-                await self._run_writer(
-                    lambda: self._persist_phase(t, p, st, state_json=cached_json)
-                )
+                try:
+                    await self._run_writer(
+                        lambda: self._persist_phase(t, p, st, state_json=cached_json)
+                    )
+                except _CancelledAfterWriterCompleted:
+                    persisted_key = key
+                    raise asyncio.CancelledError() from None
                 persisted_key = key
                 return
             def _serialize_and_persist() -> str:
@@ -569,29 +606,45 @@ class World:
                     return sj
                 self._persist_phase(t, p, st, state_json=sj)
                 return sj
-            persisted_state_json = await self._run_writer(_serialize_and_persist)
+            try:
+                persisted_state_json = await self._run_writer(_serialize_and_persist)
+            except _CancelledAfterWriterCompleted as completed:
+                persisted_state_json = completed.result
+                persisted_key = key
+                state_dirty = False
+                raise asyncio.CancelledError() from None
             persisted_key = key
             state_dirty = False
 
-        if meta["active_tick"] is None:
-            if self.engine_semantics_version >= 9:
-                await self.runtime.external.collect_online_turns(tick)
-            if tick_commit_batch is not None:
-                self.store.set_meta(active_tick=tick, next_phase=phase, phase=phase)
-            else:
-                await _persist_if_changed(tick, phase, state)
-        elif meta["legacy_partial"] and phase == "MEMORY":
-            state["observations_captured"] = bool(self.store.scalar(
-                "SELECT COUNT(*) FROM memories WHERE tick=? AND kind='observation'",
-                (tick,), default=0))
-            state_dirty = True
-            await _persist_if_changed(tick, phase, state)
+        # Collect online external turns BEFORE opening any tick write batch so
+        # pre-loop errors or cancellations can never leak a SQLite savepoint.
+        if meta["active_tick"] is None and self.engine_semantics_version >= 9:
+            await self.runtime.external.collect_online_turns(tick)
+
         t0 = time.time()
         decisions_count = len(state.get("decisions", []))
         try:
+            if use_tick_commit_batch:
+                tick_commit_batch = self.store.begin_write_batch(
+                    f"tick_{tick}_commit_batch"
+                )
+            if meta["active_tick"] is None:
+                if tick_commit_batch is not None:
+                    self.store.set_meta(active_tick=tick, next_phase=phase, phase=phase)
+                else:
+                    await _persist_if_changed(tick, phase, state)
+            elif meta["legacy_partial"] and phase == "MEMORY":
+                state["observations_captured"] = bool(self.store.scalar(
+                    "SELECT COUNT(*) FROM memories WHERE tick=? AND kind='observation'",
+                    (tick,), default=0))
+                state_dirty = True
+                await _persist_if_changed(tick, phase, state)
+
             for index in range(self.phases.index(phase), len(self.phases)):
                 phase = self.phases[index]
                 await _persist_if_changed(tick, phase, state)
+                last_safe_prng = self._capture_prng_snapshot()
+                cancel_after_phase = False
                 phase_started = time.perf_counter()
                 operational_log(
                     logger, logging.INFO, "world.phase.started",
@@ -605,10 +658,14 @@ class World:
                             _run_night_close,
                             force_offload=self._last_night_close_ms >= self._offload_threshold_ms,
                         )
+                    except _CancelledAfterWriterCompleted:
+                        cancel_after_phase = True
                     except ReconciliationError as exc:
-                        # The savepoint rolled NIGHT_CLOSE back; flush any prior
-                        # batched frontier and record the halt checkpoint.
-                        _flush_tick_commit_batch()
+                        # The savepoint rolled NIGHT_CLOSE back; restore PRNG
+                        # state first, then flush any prior batched frontier and
+                        # record the halt checkpoint.
+                        self._restore_prng_snapshot(last_safe_prng)
+                        _flush_tick_commit_batch(persist_frontier=True)
                         self.restore_prng_state()
                         self._record_reconciliation_halt(
                             tick, "NIGHT_CLOSE", getattr(exc, "diagnostic", {}))
@@ -622,7 +679,10 @@ class World:
                             self.communication_delivery.deliver_due(tick)
                     finally:
                         self._invalidate_world_state()
-                    await asyncio.sleep(0)
+                    try:
+                        await asyncio.sleep(0)
+                    except asyncio.CancelledError:
+                        cancel_after_phase = True
                 elif phase == "MORNING":
                     if self.gateway.governor.should_pause():
                         raise BudgetExceeded("world budget exhausted before MORNING")
@@ -667,6 +727,8 @@ class World:
                             _run_execution,
                             force_offload=len(state.get("decisions", [])) > 200,
                         )
+                    except _CancelledAfterWriterCompleted:
+                        cancel_after_phase = True
                     finally:
                         self._invalidate_world_state()
                     # Decisions and startup menus have been applied atomically;
@@ -682,7 +744,10 @@ class World:
                             self._phase_market(tick)
                     finally:
                         self._invalidate_world_state()
-                    await asyncio.sleep(0)
+                    try:
+                        await asyncio.sleep(0)
+                    except asyncio.CancelledError:
+                        cancel_after_phase = True
                 elif phase == "NEWSROOM":
                     batch_name = (
                         self.store.begin_write_batch(f"tick_{tick}_newsroom_batch")
@@ -709,6 +774,7 @@ class World:
                         state["conversation_pairs"] = [
                             list(pair) for pair in planned_pairs]
                         state_dirty = True
+                        last_safe_prng = self._capture_prng_snapshot()
                         await _persist_if_changed(tick, phase, state)
                         await asyncio.sleep(0)
                     pairs = [tuple(pair) for pair in state["conversation_pairs"]]
@@ -737,6 +803,7 @@ class World:
                             self.runtime.capture_event_observations(tick)
                         state["observations_captured"] = True
                         state_dirty = True
+                        last_safe_prng = self._capture_prng_snapshot()
                         await _persist_if_changed(tick, phase, state)
                         await asyncio.sleep(0)
                     batch_name = (
@@ -763,21 +830,36 @@ class World:
                         with self.store.savepoint(f"tick_{tick}_finalize"):
                             self._phase_finalize(tick)
                     except ReconciliationError as exc:
-                        _flush_tick_commit_batch()
+                        self._restore_prng_snapshot(last_safe_prng)
+                        _flush_tick_commit_batch(persist_frontier=True)
+                        self.restore_prng_state()
                         self._record_reconciliation_halt(
                             tick, "FINALIZE", getattr(exc, "diagnostic", {}))
                         raise
                     finally:
                         self._invalidate_world_state()
-                    await asyncio.sleep(0)
+                    try:
+                        await asyncio.sleep(0)
+                    except asyncio.CancelledError:
+                        cancel_after_phase = True
 
+                # Phase completed atomically; advance safe PRNG & frontier
+                # before honoring any deferred cancellation.
+                last_safe_prng = self._capture_prng_snapshot()
                 operational_log(
                     logger, logging.INFO, "world.phase.completed",
                     run_id=self.gateway.run_id, tick=tick, phase=phase,
                     duration_ms=round(
                         (time.perf_counter() - phase_started) * 1000.0, 2))
                 if index + 1 < len(self.phases):
-                    await _persist_if_changed(tick, self.phases[index + 1], state)
+                    phase = self.phases[index + 1]
+                    if cancel_after_phase:
+                        if tick_commit_batch is not None:
+                            _flush_tick_commit_batch(persist_frontier=True)
+                        else:
+                            self._persist_phase(tick, phase, state)
+                        raise asyncio.CancelledError()
+                    await _persist_if_changed(tick, phase, state)
                 else:
                     self.store.set_meta(
                         tick=tick, active_tick=None, next_phase="NIGHT_CLOSE",
@@ -787,8 +869,12 @@ class World:
                     persisted_key = None
                     persisted_state_json = None
                     state_dirty = True
+                    if cancel_after_phase:
+                        if tick_commit_batch is not None:
+                            _flush_tick_commit_batch(persist_frontier=False)
+                        raise asyncio.CancelledError()
 
-                if phase == pause_after_phase:
+                if self.phases[index] == pause_after_phase:
                     # Pause only after the atomic phase and its next frontier
                     # are committed. Queued decisions remain owned by that day.
                     self.request_pause()
@@ -801,7 +887,10 @@ class World:
                        "governor": self.gateway.governor.status()}
             self._record_runtime_tick(tick, summary)
             if tick_commit_batch is not None:
-                await self._run_writer(_flush_tick_commit_batch)
+                try:
+                    await self._run_writer(_flush_tick_commit_batch)
+                except _CancelledAfterWriterCompleted:
+                    raise asyncio.CancelledError() from None
             if self.checkpoint_every and tick % self.checkpoint_every == 0:
                 await self.checkpoint_async(tick)
             operational_log(logger, logging.INFO, "world.tick.completed",
@@ -832,14 +921,16 @@ class World:
             self._notify_tick(self.store.tick, summary)
             return summary
         except BaseException:
-            _flush_tick_commit_batch(persist_frontier=True)
-            raise
-        except BaseException:
             # A transactional phase rolled its database work back to the
             # phase-start snapshot, but the in-memory PRNGs kept the numbers
-            # they had already drawn. Reload the persisted phase-start state so
-            # a resume and a fresh replay draw the same sequence.
-            self.restore_prng_state()
+            # they had already drawn. Restore the phase-start PRNG snapshot
+            # BEFORE flushing any batched frontier so neither in-memory PRNGs
+            # nor run_meta retain post-rollback draws.
+            self._restore_prng_snapshot(last_safe_prng)
+            if tick_commit_batch is not None:
+                _flush_tick_commit_batch(persist_frontier=True)
+            else:
+                self.restore_prng_state()
             raise
 
     def _record_runtime_tick(self, tick: int, summary: dict) -> None:
@@ -1732,6 +1823,24 @@ class World:
 
     def _save_prng_state(self) -> None:
         self.store.set_meta(**self._prng_meta_columns())
+
+    def _capture_prng_snapshot(self) -> tuple[Any, Any, Any]:
+        return (
+            self.engine_prng.getstate(),
+            self.persona_prng.getstate(),
+            self.lifecycle_prng.getstate(),
+        )
+
+    def _restore_prng_snapshot(self, snapshot: tuple[Any, Any, Any]) -> None:
+        eng_state, per_state, life_state = snapshot
+        self.engine_prng.setstate(eng_state)
+        self.persona_prng.setstate(per_state)
+        self.lifecycle_prng.setstate(life_state)
+        self._last_engine_prng_json = None
+        self._last_lifecycle_prng_json = None
+        self._last_engine_prng_raw = None
+        self._last_persona_prng_raw = None
+        self._last_lifecycle_prng_raw = None
 
     def restore_prng_state(self) -> None:
         meta = self.store.get_meta()

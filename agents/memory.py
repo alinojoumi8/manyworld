@@ -25,7 +25,8 @@ from .numeric_grounding import model_grounding_active
 
 RECENCY_HALFLIFE = 10.0   # ticks
 _RECENCY_DECAY_TABLE = tuple(0.5 ** (age / RECENCY_HALFLIFE) for age in range(256))
-_FTS5_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_FTS5_TOKEN_RE = re.compile(r"[^\W_]+(?::[^\W_]+)*", re.UNICODE)
+_FTS5_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _FTS5_OPERATORS = frozenset({"AND", "OR", "NOT", "NEAR"})
 _FTS5_MAX_QUERY_TOKENS = 16
 _ENTITIES_CACHE: dict[str, frozenset[str]] = {
@@ -68,33 +69,52 @@ def fts5_retrieval_score(*, recency_decay: float, importance: float,
     return 0.25 * recency_decay + 0.20 * importance + 0.55 * relevance
 
 
-def build_fts5_query(
+def _extract_fts5_terms(
     query_text: Optional[str] = None,
     query_entities: Optional[list[str]] = None,
-) -> str:
-    """Sanitize arbitrary text/entity tokens into a safe SQLite FTS5 MATCH expression."""
+) -> list[str]:
+    """Extract normalized Unicode FTS5 terms (preserving `entity:id` as phrases)."""
     parts: list[str] = []
     if query_text:
         parts.append(str(query_text))
     if query_entities:
         parts.extend(str(ent) for ent in query_entities if ent)
     if not parts:
-        return ""
-    tokens: list[str] = []
+        return []
+    terms: list[str] = []
     seen: set[str] = set()
-    for token in _FTS5_TOKEN_RE.findall(" ".join(parts)):
-        lowered = token.lower()
-        if len(lowered) < 2 and not lowered.isdigit():
-            continue
-        if token.upper() in _FTS5_OPERATORS:
-            continue
-        if lowered in seen:
-            continue
-        seen.add(lowered)
-        tokens.append(f'"{lowered}"')
-        if len(tokens) >= _FTS5_MAX_QUERY_TOKENS:
+    for raw_token in _FTS5_TOKEN_RE.findall(" ".join(parts)):
+        if ":" in raw_token:
+            subtokens = [sub.lower() for sub in _FTS5_WORD_RE.findall(raw_token) if sub]
+            if not subtokens:
+                continue
+            phrase = " ".join(subtokens)
+            if phrase in seen:
+                continue
+            seen.add(phrase)
+            terms.append(phrase)
+        else:
+            lowered = raw_token.lower()
+            if len(lowered) < 2 and not lowered.isdigit():
+                continue
+            if raw_token.upper() in _FTS5_OPERATORS:
+                continue
+            if lowered in seen:
+                continue
+            seen.add(lowered)
+            terms.append(lowered)
+        if len(terms) >= _FTS5_MAX_QUERY_TOKENS:
             break
-    return " OR ".join(tokens)
+    return terms
+
+
+def build_fts5_query(
+    query_text: Optional[str] = None,
+    query_entities: Optional[list[str]] = None,
+) -> str:
+    """Sanitize arbitrary text/entity tokens into a safe SQLite FTS5 MATCH expression."""
+    terms = _extract_fts5_terms(query_text=query_text, query_entities=query_entities)
+    return " OR ".join(f'"{term}"' for term in terms)
 
 
 class Memory:
@@ -114,6 +134,7 @@ class Memory:
         self._pending_access_updates: dict[int, int] = {}
         self._fts5_available: Optional[bool] = None
         self._belief_cache: Optional[dict[tuple[int, str], tuple[int, float]]] = None
+        self._belief_cache_agents: Optional[set[int]] = None
         self._pending_belief_updates: Optional[dict[int, tuple[float, int]]] = None
         beliefs = (config or {}).get("beliefs", {})
         self.audit_history = bool(beliefs.get("audit_history", False))
@@ -154,19 +175,23 @@ class Memory:
     def batch_access_updates(self):
         """Defer `last_accessed_tick` writes during reads and flush once on exit."""
         self._access_batch_depth += 1
+        succeeded = False
         try:
             yield
+            succeeded = True
         finally:
             self._access_batch_depth = max(0, self._access_batch_depth - 1)
             if self._access_batch_depth == 0:
-                self.flush_access_updates()
+                if succeeded:
+                    self.flush_access_updates()
+                else:
+                    self._pending_access_updates.clear()
 
     def flush_access_updates(self) -> int:
         """Persist buffered `last_accessed_tick` updates in chunked bulk UPDATEs."""
         if not self._pending_access_updates:
             return 0
-        pending = self._pending_access_updates
-        self._pending_access_updates = {}
+        pending = dict(self._pending_access_updates)
         by_tick: dict[int, list[int]] = {}
         for mem_id, access_tick in pending.items():
             by_tick.setdefault(int(access_tick), []).append(int(mem_id))
@@ -182,6 +207,7 @@ class Memory:
                         (access_tick, *chunk),
                     )
                     updated += len(chunk)
+        self._pending_access_updates.clear()
         return updated
 
     def _has_fts5(self) -> bool:
@@ -258,12 +284,14 @@ class Memory:
                 ):
                     cache[(int(aid), str(key))] = (int(bid), float(val))
         self._belief_cache = cache
+        self._belief_cache_agents = set(unique_ids) if agent_ids is not None else None
         self._pending_belief_updates = {}
         try:
             yield
             self.flush_belief_updates()
         finally:
             self._belief_cache = None
+            self._belief_cache_agents = None
             self._pending_belief_updates = None
 
     def _mark_accessed(self, memory_ids: list[int], tick: int) -> None:
@@ -389,35 +417,116 @@ class Memory:
                     _parse_entities_fast(r["entities_json"]),
                 )
         fts_ranks: dict[int, float] = {}
-        fts_query = build_fts5_query(query_text=query_text, query_entities=query_entities)
+        query_terms = _extract_fts5_terms(query_text=query_text, query_entities=query_entities)
+        fts_query = " OR ".join(f'"{term}"' for term in query_terms)
         if fts_query and self._has_fts5():
-            self.sync_fts5()
             fts_limit = max(64, int(k) * 10)
-            try:
-                fts_rows = self.store.query(
-                    "SELECT m.id, m.tick, m.kind, m.text, m.importance, m.entities_json, "
-                    "bm25(memories_fts) AS fts_rank "
-                    "FROM memories_fts "
-                    "JOIN memories m ON m.id = memories_fts.rowid "
-                    "WHERE memories_fts MATCH ? AND m.agent_id=? AND m.demoted=0 "
-                    "ORDER BY fts_rank ASC, m.tick DESC, m.id DESC "
-                    "LIMIT ?",
-                    (fts_query, agent_id, fts_limit),
+            read_only_fallback_min_id: Optional[int] = None
+            query_synced_fts = True
+            synced_max_id: Optional[int] = None
+            if self.store.read_only:
+                state_row = self.store.query_one(
+                    "SELECT max_synced_id, dirty FROM memories_fts_state WHERE id=1"
                 )
-            except sqlite3.OperationalError:
-                fts_rows = []
-            for r in fts_rows:
-                mid = int(r["id"])
-                if mid not in candidates:
-                    candidates[mid] = (
-                        mid,
-                        int(r["tick"]),
-                        str(r["kind"]),
-                        str(r["text"]),
-                        float(r["importance"]),
-                        _parse_entities_fast(r["entities_json"]),
-                    )
-                fts_ranks[mid] = float(r["fts_rank"])
+                max_synced = int(state_row["max_synced_id"] or 0) if state_row else 0
+                dirty = int(state_row["dirty"] or 0) if state_row else 1
+                max_mem = int(self.store.scalar(
+                    "SELECT COALESCE(MAX(id), 0) FROM memories", default=0
+                ))
+                if dirty:
+                    query_synced_fts = False
+                    read_only_fallback_min_id = 0
+                else:
+                    synced_max_id = max_synced
+                    query_synced_fts = max_synced > 0
+                    if max_mem > max_synced:
+                        read_only_fallback_min_id = max_synced
+            else:
+                self.sync_fts5()
+
+            if query_synced_fts:
+                try:
+                    if synced_max_id is not None:
+                        fts_rows = self.store.query(
+                            "SELECT m.id, m.tick, m.kind, m.text, m.importance, m.entities_json, "
+                            "bm25(memories_fts) AS fts_rank "
+                            "FROM memories_fts "
+                            "JOIN memories m ON m.id = memories_fts.rowid "
+                            "WHERE memories_fts MATCH ? AND m.agent_id=? AND m.demoted=0 "
+                            "AND m.id <= ? "
+                            "ORDER BY fts_rank ASC, m.tick DESC, m.id DESC "
+                            "LIMIT ?",
+                            (fts_query, agent_id, synced_max_id, fts_limit),
+                        )
+                    else:
+                        fts_rows = self.store.query(
+                            "SELECT m.id, m.tick, m.kind, m.text, m.importance, m.entities_json, "
+                            "bm25(memories_fts) AS fts_rank "
+                            "FROM memories_fts "
+                            "JOIN memories m ON m.id = memories_fts.rowid "
+                            "WHERE memories_fts MATCH ? AND m.agent_id=? AND m.demoted=0 "
+                            "ORDER BY fts_rank ASC, m.tick DESC, m.id DESC "
+                            "LIMIT ?",
+                            (fts_query, agent_id, fts_limit),
+                        )
+                except sqlite3.OperationalError:
+                    fts_rows = []
+                for r in fts_rows:
+                    mid = int(r["id"])
+                    if mid not in candidates:
+                        candidates[mid] = (
+                            mid,
+                            int(r["tick"]),
+                            str(r["kind"]),
+                            str(r["text"]),
+                            float(r["importance"]),
+                            _parse_entities_fast(r["entities_json"]),
+                        )
+                    fts_ranks[mid] = float(r["fts_rank"])
+
+            if read_only_fallback_min_id is not None:
+                # Read-only DB has unsynced or dirty FTS rows: scan those rows
+                # deterministically without mutating the read-only artifact.
+                term_parts = [term.split() for term in query_terms]
+                unsynced_rows = self.store.query_tuples(
+                    "SELECT id, tick, kind, text, importance, entities_json "
+                    "FROM memories WHERE agent_id=? AND demoted=0 AND id > ? "
+                    "ORDER BY tick DESC, id DESC",
+                    (agent_id, read_only_fallback_min_id),
+                )
+                fallback_hits: list[tuple[float, int, int, str, str, float, Any]] = []
+                for mid_raw, m_tick, m_kind, m_text, m_imp, raw_ents in unsynced_rows:
+                    words = [w.lower() for w in _FTS5_WORD_RE.findall(str(m_text))]
+                    if not words:
+                        continue
+                    word_set = set(words)
+                    matched = 0
+                    for parts in term_parts:
+                        if len(parts) == 1:
+                            if parts[0] in word_set:
+                                matched += 1
+                        else:
+                            plen = len(parts)
+                            if parts[0] in word_set and any(
+                                words[idx:idx + plen] == parts
+                                for idx in range(len(words) - plen + 1)
+                            ):
+                                matched += 1
+                    if matched > 0:
+                        pseudo_rank = -(matched / max(1, len(term_parts)))
+                        fallback_hits.append((
+                            pseudo_rank, int(m_tick), int(mid_raw),
+                            str(m_kind), str(m_text), float(m_imp), raw_ents,
+                        ))
+                fallback_hits.sort(key=lambda t: (t[0], -t[1], -t[2]))
+                for pseudo_rank, m_tick, mid, m_kind, m_text, m_imp, raw_ents in fallback_hits[:fts_limit]:
+                    if mid not in candidates:
+                        candidates[mid] = (
+                            mid, m_tick, m_kind, m_text, m_imp,
+                            _parse_entities_fast(raw_ents),
+                        )
+                    if mid not in fts_ranks or pseudo_rank < fts_ranks[mid]:
+                        fts_ranks[mid] = pseudo_rank
 
         best_mag = max(
             (max(0.0, -rank) for rank in fts_ranks.values()),
@@ -602,11 +711,15 @@ class Memory:
             normalized = min(bounds[1], max(bounds[0], raw_value))
 
         belief_cache = self._belief_cache
+        cache_eligible = (
+            belief_cache is not None
+            and (self._belief_cache_agents is None or int(agent_id) in self._belief_cache_agents)
+        )
         cache_key = (int(agent_id), str(key))
-        if belief_cache is not None:
-            cached_existing = belief_cache.get(cache_key)
-            existing_id = cached_existing[0] if cached_existing is not None else None
-            old_value = cached_existing[1] if cached_existing is not None else None
+        cached_existing = belief_cache.get(cache_key) if cache_eligible else None
+        if cached_existing is not None:
+            existing_id: Optional[int] = cached_existing[0]
+            old_value: Optional[float] = cached_existing[1]
         else:
             existing = self.store.query_one(
                 "SELECT id, value FROM beliefs WHERE agent_id=? AND key=?", (agent_id, key))
@@ -644,17 +757,17 @@ class Memory:
                 raise ValueError(
                     "grounded model belief update exceeds the configured step")
         if existing_id is not None:
-            if self._pending_belief_updates is not None:
+            if cache_eligible and self._pending_belief_updates is not None:
                 self._pending_belief_updates[existing_id] = (normalized, tick)
             else:
                 self.store.update(
                     "beliefs", existing_id, value=normalized, updated_tick=tick)
-            if belief_cache is not None:
+            if cache_eligible and belief_cache is not None:
                 belief_cache[cache_key] = (existing_id, normalized)
         else:
             new_id = self.store.insert("beliefs", agent_id=agent_id, key=key, value=normalized,
                                        updated_tick=tick)
-            if belief_cache is not None:
+            if cache_eligible and belief_cache is not None:
                 belief_cache[cache_key] = (new_id, normalized)
 
         if self.audit_history:
@@ -773,17 +886,37 @@ class Memory:
                     if bounds is not None:
                         normalized = min(bounds[1], max(bounds[0], raw_value))
                 cache_key = (int(agent_id), key_str)
-                cached = self._belief_cache.get(cache_key)
+                cache_eligible = (
+                    self._belief_cache_agents is None
+                    or int(agent_id) in self._belief_cache_agents
+                )
+                cached = self._belief_cache.get(cache_key) if cache_eligible else None
                 if cached is not None:
                     existing_id, old_value = cached
                     self._pending_belief_updates[existing_id] = (normalized, tick)
                     self._belief_cache[cache_key] = (existing_id, normalized)
                 else:
-                    old_value = None
-                    new_id = self.store.insert(
-                        "beliefs", agent_id=agent_id, key=key_str,
-                        value=normalized, updated_tick=tick)
-                    self._belief_cache[cache_key] = (new_id, normalized)
+                    existing_row = self.store.query_one(
+                        "SELECT id, value FROM beliefs WHERE agent_id=? AND key=?",
+                        (agent_id, key_str),
+                    )
+                    if existing_row is not None:
+                        existing_id = int(existing_row["id"])
+                        old_value = float(existing_row["value"])
+                        if cache_eligible:
+                            self._pending_belief_updates[existing_id] = (normalized, tick)
+                            self._belief_cache[cache_key] = (existing_id, normalized)
+                        else:
+                            self.store.update(
+                                "beliefs", existing_id, value=normalized, updated_tick=tick
+                            )
+                    else:
+                        old_value = None
+                        new_id = self.store.insert(
+                            "beliefs", agent_id=agent_id, key=key_str,
+                            value=normalized, updated_tick=tick)
+                        if cache_eligible:
+                            self._belief_cache[cache_key] = (new_id, normalized)
                 if self.audit_history:
                     payload_json = json.dumps({
                         "agent_id": agent_id, "key": key_str, "old_value": old_value,

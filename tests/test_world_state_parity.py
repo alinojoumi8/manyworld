@@ -130,11 +130,13 @@ def test_world_state_exact_canonical_parity_base_profile(tmp_path: Path) -> None
         data_dir=tmp_path / "live_off",
     )
     try:
+        assert replay_world.economy.world_state is not None, "replay must exercise WorldState=ON"
         asyncio.run(replay_headless(replay_world, 8))
         proof = verify_replay(db_off, replay_store.path)
         assert proof["exact"], f"replay diverged: {proof['differences']}"
         assert proof["differences"] == []
         assert proof["source_hash"] == proof["replay_hash"]
+        assert replay_world.gateway._replay_compatibility_fallback_count == 0
     finally:
         replay_world.close()
         replay_store.close()
@@ -172,10 +174,12 @@ def test_world_state_exact_canonical_parity_flagship_semantics8(tmp_path: Path) 
         data_dir=tmp_path / "s8_off",
     )
     try:
+        assert replay_world.economy.world_state is not None, "replay must exercise WorldState=ON"
         asyncio.run(replay_headless(replay_world, 4))
         proof = verify_replay(db_off, replay_store.path)
         assert proof["exact"], f"Semantics 8 replay diverged: {proof['differences']}"
         assert proof["differences"] == []
+        assert replay_world.gateway._replay_compatibility_fallback_count == 0
     finally:
         replay_world.close()
         replay_store.close()
@@ -354,3 +358,224 @@ def test_loop_watchdog_zero_stalls_during_large_world_ticks(tmp_path: Path) -> N
     status, beats = asyncio.run(_run())
     assert status["stalls"] == 0, f"unexpected LoopWatchdog stalls: {status}"
     assert beats >= 5
+
+
+def test_world_state_semantics5_listed_firm_stock_metric_fallback(tmp_path: Path) -> None:
+    """Semantics 5 listed firms without trades inherit metrics['stock:{fid}'] identically."""
+    cfg = load_config("runs/base.yaml")
+    cfg["engine_semantics_version"] = 5
+    cfg["checkpoint_every"] = 0
+    cfg["population"]["size"] = 20
+
+    cfg_off = copy.deepcopy(cfg)
+    cfg_off["world_state"] = {"enabled": False, "batched_commits": False, "offload_writer": False}
+    src_run_id, db_off = _run_ticks(cfg_off, 4, tmp_path / "s5_off")
+
+    cfg_on = copy.deepcopy(cfg)
+    cfg_on["world_state"] = {"enabled": True, "batched_commits": True, "offload_writer": "auto"}
+    _, db_on = _run_ticks(cfg_on, 4, tmp_path / "s5_on")
+
+    _assert_live_tables_identical(db_off, db_on)
+
+    replay_store, replay_world, _ = open_run(
+        {"world_state": {"enabled": True, "batched_commits": True, "offload_writer": "auto"}},
+        None,
+        src_run_id,
+        data_dir=tmp_path / "s5_off",
+    )
+    try:
+        assert replay_world.economy.world_state is not None
+        asyncio.run(replay_headless(replay_world, 4))
+        proof = verify_replay(db_off, replay_store.path)
+        assert proof["exact"], f"Semantics 5 replay diverged: {proof['differences']}"
+        assert replay_world.gateway._replay_compatibility_fallback_count == 0
+    finally:
+        replay_world.close()
+        replay_store.close()
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_night_close_exception_restores_prng_in_memory_and_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batched: bool
+) -> None:
+    """Crashing mid-NIGHT_CLOSE restores both in-memory PRNGs and run_meta PRNG state."""
+    cfg = load_config("runs/base.yaml")
+    cfg["checkpoint_every"] = 0
+    cfg["population"]["size"] = 12
+    cfg["world_state"] = {"enabled": True, "batched_commits": batched, "offload_writer": False}
+
+    store, world, _ = open_run(cfg, None, None, data_dir=tmp_path / f"b_{int(batched)}")
+    try:
+        # Advance 1 clean tick so genesis/tick-1 PRNG state is persisted.
+        asyncio.run(world.step())
+        eng_before = world.engine_prng.getstate()
+        life_before = world.lifecycle_prng.getstate()
+        db_life_before = store.get_meta()["lifecycle_prng_state"]
+
+        def crash_night_close(tick: int) -> None:
+            world.engine_prng.random()
+            world.lifecycle_prng.random()
+            raise RuntimeError("boom after prng draw")
+
+        monkeypatch.setattr(world, "_phase_night_close", crash_night_close)
+        with pytest.raises(RuntimeError, match="boom after prng draw"):
+            asyncio.run(world.step())
+
+        assert world.engine_prng.getstate() == eng_before
+        assert world.lifecycle_prng.getstate() == life_before
+        assert store.get_meta()["lifecycle_prng_state"] == db_life_before
+        assert store._savepoint_depth == 0
+    finally:
+        world.close()
+        store.close()
+
+
+def test_pre_loop_collect_online_turns_error_does_not_leak_savepoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Errors during Semantics >= 9 collect_online_turns must never leak a write batch."""
+    cfg = load_config("runs/base.yaml")
+    cfg["engine_semantics_version"] = 9
+    cfg["checkpoint_every"] = 0
+    cfg["population"]["size"] = 12
+    cfg["world_state"] = {"enabled": True, "batched_commits": True, "offload_writer": False}
+
+    store, world, _ = open_run(cfg, None, None, data_dir=tmp_path)
+    try:
+        async def boom_collect(tick: int) -> None:
+            raise RuntimeError("online turn failure")
+
+        monkeypatch.setattr(world.runtime.external, "collect_online_turns", boom_collect)
+        with pytest.raises(RuntimeError, match="online turn failure"):
+            asyncio.run(world.step())
+
+        assert store._savepoint_depth == 0
+        assert not store.conn.in_transaction
+    finally:
+        world.close()
+        store.close()
+
+
+def test_offload_writer_cancellation_mid_execution_prevents_double_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling step() while offloaded EXECUTION runs advances frontier instead of double-executing."""
+    import threading
+
+    cfg = load_config("runs/base.yaml")
+    cfg["checkpoint_every"] = 0
+    cfg["population"]["size"] = 16
+    cfg["world_state"] = {"enabled": True, "batched_commits": True, "offload_writer": True}
+
+    store, world, _ = open_run(cfg, None, None, data_dir=tmp_path)
+    try:
+        entered = threading.Event()
+        release = threading.Event()
+        orig_exec = world.runtime.execute_decisions
+
+        def slow_exec(tick: int, decisions: list[dict]) -> None:
+            entered.set()
+            release.wait(timeout=2.0)
+            orig_exec(tick, decisions)
+
+        monkeypatch.setattr(world.runtime, "execute_decisions", slow_exec)
+
+        async def _cancel_during_exec() -> None:
+            task = asyncio.create_task(world.step())
+            while not entered.is_set():
+                await asyncio.sleep(0.005)
+            task.cancel()
+            await asyncio.sleep(0.01)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_cancel_during_exec())
+        meta = store.get_meta()
+        assert store._savepoint_depth == 0
+        # EXECUTION completed atomically on the worker thread, so frontier MUST advance past it.
+        assert int(meta["active_tick"]) == 1
+        assert str(meta["next_phase"]) == "MARKET"
+        proposals_after_cancel = int(store.scalar("SELECT COUNT(*) FROM action_proposals WHERE tick=1"))
+        assert proposals_after_cancel > 0
+
+        # Resuming tick 1 completes without re-running EXECUTION.
+        monkeypatch.setattr(world.runtime, "execute_decisions", orig_exec)
+        asyncio.run(world.step())
+        assert int(store.scalar("SELECT COUNT(*) FROM action_proposals WHERE tick=1")) == proposals_after_cancel
+        ok, diag = world.economy.ledger.reconcile()
+        assert ok, diag
+    finally:
+        world.close()
+        store.close()
+
+
+def test_firms_batch_cache_ledger_self_transfer_and_belief_cache_safety(tmp_path: Path) -> None:
+    """Verify firm_batch_cache DEFAULT_PRODUCT merge, Ledger self-transfer & bank cache rollback,
+    and Memory.cache_beliefs resilience against uncached agents and concurrent SQL upserts.
+    """
+    cfg = load_config("runs/base.yaml")
+    cfg["checkpoint_every"] = 0
+    cfg["population"]["size"] = 10
+    store, world, _ = open_run(cfg, None, None, data_dir=tmp_path)
+    try:
+        # 1. firm_batch_cache merges DEFAULT_PRODUCT even when product_json='{}'.
+        firm_id = int(store.scalar("SELECT id FROM firms WHERE status<>'bankrupt' ORDER BY id LIMIT 1"))
+        agent_id = int(store.scalar("SELECT id FROM agents WHERE alive=1 AND kind='citizen' ORDER BY id LIMIT 1"))
+        store.execute("UPDATE firms SET product_json='{}', inventory=5 WHERE id=?", (firm_id,))
+        store.commit()
+        with world.economy.firms.firm_batch_cache():
+            res = world.economy.firms.buy_goods(1, agent_id, firm_id, 1)
+            assert res["ok"], res
+            assert res["unit_price_cents"] == 500
+
+        # 2. Ledger.transfer rejects self-transfers and invalidates _bank_reserve_cache on rollback.
+        acct_id = int(store.scalar("SELECT checking_account_id FROM agents WHERE id=?", (agent_id,)))
+        with pytest.raises(LedgerError, match="distinct accounts"):
+            world.economy.ledger.transfer(1, acct_id, acct_id, 100)
+        with pytest.raises(RuntimeError):
+            with store.savepoint("bank_rb"):
+                res_acct = world.economy.ledger.create_account("bank", 999, "reserve", opening_cents=0)
+                bid = store.insert(
+                    "banks", name="GhostBank", reserve_account_id=res_acct,
+                    equity_account_id=res_acct, status="open", currency_code="USD",
+                )
+                assert world.economy.ledger._bank_reserve(bid) == res_acct
+                raise RuntimeError("rollback bank")
+        assert world.economy.ledger._bank_reserve(bid) is None
+
+        # 3. Memory.cache_beliefs handles uncached agents & concurrent SQL upserts without IntegrityError.
+        other_id = int(store.scalar(
+            "SELECT id FROM agents WHERE alive=1 AND id<>? ORDER BY id LIMIT 1", (agent_id,)
+        ))
+        with world.runtime.mem.cache_beliefs([agent_id]):
+            # Uncached agent write succeeds.
+            world.runtime.mem.set_belief(other_id, "sentiment", 0.25, 1)
+            # Concurrent direct SQL upsert for cached agent followed by cached update succeeds.
+            store.execute(
+                "INSERT INTO beliefs (agent_id, key, value, updated_tick) VALUES (?, 'claim:99', 0.4, 1)",
+                (agent_id,),
+            )
+            world.runtime.mem.apply_belief_updates(agent_id, [{"key": "claim:99", "value": 0.7}], 1)
+        assert float(store.scalar(
+            "SELECT value FROM beliefs WHERE agent_id=? AND key='claim:99'", (agent_id,)
+        )) == pytest.approx(0.7)
+
+        # 4. Conversations._base_pool detects in-place social_ties.weight updates.
+        tie = store.query_one("SELECT id, agent_a, agent_b, weight FROM social_ties ORDER BY id LIMIT 1")
+        assert tie is not None
+        world.conversations.plan_pairs(1)
+        new_weight = float(tie["weight"]) + 0.5
+        store.execute("UPDATE social_ties SET weight=? WHERE id=?", (new_weight, int(tie["id"])))
+        world.conversations.plan_pairs(2)
+        refreshed = [w for w, a, b in world.conversations._base_pool if a == int(tie["agent_a"]) and b == int(tie["agent_b"])]
+        assert refreshed and refreshed[0] >= new_weight - 1e-9
+
+        # 5. RunController disables cross-await inference write batching on shared server store.
+        from server.controller import RunController
+        assert world._can_batch_inference_phase_writes() is True
+        RunController(world)
+        assert world._can_batch_inference_phase_writes() is False
+    finally:
+        world.close()
+        store.close()

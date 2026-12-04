@@ -40,6 +40,7 @@ class WorldState:
         self.firm_products_by_id: dict[int, dict[str, Any]] = {}
         self.active_firms_by_controller: dict[int, list[dict[str, Any]]] = {}
         self.active_firms_by_founder: dict[int, list[dict[str, Any]]] = {}
+        self.all_founder_ids: set[int] = set()
         self.firm_shares_total: dict[int, int] = {}
         self.last_trade_price_by_firm: dict[int, int] = {}
         self.recent_sales_7_by_firm: dict[int, int] = {}
@@ -96,6 +97,8 @@ class WorldState:
         self._mem_max_id: int = 0
         self._mem_demoted_count: int = -1
         self._mem_total_count: int = -1
+        self._mem_sum_id: int = -1
+        self._mem_rollback_gen: int = -1
 
     def invalidate(self) -> None:
         """Mark the snapshot stale and drop derived caches."""
@@ -247,10 +250,16 @@ class WorldState:
                 for f in firms_ordered
             }
             active_by_founder: dict[int, list[dict[str, Any]]] = defaultdict(list)
+            all_founders: set[int] = set()
             for f in firms_ordered:
-                if f["status"] != "bankrupt" and f.get("founder_agent_id") is not None:
-                    active_by_founder[int(f["founder_agent_id"])].append(f)
+                founder_id = f.get("founder_agent_id")
+                if founder_id is not None:
+                    fid_int = int(founder_id)
+                    all_founders.add(fid_int)
+                    if f["status"] != "bankrupt":
+                        active_by_founder[fid_int].append(f)
             self.active_firms_by_founder = dict(active_by_founder)
+            self.all_founder_ids = all_founders
 
             if business_control_table == "firms" and business_control_column == "founder_agent_id":
                 self.active_firms_by_controller = self.active_firms_by_founder
@@ -645,7 +654,7 @@ class WorldState:
 
     def on_summaries_demoted(self, agent_id: int, start_tick: int, end_tick: int, demoted_rows: int) -> None:
         """Update the persistent in-memory store when weekly_rollup demotes daily summaries."""
-        if self._mem_total_count < 0 or demoted_rows <= 0:
+        if self._mem_total_count < 0 or self._mem_demoted_count < 0 or demoted_rows <= 0:
             return
         aid = int(agent_id)
         bucket = self._mem_store_by_agent.get(aid)
@@ -675,14 +684,20 @@ class WorldState:
     def _sync_memory_store(self, s: Store) -> None:
         """Keep per-agent top-200 non-demoted memories synced incrementally by id."""
         stats = s.query_tuples(
-            "SELECT COALESCE(MAX(id), 0), COUNT(*), COALESCE(SUM(demoted), 0) FROM memories"
+            "SELECT COALESCE(MAX(id), 0), COUNT(*), COALESCE(SUM(demoted), 0), "
+            "COALESCE(SUM(id), 0) FROM memories"
         )[0]
-        max_id, total_count, demoted_count = int(stats[0]), int(stats[1]), int(stats[2])
+        max_id, total_count, demoted_count, sum_id = (
+            int(stats[0]), int(stats[1]), int(stats[2]), int(stats[3])
+        )
+        rb_gen = int(getattr(s, "_rollback_generation", 0))
         need_full = (
             self._mem_demoted_count != demoted_count
             or total_count < self._mem_total_count
             or max_id < self._mem_max_id
             or self._mem_total_count < 0
+            or rb_gen != self._mem_rollback_gen
+            or (max_id == self._mem_max_id and (total_count != self._mem_total_count or sum_id != self._mem_sum_id))
         )
         if need_full:
             by_agent: dict[int, list[tuple[int, int, str, str, float, frozenset[str]]]] = defaultdict(list)
@@ -701,17 +716,31 @@ class WorldState:
             self._mem_max_id = max_id
             self._mem_total_count = total_count
             self._mem_demoted_count = demoted_count
+            self._mem_sum_id = sum_id
+            self._mem_rollback_gen = rb_gen
             return
 
         if max_id == self._mem_max_id:
             return
 
-        touched: dict[int, list[tuple[int, int, str, str, float, frozenset[str]]]] = defaultdict(list)
-        for mid, aid, m_tick, m_kind, m_text, m_imp, raw_ents in s.query_tuples(
-            "SELECT id, agent_id, tick, kind, text, importance, entities_json "
-            "FROM memories WHERE id > ? AND demoted=0 ORDER BY tick DESC, id ASC",
+        added_rows = s.query_tuples(
+            "SELECT id, agent_id, tick, kind, text, importance, entities_json, demoted "
+            "FROM memories WHERE id > ? ORDER BY tick DESC, id ASC",
             (self._mem_max_id,),
+        )
+        added_sum_id = sum(int(row[0]) for row in added_rows)
+        if (
+            self._mem_total_count + len(added_rows) != total_count
+            or self._mem_sum_id + added_sum_id != sum_id
         ):
+            # Older rows were deleted/swapped alongside inserts; resync cleanly.
+            self._mem_total_count = -1
+            self._sync_memory_store(s)
+            return
+        touched: dict[int, list[tuple[int, int, str, str, float, frozenset[str]]]] = defaultdict(list)
+        for mid, aid, m_tick, m_kind, m_text, m_imp, raw_ents, m_demoted in added_rows:
+            if m_demoted:
+                continue
             touched[int(aid)].append((
                 int(mid), int(m_tick), str(m_kind), str(m_text),
                 float(m_imp), self._parse_entities_cached(raw_ents),
@@ -731,6 +760,8 @@ class WorldState:
         self._mem_max_id = max_id
         self._mem_total_count = total_count
         self._mem_demoted_count = demoted_count
+        self._mem_sum_id = sum_id
+        self._mem_rollback_gen = rb_gen
 
     # ── O(1) read helpers ────────────────────────────────────────────────────
 
@@ -854,7 +885,7 @@ class WorldState:
         applicant_agent_id: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         app_id = int(applicant_agent_id) if applicant_agent_id is not None else None
-        is_founder = app_id is not None and app_id in self.active_firms_by_founder
+        is_founder = app_id is not None and app_id in self.all_founder_ids
         if not is_founder:
             cached = self._open_jobs_base_cache.get(currency_code)
             if cached is not None:
@@ -896,10 +927,15 @@ class WorldState:
             prod = self.firm_products_by_id.get(fid, {})
             shares = self.firm_shares_total.get(fid, 0)
             cash = self.account_balance(int(f["account_id"])) or 0
+            last_price = self.last_trade_price_by_firm.get(fid)
+            if last_price is None:
+                metric_price = self.latest_metrics.get(f"stock:{fid}")
+                if metric_price is not None:
+                    last_price = int(metric_price)
             item: dict[str, Any] = {
                 "firm_id": fid,
                 "name": f["name"],
-                "last_price": self.last_trade_price_by_firm.get(fid),
+                "last_price": last_price,
                 "book_value_per_share": round(cash / shares) if shares else None,
                 "cash": cash,
                 "inventory": int(f["inventory"]),

@@ -481,7 +481,7 @@ class ActionExecutor:
             "cancel_order", "say_public", "apply_job", "apply_loan",
             "buy_insurance", "post_job", "make_job_offer", "counter_job_offer",
             "reject_job_offer", "approve_loan", "deny_loan", "pitch_vc",
-            "fund_pitch", "decline_pitch", "run_due_diligence",
+            "decline_pitch", "run_due_diligence",
             "offer_term_sheet", "accept_term_sheet", "decline_term_sheet",
             "set_policy_rate", "withdraw_savings", "hire", "quit_job", "fire",
             "accept_job_offer", "move_deposits", "transfer",
