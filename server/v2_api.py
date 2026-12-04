@@ -294,17 +294,55 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         return build_envelope(
             store, principal, "communications.summary", data, as_of_tick=as_of_tick)
 
+    from collections import OrderedDict
+    from copy import deepcopy
+    from threading import RLock
+
+    unsealing_cache: OrderedDict[tuple, dict] = OrderedDict()
+    unsealing_cache_lock = RLock()
+
     @router.get("/communications/unsealing")
     async def communication_unsealing(
         tick: str = Query("live"), fork_id: str | None = None,
         limit: int = Query(50, ge=1, le=100),
+        before_id: int | None = Query(default=None, ge=1),
+        truth: bool = False,
+        agent_id: int | None = Query(default=None, gt=0),
+        disclosure_case_id: int | None = Query(default=None, gt=0),
     ):
+        if truth or agent_id is not None or disclosure_case_id is not None:
+            raise HTTPException(
+                status_code=403,
+                detail="unsealing feed only serves lag-authorized public disclosures",
+            )
         as_of_tick = projection_tick(tick, fork_id)
         principal, _ = projection_principal()
+        run_lineage = lineage(store)
+        cache_key = (
+            run_lineage["run_id"],
+            run_lineage["fork_id"],
+            int(as_of_tick),
+            int(limit),
+            before_id,
+            principal.unseal_lag_ticks,
+            int(store.conn.total_changes),
+        )
+        with unsealing_cache_lock:
+            cached = unsealing_cache.get(cache_key)
+            if cached is not None:
+                unsealing_cache.move_to_end(cache_key)
+                return deepcopy(cached)
         data = build_unsealing_feed(
-            store, principal, as_of_tick=as_of_tick, limit=limit)
-        return build_envelope(
+            store, principal, as_of_tick=as_of_tick, limit=limit, before_id=before_id)
+        envelope = build_envelope(
             store, principal, "communications.unsealing", data, as_of_tick=as_of_tick)
+        if int(store.conn.total_changes) == cache_key[-1]:
+            with unsealing_cache_lock:
+                unsealing_cache[cache_key] = deepcopy(envelope)
+                unsealing_cache.move_to_end(cache_key)
+                while len(unsealing_cache) > 32:
+                    unsealing_cache.popitem(last=False)
+        return envelope
 
     @router.get("/communications/threads")
     async def communication_threads(

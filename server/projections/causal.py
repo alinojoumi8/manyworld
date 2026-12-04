@@ -28,7 +28,14 @@ def _node_allowed(store, policy, principal, node: dict, as_of_tick: int) -> bool
     return True
 
 
-def _semantic_row(store, node: dict) -> dict:
+def _semantic_row(
+    store,
+    node: dict,
+    *,
+    policy: CommunicationPolicy | None = None,
+    principal: Principal | None = None,
+    as_of_tick: int | None = None,
+) -> dict:
     kind = str(node["kind"])
     object_id = int(node["id"])
     base = {"stable_ref": node, "kind": kind, "id": object_id}
@@ -79,48 +86,77 @@ def _semantic_row(store, node: dict) -> dict:
             (object_id,),
         )
         if row:
+            subject_ok = (
+                policy is None or principal is None or as_of_tick is None
+                or policy.can_read_field(principal, object_id, MessageField.SUBJECT, int(as_of_tick)).allowed
+            )
+            participants_ok = (
+                policy is None or principal is None or as_of_tick is None
+                or policy.can_read_field(principal, object_id, MessageField.PARTICIPANTS, int(as_of_tick)).allowed
+            )
             base.update({
                 "tick": int(row["created_tick"]),
-                "label": str(row["subject"] or f"message #{object_id}"),
-                "subject": str(row["subject"] or ""),
-                "sender_agent_id": int(row["sender_agent_id"]),
-                "sender_name": str(row["sender_name"] or f"Agent {row['sender_agent_id']}"),
+                "label": str(row["subject"] or f"message #{object_id}") if subject_ok else "message",
                 "visibility": str(row["visibility"]),
-                "status": str(row["status"]),
             })
+            if subject_ok:
+                base["subject"] = str(row["subject"] or "")
+            if participants_ok:
+                base["sender_agent_id"] = int(row["sender_agent_id"])
+                base["sender_name"] = str(row["sender_name"] or f"Agent {row['sender_agent_id']}")
     elif kind == "memory":
-        row = store.query_one(
-            "SELECT m.tick,m.agent_id,m.kind,m.importance,m.text,a.name AS agent_name "
-            "FROM memories m LEFT JOIN agents a ON a.id=m.agent_id WHERE m.id=?",
-            (object_id,),
-        )
-        if row:
-            text = str(row["text"] or "")
-            excerpt = text[:160] + ("…" if len(text) > 160 else "")
-            base.update({
-                "tick": int(row["tick"]),
-                "label": f"memory ({row['kind']})",
-                "agent_id": int(row["agent_id"]),
-                "agent_name": str(row["agent_name"] or f"Agent {row['agent_id']}"),
-                "memory_kind": str(row["kind"]),
-                "importance": float(row["importance"]),
-                "excerpt": excerpt,
-            })
+        # Enrich memory excerpts ONLY when linked to a BODY-authorized communication
+        # (or explicit audited operator truth) so ordinary decision reasoning and
+        # unlinked private memories never leak into causal projections.
+        allow_excerpt = False
+        if policy is not None and principal is not None and as_of_tick is not None:
+            message_id = _message_for_memory(store, object_id)
+            if message_id is not None:
+                allow_excerpt = policy.can_read_field(
+                    principal, message_id, MessageField.BODY, int(as_of_tick),
+                ).allowed
+        if allow_excerpt:
+            row = store.query_one(
+                "SELECT m.tick,m.agent_id,m.kind,m.importance,m.text,a.name AS agent_name "
+                "FROM memories m LEFT JOIN agents a ON a.id=m.agent_id WHERE m.id=?",
+                (object_id,),
+            )
+            if row:
+                text = str(row["text"] or "")
+                excerpt = text[:160] + ("…" if len(text) > 160 else "")
+                base.update({
+                    "tick": int(row["tick"]),
+                    "label": f"memory ({row['kind']})",
+                    "agent_id": int(row["agent_id"]),
+                    "agent_name": str(row["agent_name"] or f"Agent {row['agent_id']}"),
+                    "memory_kind": str(row["kind"]),
+                    "importance": float(row["importance"]),
+                    "excerpt": excerpt,
+                })
+            else:
+                base.update({"tick": int(node["tick"]), "label": "memory"})
+        else:
+            base.update({"tick": int(node["tick"]), "label": "memory"})
     elif kind == "belief":
         row = store.query_one(
             "SELECT b.updated_tick,b.agent_id,b.key,b.value,a.name AS agent_name "
             "FROM beliefs b LEFT JOIN agents a ON a.id=b.agent_id WHERE b.id=?",
             (object_id,),
         )
+        node_tick = int(node["tick"])
         if row:
             base.update({
-                "tick": int(row["updated_tick"]),
+                "tick": node_tick,
                 "label": str(row["key"]),
                 "agent_id": int(row["agent_id"]),
                 "agent_name": str(row["agent_name"] or f"Agent {row['agent_id']}"),
                 "key": str(row["key"]),
-                "value": round(float(row["value"]), 4),
             })
+            # Only emit mutable belief value if it was not overwritten after as_of_tick.
+            if as_of_tick is None or int(row["updated_tick"]) <= int(as_of_tick):
+                base["value"] = round(float(row["value"]), 4)
+        else:
+            base.update({"tick": node_tick, "label": "belief"})
     else:
         base.update({"tick": int(node["tick"]), "label": kind.replace("_", " ")})
     return base
@@ -140,14 +176,43 @@ def build_causal_projection(
 ) -> dict:
     raw = CausalLinkService(store).neighborhood(kind, object_id, depth=int(depth))
     policy = CommunicationPolicy(store, truth_audit=truth_audit)
-    nodes = [
-        node for node in raw["nodes"]
-        if int(node["tick"]) <= int(as_of_tick)
-        and _node_allowed(store, policy, principal, node, int(as_of_tick))
-    ]
+    cutoff_tick = int(as_of_tick)
+    # Use immutable link-recorded source_tick/target_tick when present so mutable
+    # entities (such as beliefs updated on later ticks) never vanish from past-day traces.
+    immutable_ticks: dict[tuple[str, str], int] = {}
+    for row in raw["edges"]:
+        created = row.get("created_tick")
+        if created is not None and int(created) > cutoff_tick:
+            continue
+        for prefix in ("source", "target"):
+            tk = row.get(f"{prefix}_tick")
+            if tk is None:
+                continue
+            key = (str(row[f"{prefix}_kind"]), str(row[f"{prefix}_id"]))
+            tk_int = int(tk)
+            if key not in immutable_ticks or tk_int < immutable_ticks[key]:
+                immutable_ticks[key] = tk_int
+    nodes = []
+    for node in raw["nodes"]:
+        nkey = (str(node["kind"]), str(node["id"]))
+        effective_tick = immutable_ticks.get(nkey, int(node["tick"]))
+        if effective_tick > cutoff_tick:
+            continue
+        if not _node_allowed(store, policy, principal, node, cutoff_tick):
+            continue
+        nodes.append({**node, "tick": effective_tick} if effective_tick != int(node["tick"]) else node)
     allowed = {(str(node["kind"]), str(node["id"])) for node in nodes}
     edges = []
     for row in raw["edges"]:
+        created = row.get("created_tick")
+        if created is not None and int(created) > cutoff_tick:
+            continue
+        src_tick = row.get("source_tick")
+        tgt_tick = row.get("target_tick")
+        if (src_tick is not None and int(src_tick) > cutoff_tick) or (
+            tgt_tick is not None and int(tgt_tick) > cutoff_tick
+        ):
+            continue
         if (str(row["source_kind"]), str(row["source_id"])) not in allowed:
             continue
         if (str(row["target_kind"]), str(row["target_id"])) not in allowed:
@@ -168,12 +233,19 @@ def build_causal_projection(
             "evidence": load_json(row["evidence_json"], {}) or {},
         }
         edges.append(edge)
+    filtered_cycles = [
+        item for item in raw["cycles"]
+        if (str(item.get("kind")), str(item.get("id"))) in allowed
+    ]
     return {
         "root": raw["root"] if (
             str(raw["root"]["kind"]), str(raw["root"]["id"])) in allowed else None,
         "nodes": nodes,
         "edges": edges,
-        "semantic_rows": [_semantic_row(store, node) for node in nodes],
-        "cycles": raw["cycles"],
+        "semantic_rows": [
+            _semantic_row(store, node, policy=policy, principal=principal, as_of_tick=cutoff_tick)
+            for node in nodes
+        ],
+        "cycles": filtered_cycles,
         "truncated": raw["truncated"],
     }

@@ -101,8 +101,8 @@ and records construction. See the [city guide](city/README.md) and
 Pin a recorded day to investigate history, or return to the live view. Public
 views respect visibility rules and do not expose private agent messages or hidden
 bank information; profiles with `communications.unseal_lag_ticks` (such as
-`runs/flagship-unsealing.yaml`) unlock private backchannels strictly after the
-lag inside **The Unsealing Vault** with causal receipts, without changing agent
+`runs/flagship-unsealing.yaml`) unlock private backchannels once the configured
+lag has elapsed inside **The Unsealing Vault** with causal receipts, without changing agent
 knowledge or replay. The [Civic Atlas guide](docs/civic-atlas.md) explains the
 observatory and its evidence boundaries.
 

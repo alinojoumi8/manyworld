@@ -5,7 +5,7 @@ import { projectionScopeParams, useObserverViewState } from "../app/observerView
 import {
   accessBasisLabel,
   causalReceiptHref,
-  formatLedgerCents,
+  formatLedgerTotalsByCurrency,
   receiptStepKindLabel,
   unsealingVaultSummary,
 } from "./unsealingVaultModel.js";
@@ -51,6 +51,7 @@ type UnsealingDossier = {
     root: { kind: string; id: number };
     chain_steps: ReceiptStep[];
     ledger_total_cents: number;
+    ledger_totals_by_currency?: Record<string, number>;
     has_causal_chain: boolean;
     node_count: number;
     edge_count: number;
@@ -68,6 +69,7 @@ type UnsealingFeedData = {
   sealed_private_total: number;
   next_unseal_tick: number | null;
   items: UnsealingDossier[];
+  next_before_id?: number | null;
   truncated: boolean;
 };
 
@@ -82,7 +84,8 @@ export function UnsealingVault() {
       return projectionApi<UnsealingFeedData>(`/api/v2/communications/unsealing?${params}`, signal);
     },
     retry: false,
-    refetchInterval: observerState.tick === "live" ? 3000 : false,
+    staleTime: 10_000,
+    refetchInterval: false,
   });
 
   const data = query.data?.data;
@@ -95,8 +98,8 @@ export function UnsealingVault() {
           <p className="world-os-kicker">Delayed disclosure · Pure observer projection</p>
           <h3>The Unsealing Vault</h3>
           <p className="unsealing-vault__lead">
-            Private citizen backchannels stay sealed during live play and unlock strictly after the configured lag,
-            paired with their recorded causal receipt chain. Agents inside the world never read unsealed archives.
+            Private citizen backchannels stay sealed during live play and unlock once the configured lag
+            has elapsed, paired with their recorded causal receipt chain. Agents inside the world never read unsealed archives.
           </p>
         </div>
         <div className="unsealing-vault__actions">
@@ -106,8 +109,8 @@ export function UnsealingVault() {
           <button
             type="button"
             className="unsealing-vault__refresh"
-            disabled={query.isFetching}
-            onClick={() => void query.refetch()}
+            aria-disabled={query.isFetching}
+            onClick={() => { if (!query.isFetching) void query.refetch(); }}
           >
             {query.isFetching ? "Refreshing…" : "Refresh vault"}
           </button>
@@ -152,80 +155,95 @@ export function UnsealingVault() {
                 : "No private messages have been sent yet in this run."}
             </div>
           ) : (
-            <div className="unsealing-vault__list">
-              {data.items.map(dossier => {
-                const senderName = dossier.sender?.name || `Agent ${dossier.sender_agent_id}`;
-                const senderRole = dossier.sender?.role || "citizen";
-                const unsealedTick = dossier.unsealed_at_tick ?? (dossier.created_tick + (summary.lagTicks || 0));
-                const recipientNames = dossier.recipients.length
-                  ? dossier.recipients.map(r => `${r.name} (delivered Day ${r.delivery_tick}${r.read_tick !== null ? `, read Day ${r.read_tick}` : ""})`).join(", ")
-                  : "Recorded delivery";
-                const graphHref = causalReceiptHref(runId, dossier.id, observerState);
-                return (
-                  <article key={dossier.id} className="unsealing-dossier">
-                    <header className="unsealing-dossier__head">
-                      <span className="unsealing-dossier__provenance">
-                        MSG #{dossier.id} · Sent Day {dossier.created_tick} → Unsealed Day {unsealedTick}
-                      </span>
-                      <span className="unsealing-dossier__badge">
-                        {accessBasisLabel(dossier.access_basis)}
-                      </span>
-                    </header>
+            <>
+              {data.truncated && (
+                <p className="unsealing-vault__notice" role="status">
+                  <strong>Bounded view:</strong> Showing the newest {data.items.length} of {summary.unsealedCount} unsealed dossiers.
+                </p>
+              )}
+              <div className="unsealing-vault__list">
+                {data.items.map(dossier => {
+                  const senderName = dossier.sender?.name || `Agent ${dossier.sender_agent_id}`;
+                  const senderRole = dossier.sender?.role || "citizen";
+                  const unsealedTick = dossier.unsealed_at_tick ?? (dossier.created_tick + (summary.lagTicks || 0));
+                  const recipientNames = dossier.recipients.length
+                    ? dossier.recipients.map(r => `${r.name} (delivered Day ${r.delivery_tick}${r.read_tick !== null ? `, read Day ${r.read_tick}` : ""})`).join(", ")
+                    : "Recorded delivery";
+                  const graphHref = causalReceiptHref(runId, dossier.id, observerState);
+                  const ledgerSummary = formatLedgerTotalsByCurrency(
+                    dossier.receipt.ledger_totals_by_currency,
+                    dossier.receipt.ledger_total_cents,
+                  );
+                  return (
+                    <article key={dossier.id} className="unsealing-dossier">
+                      <header className="unsealing-dossier__head">
+                        <span className="unsealing-dossier__provenance">
+                          MSG #{dossier.id} · Sent Day {dossier.created_tick} → Unsealed Day {unsealedTick}
+                        </span>
+                        <span className="unsealing-dossier__badge">
+                          {accessBasisLabel(dossier.access_basis)}
+                        </span>
+                      </header>
 
-                    <div className="unsealing-dossier__content">
-                      <h4 className="unsealing-dossier__subject">{dossier.subject}</h4>
-                      <div className="unsealing-dossier__parties">
-                        <span><strong>From:</strong> {senderName} ({senderRole})</span>
-                        <span><strong>To:</strong> {recipientNames}</span>
-                      </div>
-
-                      <div className="unsealing-dossier__quote">
-                        <p className="unsealing-dossier__untrusted">Untrusted simulated communication</p>
-                        <p className="unsealing-dossier__body">{dossier.body_text}</p>
-                      </div>
-
-                      <div className="unsealing-receipt">
-                        <div className="unsealing-receipt__head">
-                          <span className="unsealing-receipt__title">
-                            Causal receipt · {dossier.receipt.node_count} record{dossier.receipt.node_count === 1 ? "" : "s"} · {dossier.receipt.edge_count} link{dossier.receipt.edge_count === 1 ? "" : "s"}
-                          </span>
-                          {dossier.receipt.ledger_total_cents > 0 && (
-                            <span className="unsealing-receipt__ledger">
-                              Linked ledger flow: {formatLedgerCents(dossier.receipt.ledger_total_cents)}
-                            </span>
-                          )}
+                      <div className="unsealing-dossier__content">
+                        <h4 className="unsealing-dossier__subject">{dossier.subject}</h4>
+                        <div className="unsealing-dossier__parties">
+                          <span><strong>From:</strong> {senderName} ({senderRole})</span>
+                          <span><strong>To:</strong> {recipientNames}</span>
                         </div>
 
-                        <ol className="unsealing-receipt__chain">
-                          {dossier.receipt.chain_steps.map(step => (
-                            <li key={`${step.kind}:${step.id}`} className="unsealing-receipt__step">
-                              <span className={`unsealing-receipt__kind unsealing-receipt__kind--${step.kind}`}>
-                                {receiptStepKindLabel(step.kind)}
-                              </span>
-                              <span className="unsealing-receipt__summary">{step.summary}</span>
-                              <span className="unsealing-receipt__meta">
-                                Day {step.tick} · {step.relation} · {step.authority}
-                              </span>
-                            </li>
-                          ))}
-                        </ol>
+                        <div className="unsealing-dossier__quote">
+                          <p className="unsealing-dossier__untrusted">Untrusted simulated communication</p>
+                          <p className="unsealing-dossier__body">{dossier.body_text}</p>
+                        </div>
 
-                        <footer className="unsealing-receipt__foot">
-                          <span className="unsealing-dossier__provenance">
-                            {dossier.receipt.has_causal_chain
-                              ? "Verified engine & observer-authorized provenance chain"
-                              : "Delivered record; no downstream causal edges yet"}
-                          </span>
-                          <Link className="unsealing-receipt__link" to={graphHref}>
-                            Open causal graph →
-                          </Link>
-                        </footer>
+                        <div className="unsealing-receipt">
+                          <div className="unsealing-receipt__head">
+                            <span className="unsealing-receipt__title">
+                              Causal receipt · {dossier.receipt.node_count} record{dossier.receipt.node_count === 1 ? "" : "s"} · {dossier.receipt.edge_count} link{dossier.receipt.edge_count === 1 ? "" : "s"}
+                            </span>
+                            {ledgerSummary && (
+                              <span className="unsealing-receipt__ledger">
+                                Linked ledger flow: {ledgerSummary}
+                              </span>
+                            )}
+                          </div>
+
+                          <ol className="unsealing-receipt__chain">
+                            {dossier.receipt.chain_steps.map(step => (
+                              <li key={`${step.kind}:${step.id}`} className="unsealing-receipt__step">
+                                <span className={`unsealing-receipt__kind unsealing-receipt__kind--${step.kind}`}>
+                                  {receiptStepKindLabel(step.kind)}
+                                </span>
+                                <span className="unsealing-receipt__summary">{step.summary}</span>
+                                <span className="unsealing-receipt__meta">
+                                  Day {step.tick} · {step.relation} · {step.authority}
+                                </span>
+                              </li>
+                            ))}
+                          </ol>
+
+                          <footer className="unsealing-receipt__foot">
+                            <span className="unsealing-dossier__provenance">
+                              {dossier.receipt.has_causal_chain
+                                ? "Policy-filtered provenance chain (authority shown per link)"
+                                : "Delivered record; no downstream causal edges yet"}
+                            </span>
+                            <Link
+                              className="unsealing-receipt__link"
+                              to={graphHref}
+                              aria-label={`Open causal graph for message #${dossier.id}`}
+                            >
+                              Open causal graph →
+                            </Link>
+                          </footer>
+                        </div>
                       </div>
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </>
           )}
         </>
       )}

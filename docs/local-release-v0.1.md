@@ -36,9 +36,10 @@ on **Semantics 20** with four deterministic systems interacting together:
    paired with its **Causal Receipt** chain linking directly into the
    **Evidence** causal graph.
    - **Pure projection guarantee:** Unsealing only changes what external
-     observers can read after the lag. Agents inside the world never read
+     observers can read once the lag has elapsed. Agents inside the world never read
      unsealed archives, so enabling or disabling `unseal_lag_ticks` produces
-     bit-identical simulation databases and replay hashes.
+     identical simulation outcomes and canonical replay hashes (excluding
+     `run_meta` configuration metadata and wall-clock timestamps).
 3. **Bank 1 Solvency Rumor (Day 6):** On Day 6, a rumor targeting 24 current
    depositors of Bank 1 enters citizen memories and evening conversations. Watch
    depositor trust shift, funds move across the double-entry ledger, and

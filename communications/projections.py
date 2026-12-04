@@ -260,8 +260,10 @@ def public_communication_summary(
         "SELECT COUNT(*) AS unsealed_total "
         "FROM comm_messages m "
         "WHERE m.visibility<>'public' AND m.created_tick<=? "
-        "AND m.status<>'queued' AND m.deliver_at_tick<=? AND m.created_tick<=?",
-        (tick, tick, cutoff),
+        "AND m.deliver_at_tick<=? AND m.created_tick<=? "
+        "AND EXISTS(SELECT 1 FROM comm_audiences a "
+        "WHERE a.message_id=m.id AND a.resolution_status<>'queued' AND a.resolved_tick<=?)",
+        (tick, tick, cutoff, tick),
     )
     unsealed_total = int(unsealed_row["unsealed_total"] or 0) if unsealed_row else 0
     sealed_private_total = max(0, summary["private_total"] - unsealed_total)
@@ -270,8 +272,10 @@ def public_communication_summary(
         "THEN m.created_tick + ? ELSE m.deliver_at_tick END) "
         "FROM comm_messages m "
         "WHERE m.visibility<>'public' AND m.created_tick<=? "
-        "AND NOT (m.status<>'queued' AND m.deliver_at_tick<=? AND m.created_tick<=?)",
-        (lag, lag, tick, tick, cutoff),
+        "AND NOT (m.deliver_at_tick<=? AND m.created_tick<=? "
+        "AND EXISTS(SELECT 1 FROM comm_audiences a "
+        "WHERE a.message_id=m.id AND a.resolution_status<>'queued' AND a.resolved_tick<=?))",
+        (lag, lag, tick, tick, cutoff, tick),
         default=None,
     )
     summary.update({

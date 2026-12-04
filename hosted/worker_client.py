@@ -178,6 +178,21 @@ class WorkerProcessClient:
         self.exit_task: asyncio.Task[Any] | None = None
         self._closed = False
         self._loop_clients: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
+        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
+
+    def _schedule_client_close(self, loop: asyncio.AbstractEventLoop, client: httpx.AsyncClient) -> None:
+        if client.is_closed or not loop.is_running():
+            return
+
+        def _spawn_close() -> None:
+            task = loop.create_task(client.aclose())
+            self._cleanup_tasks.add(task)
+            task.add_done_callback(self._cleanup_tasks.discard)
+
+        try:
+            loop.call_soon_threadsafe(_spawn_close)
+        except RuntimeError:
+            pass
 
     def stderr_tail(self) -> str:
         return b"".join(self._stderr_tail).decode("utf-8", errors="replace").strip()
@@ -186,7 +201,9 @@ class WorkerProcessClient:
     def alive(self) -> bool:
         return not self._closed and self.process.poll() is None
 
-    def _client_for_loop(self) -> httpx.AsyncClient:
+    def _client_for_loop(self, *, allow_closed: bool = False) -> httpx.AsyncClient:
+        if self._closed and not allow_closed:
+            raise WorkerProcessError("worker client is closed")
         loop = asyncio.get_running_loop()
         client = self._loop_clients.get(loop)
         if client is None or client.is_closed:
@@ -276,11 +293,7 @@ class WorkerProcessClient:
                 task_loop.call_soon_threadsafe(task.cancel)
         for loop, client in list(self._loop_clients.items()):
             self._loop_clients.pop(loop, None)
-            if not client.is_closed and loop.is_running():
-                try:
-                    loop.call_soon_threadsafe(loop.create_task, client.aclose())
-                except RuntimeError:
-                    pass
+            self._schedule_client_close(loop, client)
         if self.process.poll() is None:
             try:
                 self.process.kill()
@@ -466,7 +479,7 @@ class WorkerProcessClient:
         await self._cancel_event_task()
         if not already_closed and self.process.poll() is None:
             try:
-                client = self._client_for_loop()
+                client = self._client_for_loop(allow_closed=True)
                 raw = json.dumps({"timeout_seconds": max(0.5, float(timeout_seconds))}).encode("utf-8")
                 response = await client.post(
                     "/_worker/shutdown",
@@ -533,13 +546,7 @@ class WorkerProcessClient:
                 pass
         for loop, client in list(self._loop_clients.items()):
             self._loop_clients.pop(loop, None)
-            if client.is_closed:
-                continue
-            if loop.is_running():
-                try:
-                    loop.call_soon_threadsafe(loop.create_task, client.aclose())
-                except RuntimeError:
-                    pass
+            self._schedule_client_close(loop, client)
 
 
 class WorkerControllerProxy:

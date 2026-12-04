@@ -66,11 +66,10 @@ def semantics_version(store) -> int:
 
 
 def ordinary_principal_for_store(store, config: dict | None = None) -> Principal:
-    """Resolve the ordinary observer principal consistently across REST and WS."""
-    resolved = config
-    if resolved is None:
-        meta = store.get_meta()
-        resolved = load_json(meta["config_json"], {}) or {} if meta else {}
+    """Resolve the ordinary observer principal consistently from run_meta across REST and WS."""
+    meta = store.get_meta()
+    stored = load_json(meta["config_json"], {}) or {} if meta else {}
+    resolved = stored if stored else (config or {})
     return Principal(
         "ordinary-dashboard",
         unseal_lag_ticks=unseal_lag_from_config(resolved),

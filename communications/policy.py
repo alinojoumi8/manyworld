@@ -83,7 +83,7 @@ class CommunicationPolicy:
         if as_of_tick < 0:
             return AccessDecision(False)
         message = self.store.query_one(
-            "SELECT id,sender_agent_id,created_tick,deliver_at_tick,status "
+            "SELECT id,sender_agent_id,created_tick,deliver_at_tick "
             "FROM comm_messages WHERE id=?",
             (int(message_id),),
         )
@@ -123,13 +123,19 @@ class CommunicationPolicy:
         if published is not None:
             return AccessDecision(True, AccessBasis.PUBLIC_RELEASE)
         if (
-            principal.unseal_lag_ticks is not None
+            principal.agent_id is None
+            and principal.unseal_lag_ticks is not None
             and int(principal.unseal_lag_ticks) >= 1
-            and str(message["status"]) != "queued"
             and int(message["deliver_at_tick"]) <= int(as_of_tick)
             and int(as_of_tick) - int(message["created_tick"]) >= int(principal.unseal_lag_ticks)
         ):
-            return AccessDecision(True, AccessBasis.PUBLIC_UNSEALING)
+            resolved = self.store.query_one(
+                "SELECT id FROM comm_audiences WHERE message_id=? "
+                "AND resolution_status<>'queued' AND resolved_tick<=? LIMIT 1",
+                (int(message_id), int(as_of_tick)),
+            )
+            if resolved is not None:
+                return AccessDecision(True, AccessBasis.PUBLIC_UNSEALING)
         if principal.operator_truth and self.truth_audit is not None:
             try:
                 audited = bool(self.truth_audit(principal, int(message_id), field, int(as_of_tick)))

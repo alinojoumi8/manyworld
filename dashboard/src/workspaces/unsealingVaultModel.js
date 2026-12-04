@@ -43,6 +43,21 @@ export function formatLedgerCents(amountCents, currencyCode = "USD") {
   return code === "USD" ? `$${amount}` : `${code} ${amount}`;
 }
 
+/** Format per-currency ledger totals without mixing distinct currencies. */
+export function formatLedgerTotalsByCurrency(totalsByCurrency, fallbackCents = 0) {
+  if (totalsByCurrency && typeof totalsByCurrency === "object") {
+    const entries = Object.entries(totalsByCurrency)
+      .filter(([, value]) => Math.abs(Math.trunc(Number(value) || 0)) > 0)
+      .sort(([a], [b]) => a.localeCompare(b));
+    if (entries.length > 0) {
+      return entries.map(([code, cents]) => formatLedgerCents(cents, code)).join(" · ");
+    }
+  }
+  return Math.abs(Math.trunc(Number(fallbackCents) || 0)) > 0
+    ? formatLedgerCents(fallbackCents, "USD")
+    : "";
+}
+
 /** Build a deep link into InvestigationsWorkspace rooted at `message:<id>`. */
 export function causalReceiptHref(runId, messageId, observerState) {
   const params = new URLSearchParams(cityEvidenceParams(observerState));

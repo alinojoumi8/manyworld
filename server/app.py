@@ -875,9 +875,40 @@ def create_app(world: World, *, served_ticks: int | None = None,
                 "WHERE subject_type='agent' AND subject_id=? AND kind IN "
                 "('belief_updated','belief_update_normalized','belief_update_rejected') "
                 "ORDER BY id DESC LIMIT 100", (agent_id,))]
-        memories = [dict(r) for r in store.query(
-            "SELECT tick, kind, text, importance FROM memories WHERE agent_id=? "
-            "ORDER BY id DESC LIMIT 30", (agent_id,))]
+        from communications.policy import CommunicationPolicy, MessageField
+        from server.projections.envelope import ordinary_principal_for_store
+
+        hosted_safe = bool(getattr(controller, "hosted_safe", False))
+        comm_policy = CommunicationPolicy(store)
+        comm_principal = ordinary_principal_for_store(store, getattr(world, "config", None))
+        current_tick = int(store.tick)
+        raw_memories = store.query(
+            "SELECT id, tick, kind, text, importance FROM memories WHERE agent_id=? "
+            "ORDER BY id DESC LIMIT 60", (agent_id,))
+        memories = []
+        for r in raw_memories:
+            kind = str(r["kind"] or "")
+            text = str(r["text"] or "")
+            if kind == "communication":
+                msg_id = store.scalar(
+                    "SELECT message_id FROM comm_deliveries WHERE memory_id=?",
+                    (int(r["id"]),),
+                    default=None,
+                )
+                if msg_id is None or not comm_policy.can_read_field(
+                    comm_principal, int(msg_id), MessageField.BODY, current_tick,
+                ).allowed:
+                    continue
+            if hosted_safe and text.startswith("I decided:"):
+                continue
+            memories.append({
+                "tick": int(r["tick"]),
+                "kind": kind,
+                "text": text,
+                "importance": float(r["importance"]),
+            })
+            if len(memories) >= 30:
+                break
         shares = [dict(r) for r in store.query(
             "SELECT firm_id, qty FROM shares WHERE holder_type='agent' AND holder_id=?", (agent_id,))]
         model_outputs = agent_output_page(agent_id, "model", 20)

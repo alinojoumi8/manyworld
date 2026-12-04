@@ -6,6 +6,7 @@ import {
   accessBasisLabel,
   causalReceiptHref,
   formatLedgerCents,
+  formatLedgerTotalsByCurrency,
   receiptStepKindLabel,
   unsealingVaultSummary,
 } from "../src/workspaces/unsealingVaultModel.js";
@@ -65,6 +66,8 @@ test("formatLedgerCents and receipt labels format provenance values deterministi
   assert.equal(formatLedgerCents(12500), "$125.00");
   assert.equal(formatLedgerCents(-5000, "EUR"), "EUR 50.00");
   assert.equal(formatLedgerCents(0), "$0.00");
+  assert.equal(formatLedgerTotalsByCurrency({ USD: 12500, NSD: 5000 }), "NSD 50.00 · $125.00");
+  assert.equal(formatLedgerTotalsByCurrency({}, 0), "");
   assert.equal(accessBasisLabel("public_unsealing"), "Unsealed after lag");
   assert.equal(receiptStepKindLabel("message"), "Secret");
   assert.equal(receiptStepKindLabel("ledger_transaction"), "Ledger");
@@ -86,6 +89,10 @@ test("causalReceiptHref builds an InvestigationsWorkspace message root link", ()
 test("UnsealingVault and hosted routing integrate cleanly without exposing truth toggles", () => {
   assert.match(vaultSource, /Untrusted simulated communication/);
   assert.match(vaultSource, /\/api\/v2\/communications\/unsealing/);
+  assert.match(vaultSource, /data\.truncated &&/);
+  assert.match(vaultSource, /aria-disabled=\{query\.isFetching\}/);
+  assert.match(vaultSource, /Open causal graph for message #\$\{dossier\.id\}/);
+  assert.doesNotMatch(vaultSource, /refetchInterval:\s*observerState\.tick/);
   assert.match(infoPanelSource, /<UnsealingVault\s*\/>/);
   assert.match(worldWorkspaceSource, /city-vault-pill/);
   assert.doesNotMatch(worldWorkspaceSource, /path !== 'investigations'/);

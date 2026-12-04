@@ -264,14 +264,62 @@ def test_unsealing_enforces_lag_unlocks_receipts_and_keeps_view_key_consistent(e
             assert "Bank 1" in rows_by_kind["memory"]["excerpt"]
             assert rows_by_kind["belief"]["key"].startswith("trust:bank:")
             assert rows_by_kind["ledger_transaction"]["amount_cents"] == 12_500
+            assert receipt["ledger_totals_by_currency"] == {"USD": 12_500}
 
-            # In-world agent projection NEVER leaks unsealed messages to outsiders.
+            # M1 regression: unlinked observation/decision memories never leak text excerpts via /causal/memory/{id}.
+            reasoning_mem_id = economy.store.insert(
+                "memories",
+                agent_id=ctx["recipient_id"],
+                tick=4,
+                kind="observation",
+                text="I decided: secret private reasoning mentioning sealed rumor canary-999",
+                importance=1.0,
+            )
+            economy.store.commit()
+            mem_causal = client.get(f"/api/v2/causal/memory/{reasoning_mem_id}", params={"tick": 6})
+            assert mem_causal.status_code == 200
+            mem_sem = mem_causal.json()["data"]["semantic_rows"][0]
+            assert mem_sem["label"] == "memory"
+            assert "excerpt" not in mem_sem
+            assert "canary-999" not in json.dumps(mem_causal.json())
+
+            # M2 regression: historical tick=5 receipt stays byte-identical after later read_tick and belief overwrite.
+            before_unseal_t5 = client.get("/api/v2/communications/unsealing", params={"tick": 5}).json()
+            assert before_unseal_t5["data"]["items"][0]["recipients"][0]["read_tick"] is None
+            economy.store.execute(
+                "UPDATE comm_deliveries SET read_tick=6, read_context_key='test-read-t6' "
+                "WHERE message_id=? AND recipient_agent_id=?",
+                (ctx["private_id"], ctx["recipient_id"]),
+            )
+            economy.store.execute(
+                "UPDATE beliefs SET value=0.91, updated_tick=6 WHERE id=?",
+                (ctx["belief_id"],),
+            )
+            economy.store.commit()
+            after_unseal_t5 = client.get("/api/v2/communications/unsealing", params={"tick": 5}).json()
+            # Future read_tick (6) must stay hidden at tick 5, and belief node must remain present without leaking future value 0.91.
+            assert after_unseal_t5["data"]["items"][0]["recipients"][0]["read_tick"] is None
+            after_steps = after_unseal_t5["data"]["items"][0]["receipt"]["chain_steps"]
+            assert [s["kind"] for s in after_steps] == [
+                "message", "memory", "belief", "action_proposal", "ledger_transaction",
+            ]
+            assert "0.91" not in json.dumps(after_unseal_t5)
+            # Non-root steps never get mislabeled as root/engine/1.0.
+            assert all(s["relation"] != "root" for s in after_steps[1:])
+            # At tick 6, the tick-6 read_tick becomes visible.
+            at_t6 = client.get("/api/v2/communications/unsealing", params={"tick": 6}).json()
+            assert at_t6["data"]["items"][0]["recipients"][0]["read_tick"] == 6
+
+            # In-world agent projection NEVER leaks unsealed messages to outsiders, even if lag is passed.
             outside_inbox = AgentKnowledgeProjection(economy.store, economy.config).build(ctx["outside_id"], 6)
             assert outside_inbox["items"] == []
-            outside_principal = Principal(f"agent:{ctx['outside_id']}", agent_id=ctx["outside_id"])
-            assert not CommunicationPolicy(economy.store).can_read_field(
-                outside_principal, ctx["private_id"], MessageField.BODY, 6,
-            ).allowed
+            for outside_principal in (
+                Principal(f"agent:{ctx['outside_id']}", agent_id=ctx["outside_id"]),
+                Principal(f"agent:{ctx['outside_id']}", agent_id=ctx["outside_id"], unseal_lag_ticks=1),
+            ):
+                assert not CommunicationPolicy(economy.store).can_read_field(
+                    outside_principal, ctx["private_id"], MessageField.BODY, 6,
+                ).allowed
 
             # View keys stay identical across REST endpoints and WS transport so City projection validation passes.
             snap_env = client.get("/api/v2/snapshot", params={"tick": 6, "domains": "summary,communications"}).json()
@@ -376,8 +424,42 @@ def test_hosted_proxy_allows_read_only_unsealing_and_blocks_truth_and_agent_quer
                 "v2/communications/threads?truth=true",
                 "v2/communications/threads?agent_id=1",
                 "v2/communications/threads?disclosure_case_id=1",
+                "v2/communications/unsealing?truth=true",
+                "v2/communications/unsealing?agent_id=1",
             ):
                 blocked = client.get(f"/api/v2/tenants/{TENANT_A}/runs/{run_id}/world/{forbidden}")
                 assert blocked.status_code == 403, f"{forbidden}: {blocked.status_code} {blocked.text}"
+
+            # C1 regression: sealed communication bodies and 'I decided:' reasoning never leak through /world/agents/{id}.
+            handle = supervisor._handles[run_id]
+            assert handle.world is not None
+            agents = handle.world.store.query("SELECT id FROM agents ORDER BY id LIMIT 2")
+            sender_id, recip_id = int(agents[0]["id"]), int(agents[1]["id"])
+            # Send a private message at tick 3 (deliver_at_tick=4) and deliver at current tick 4 so a
+            # kind='communication' memory exists while still sealed (lag=2 -> unseals at tick 5).
+            sealed_canary = "SEALED-PRIVATE-CANARY-7731"
+            exec_res = ActionExecutor(handle.world.economy).execute_action(3, sender_id, {
+                "type": "send_message",
+                "audience": {"kind": "direct", "agent_ids": [recip_id]},
+                "subject": "Sealed canary",
+                "body": sealed_canary,
+            })
+            assert exec_res.get("ok") is True and exec_res.get("message_id"), exec_res
+            CommunicationDelivery(handle.world.store, handle.world.config).deliver_due(4)
+            handle.world.store.commit()
+            raw_comm_mems = handle.world.store.query(
+                "SELECT text FROM memories WHERE agent_id=? AND kind='communication' AND text LIKE ?",
+                (recip_id, f"%{sealed_canary}%"),
+            )
+            assert raw_comm_mems, "Expected delivered sealed communication memory in SQLite"
+
+            agent_detail = client.get(f"/api/v2/tenants/{TENANT_A}/runs/{run_id}/world/agents/{recip_id}")
+            assert agent_detail.status_code == 200, agent_detail.text
+            detail_json = json.dumps(agent_detail.json())
+            assert sealed_canary not in detail_json
+            assert not any(
+                str(m.get("text", "")).startswith("I decided:")
+                for m in agent_detail.json().get("memories", [])
+            )
     finally:
         asyncio.run(supervisor.shutdown())
