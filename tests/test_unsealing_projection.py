@@ -1,0 +1,383 @@
+"""Tests for pure projection-layer Unsealing and enriched Causal Receipts (MW-43)."""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from causal import CausalLinkService
+from communications.delivery import CommunicationDelivery
+from communications.policy import AccessBasis, CommunicationPolicy, MessageField, Principal, unseal_lag_from_config
+from communications.projections import AgentKnowledgeProjection
+from engine.actions import ActionExecutor
+from world.replay_verify import verify_replay
+from hosted.app import create_hosted_app
+from hosted.artifacts import FilesystemArtifactStore
+from hosted.supervisor import HostedRunSupervisor
+from run import open_run
+from server.projections import build_envelope
+from server.projections.transport import hello_message, projection_delta_message
+from server.v2_api import install_v2_routes
+from tests.conftest import make_agent, make_bank
+from tests.test_hosted_app import FakeAuth, NOW, TENANT_A, csrf_headers, login
+from tests.test_hosted_supervisor import tiny_profile
+from tests.test_hosted_worker_isolation import UnifiedCatalog
+
+
+def _build_unsealing_app(economy, tmp_path: Path, *, unseal_lag_ticks: int | None, hosted_safe: bool = False):
+    comm_cfg = {}
+    if unseal_lag_ticks is not None:
+        comm_cfg["unseal_lag_ticks"] = unseal_lag_ticks
+    economy.config.update({
+        "engine_semantics_version": 8,
+        "communications": comm_cfg,
+        "operator_workspace": {
+            "path": str(tmp_path / "operator.db"),
+            "csrf_token": "test-csrf",
+        },
+    })
+    economy.store.set_meta(
+        tick=6, status="paused", phase="FINALIZE",
+        config_json=json.dumps(economy.config, sort_keys=True),
+    )
+    bank_id = make_bank(economy)
+    sender_id, sender_acct = make_agent(
+        economy, bank_id, name="Alice", role="supplier_officer", population_tier="core", cash=50_000,
+    )
+    recipient_id, recip_acct = make_agent(
+        economy, bank_id, name="Bob", population_tier="core", cash=25_000,
+    )
+    outside_id, _ = make_agent(
+        economy, bank_id, name="Carol", population_tier="core", cash=25_000,
+    )
+
+    executor = ActionExecutor(economy)
+    # Private message sent at tick 2, delivered at tick 3 -> unseals at tick 5 when lag=3.
+    private = executor.execute_action(2, sender_id, {
+        "type": "send_message",
+        "audience": {"kind": "direct", "agent_ids": [recipient_id]},
+        "subject": "Bank 1 liquidity whisper",
+        "body": "Move funds before day 6; Bank 1 reserves look thin.",
+    })
+    # Recent private message sent at tick 5, delivered at tick 6 -> still sealed at tick 6 when lag=3.
+    recent_private = executor.execute_action(5, sender_id, {
+        "type": "send_message",
+        "audience": {"kind": "direct", "agent_ids": [recipient_id]},
+        "subject": "Fresh private note",
+        "body": "Keep this quiet until day 8.",
+    })
+    # Public message sent at tick 2, published at tick 3.
+    public = executor.execute_action(2, sender_id, {
+        "type": "send_message",
+        "audience": {"kind": "public"},
+        "subject": "Public bulletin",
+        "body": "Market opens at dawn.",
+    })
+    delivery = CommunicationDelivery(economy.store, economy.config)
+    delivery.deliver_due(3)
+    delivery.deliver_due(6)
+
+    # Link a downstream belief and balanced ledger transfer from Bob's memory so causal receipts are rich.
+    mem_row = economy.store.query_one(
+        "SELECT memory_id FROM comm_deliveries WHERE message_id=? AND recipient_agent_id=?",
+        (private["message_id"], recipient_id),
+    )
+    assert mem_row is not None and mem_row["memory_id"] is not None
+    memory_id = int(mem_row["memory_id"])
+    belief_id = economy.store.insert(
+        "beliefs",
+        agent_id=recipient_id,
+        key=f"trust:bank:{bank_id}",
+        value=0.25,
+        updated_tick=4,
+    )
+    proposal_id = economy.store.insert(
+        "action_proposals",
+        tick=4,
+        actor_id=recipient_id,
+        action_type="move_deposits",
+        payload_json=json.dumps({"from_bank_id": bank_id, "amount_cents": 12_500}),
+        validation_status="executed",
+        result_json=json.dumps({"ok": True, "amount_cents": 12_500}),
+    )
+    txn_id = economy.ledger.transfer(4, recip_acct, sender_acct, 12_500, "bank_run_transfer", "precautionary transfer")
+    links = CausalLinkService(economy.store)
+    links.create(
+        "memory", memory_id,
+        "belief", belief_id,
+        "triggered", "engine",
+        created_tick=4,
+    )
+    links.create(
+        "belief", belief_id,
+        "action_proposal", proposal_id,
+        "motivated", "actor_claim",
+        created_tick=4,
+        actor_agent_id=recipient_id,
+        confidence=0.85,
+        method="test_belief_motivation",
+    )
+    links.create(
+        "action_proposal", proposal_id,
+        "ledger_transaction", txn_id,
+        "settled", "engine",
+        created_tick=4,
+    )
+
+    economy.store.execute(
+        "INSERT OR IGNORE INTO projection_commits (tick,phase,domains_json) "
+        "VALUES (6,'FINALIZE','[\"summary\",\"events\",\"communications\"]')"
+    )
+    economy.store.commit()
+
+    world = SimpleNamespace(store=economy.store, config=economy.config, economy=economy)
+    controller = SimpleNamespace(hosted_safe=hosted_safe)
+    app = FastAPI()
+    install_v2_routes(app, world, controller)
+    return app, {
+        "private_id": int(private["message_id"]),
+        "recent_private_id": int(recent_private["message_id"]),
+        "public_id": int(public["message_id"]),
+        "memory_id": memory_id,
+        "belief_id": int(belief_id),
+        "txn_id": int(txn_id),
+        "sender_id": sender_id,
+        "recipient_id": recipient_id,
+        "outside_id": outside_id,
+    }
+
+
+def test_unseal_lag_from_config_validates_strictly() -> None:
+    assert unseal_lag_from_config(None) is None
+    assert unseal_lag_from_config({}) is None
+    assert unseal_lag_from_config({"communications": {}}) is None
+    assert unseal_lag_from_config({"communications": {"unseal_lag_ticks": None}}) is None
+    assert unseal_lag_from_config({"communications": {"unseal_lag_ticks": 0}}) is None
+    assert unseal_lag_from_config({"communications": {"unseal_lag_ticks": -3}}) is None
+    assert unseal_lag_from_config({"communications": {"unseal_lag_ticks": True}}) is None
+    assert unseal_lag_from_config({"communications": {"unseal_lag_ticks": "bad"}}) is None
+    assert unseal_lag_from_config({"communications": {"unseal_lag_ticks": 3}}) == 3
+
+
+def test_default_deny_unchanged_when_unsealing_disabled(economy, tmp_path: Path) -> None:
+    app, ctx = _build_unsealing_app(economy, tmp_path, unseal_lag_ticks=None)
+    try:
+        with TestClient(app) as client:
+            # Private messages stay 404 for ordinary observers even after many ticks.
+            assert client.get(f"/api/v2/communications/messages/{ctx['private_id']}").status_code == 404
+            assert client.get(f"/api/v2/communications/messages/{ctx['recent_private_id']}").status_code == 404
+
+            # Legacy communications/summary preserves exact 3-key shape when unsealing is off.
+            summary = client.get("/api/v2/communications/summary").json()["data"]
+            assert summary == {"total": 3, "published": 1, "private_total": 2}
+
+            # Dedicated unsealing endpoint explicitly reports disabled with zero leaked items.
+            unsealing = client.get("/api/v2/communications/unsealing").json()["data"]
+            assert unsealing["unsealing_enabled"] is False
+            assert unsealing["unseal_lag_ticks"] is None
+            assert unsealing["items"] == []
+            assert unsealing["sealed_private_total"] == 2
+            assert unsealing["unsealed_total"] == 0
+
+            # Causal query rooted at private message returns 404.
+            causal = client.get(f"/api/v2/causal/message/{ctx['private_id']}")
+            assert causal.status_code == 404
+    finally:
+        app.state.operator_workspace.close()
+
+
+def test_unsealing_enforces_lag_unlocks_receipts_and_keeps_view_key_consistent(economy, tmp_path: Path) -> None:
+    app, ctx = _build_unsealing_app(economy, tmp_path, unseal_lag_ticks=3)
+    try:
+        with TestClient(app) as client:
+            # Before lag expires (ticks 2, 3, 4), private message sent at tick 2 stays sealed (404).
+            for sealed_tick in (2, 3, 4):
+                resp = client.get(
+                    f"/api/v2/communications/messages/{ctx['private_id']}",
+                    params={"tick": sealed_tick},
+                )
+                assert resp.status_code == 404
+                sum_data = client.get(
+                    "/api/v2/communications/summary", params={"tick": sealed_tick},
+                ).json()["data"]
+                assert sum_data["unsealing_enabled"] is True
+                assert sum_data["unseal_lag_ticks"] == 3
+                assert sum_data["unsealed_total"] == 0
+                assert sum_data["sealed_private_total"] == 1
+                assert sum_data["next_unseal_tick"] == 5
+
+            # At tick 5 (5 - 2 >= 3), private message #1 unseals; private message #2 (created tick 5) stays sealed.
+            unsealed_msg = client.get(
+                f"/api/v2/communications/messages/{ctx['private_id']}",
+                params={"tick": 5},
+            )
+            assert unsealed_msg.status_code == 200, unsealed_msg.text
+            msg_data = unsealed_msg.json()["data"]
+            assert msg_data["access_basis"] == AccessBasis.PUBLIC_UNSEALING.value
+            assert msg_data["unsealed_at_tick"] == 5
+            assert msg_data["body_text"] == "Move funds before day 6; Bank 1 reserves look thin."
+            assert msg_data["audience"] == [{"kind": "direct", "agent_id": ctx["recipient_id"]}]
+            assert len(msg_data["deliveries"]) == 1
+            assert msg_data["deliveries"][0]["recipient_agent_id"] == ctx["recipient_id"]
+
+            # Recent private message sent at tick 5 is still sealed at tick 6 (6 - 5 < 3).
+            still_sealed = client.get(
+                f"/api/v2/communications/messages/{ctx['recent_private_id']}",
+                params={"tick": 6},
+            )
+            assert still_sealed.status_code == 404
+
+            # Unsealing feed at tick 6 returns message #1 with enriched causal receipt and countdown for #2.
+            feed_env = client.get("/api/v2/communications/unsealing", params={"tick": 6}).json()
+            feed = feed_env["data"]
+            assert feed["unsealing_enabled"] is True
+            assert feed["unseal_lag_ticks"] == 3
+            assert feed["unsealed_total"] == 1
+            assert feed["sealed_private_total"] == 1
+            assert feed["next_unseal_tick"] == 8
+            assert len(feed["items"]) == 1
+            dossier = feed["items"][0]
+            assert dossier["id"] == ctx["private_id"]
+            assert dossier["untrusted_world_data"] is True
+            assert dossier["recipients"][0]["name"] == "Bob"
+
+            receipt = dossier["receipt"]
+            assert receipt["has_causal_chain"] is True
+            assert receipt["ledger_total_cents"] == 12_500
+            step_kinds = [step["kind"] for step in receipt["chain_steps"]]
+            assert step_kinds == ["message", "memory", "belief", "action_proposal", "ledger_transaction"]
+            txn_step = receipt["chain_steps"][-1]
+            assert txn_step["amount_cents"] == 12_500
+            assert txn_step["currency_code"] == "USD"
+            assert txn_step["authority"] == "engine"
+
+            # Direct causal projection enriches message, memory, belief, and ledger_transaction rows.
+            causal_env = client.get(
+                f"/api/v2/causal/message/{ctx['private_id']}", params={"tick": 6, "depth": 4},
+            ).json()
+            rows_by_kind = {row["kind"]: row for row in causal_env["data"]["semantic_rows"]}
+            assert rows_by_kind["message"]["sender_name"] == "Alice"
+            assert "Bank 1" in rows_by_kind["memory"]["excerpt"]
+            assert rows_by_kind["belief"]["key"].startswith("trust:bank:")
+            assert rows_by_kind["ledger_transaction"]["amount_cents"] == 12_500
+
+            # In-world agent projection NEVER leaks unsealed messages to outsiders.
+            outside_inbox = AgentKnowledgeProjection(economy.store, economy.config).build(ctx["outside_id"], 6)
+            assert outside_inbox["items"] == []
+            outside_principal = Principal(f"agent:{ctx['outside_id']}", agent_id=ctx["outside_id"])
+            assert not CommunicationPolicy(economy.store).can_read_field(
+                outside_principal, ctx["private_id"], MessageField.BODY, 6,
+            ).allowed
+
+            # View keys stay identical across REST endpoints and WS transport so City projection validation passes.
+            snap_env = client.get("/api/v2/snapshot", params={"tick": 6, "domains": "summary,communications"}).json()
+            map_env = client.get("/api/v2/world-map", params={"tick": 6, "layers": "regions"}).json()
+            act_env = client.get("/api/v2/city/activity", params={"tick": 6}).json()
+            ws_hello = hello_message(economy.store, status="paused")
+            ws_delta = projection_delta_message(economy.store, tick=6)
+            assert len({
+                feed_env["view_key"],
+                snap_env["view_key"],
+                map_env["view_key"],
+                act_env["view_key"],
+                ws_hello["view_key"],
+                ws_delta["view_key"],
+            }) == 1
+            assert snap_env["data"]["communications"]["unsealed_total"] == 1
+            assert ws_delta["payload"]["communications"]["unsealed_total"] == 1
+    finally:
+        app.state.operator_workspace.close()
+
+
+def test_unsealing_is_pure_projection_and_preserves_exact_world_hash(tmp_path: Path) -> None:
+    base_cfg = tiny_profile()
+    base_cfg["engine_semantics_version"] = 8
+    base_cfg["communications"] = {
+        "autonomous_scripted_enabled": True,
+        "autonomous_cadence_ticks": 1,
+    }
+    unsealed_cfg = json.loads(json.dumps(base_cfg))
+    unsealed_cfg["communications"]["unseal_lag_ticks"] = 2
+
+    store_a, world_a, _ = open_run(base_cfg, None, None, data_dir=tmp_path / "a")
+    store_b, world_b, _ = open_run(unsealed_cfg, None, None, data_dir=tmp_path / "b")
+    path_a = store_a.path
+    path_b = store_b.path
+    try:
+        for _ in range(5):
+            asyncio.run(world_a.step())
+            asyncio.run(world_b.step())
+    finally:
+        world_a.close()
+        world_b.close()
+    proof = verify_replay(path_a, path_b)
+    assert proof["exact"] is True, proof
+    assert proof["source_hash"] == proof["replay_hash"]
+
+
+def test_hosted_proxy_allows_read_only_unsealing_and_blocks_truth_and_agent_queries(tmp_path: Path) -> None:
+    profile = tiny_profile()
+    profile["engine_semantics_version"] = 8
+    profile["communications"] = {
+        "autonomous_scripted_enabled": True,
+        "autonomous_cadence_ticks": 1,
+        "unseal_lag_ticks": 2,
+    }
+    catalog = UnifiedCatalog()
+    auth = FakeAuth(catalog)
+    supervisor = HostedRunSupervisor(
+        catalog,
+        FilesystemArtifactStore(tmp_path / "artifacts"),
+        work_root=tmp_path / "work",
+        profiles={"unseal": profile},
+        worker_mode="inprocess",
+        snapshot_interval_ticks=1,
+    )
+    app = create_hosted_app(
+        catalog=catalog,
+        auth=auth,
+        supervisor=supervisor,
+        clock=lambda: NOW,
+        public_base_url="https://hosted.example",
+    )
+    try:
+        with TestClient(app, base_url="https://hosted.example") as client:
+            login(client, tenant_id=TENANT_A)
+            headers = csrf_headers(client)
+            created = client.post(
+                f"/api/v2/tenants/{TENANT_A}/runs",
+                json={"profile_slug": "unseal", "display_name": "Hosted Unsealing Run"},
+                headers=headers,
+            )
+            assert created.status_code == 201, created.text
+            run_id = created.json()["run_id"]
+            for _ in range(4):
+                step = client.post(
+                    f"/api/v2/tenants/{TENANT_A}/runs/{run_id}/control",
+                    json={"action": "step"},
+                    headers=headers,
+                )
+                assert step.status_code == 200, step.text
+
+            unsealing = client.get(
+                f"/api/v2/tenants/{TENANT_A}/runs/{run_id}/world/v2/communications/unsealing",
+            )
+            assert unsealing.status_code == 200, unsealing.text
+            payload = unsealing.json()
+            assert payload["projection"] == "communications.unsealing"
+            assert payload["data"]["unsealing_enabled"] is True
+            assert payload["data"]["unseal_lag_ticks"] == 2
+
+            for forbidden in (
+                "v2/communications/threads?truth=true",
+                "v2/communications/threads?agent_id=1",
+                "v2/communications/threads?disclosure_case_id=1",
+            ):
+                blocked = client.get(f"/api/v2/tenants/{TENANT_A}/runs/{run_id}/world/{forbidden}")
+                assert blocked.status_code == 403, f"{forbidden}: {blocked.status_code} {blocked.text}"
+    finally:
+        asyncio.run(supervisor.shutdown())

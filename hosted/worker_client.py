@@ -274,6 +274,13 @@ class WorkerProcessClient:
             task_loop = task.get_loop()
             if task_loop.is_running():
                 task_loop.call_soon_threadsafe(task.cancel)
+        for loop, client in list(self._loop_clients.items()):
+            self._loop_clients.pop(loop, None)
+            if not client.is_closed and loop.is_running():
+                try:
+                    loop.call_soon_threadsafe(loop.create_task, client.aclose())
+                except RuntimeError:
+                    pass
         if self.process.poll() is None:
             try:
                 self.process.kill()
@@ -518,12 +525,21 @@ class WorkerProcessClient:
 
     async def close_clients(self) -> None:
         running = asyncio.get_running_loop()
-        client = self._loop_clients.pop(running, None)
-        if client is not None and not client.is_closed:
+        current = self._loop_clients.pop(running, None)
+        if current is not None and not current.is_closed:
             try:
-                await client.aclose()
+                await current.aclose()
             except Exception:
                 pass
+        for loop, client in list(self._loop_clients.items()):
+            self._loop_clients.pop(loop, None)
+            if client.is_closed:
+                continue
+            if loop.is_running():
+                try:
+                    loop.call_soon_threadsafe(loop.create_task, client.aclose())
+                except RuntimeError:
+                    pass
 
 
 class WorkerControllerProxy:

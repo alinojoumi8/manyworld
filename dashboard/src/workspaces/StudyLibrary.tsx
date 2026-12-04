@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router";
 import { workspaceApi } from "../app/api";
+import { useHostedSession } from "../app/hostedContext";
 import { useObserverViewState } from "../app/observerViewState";
 import { WorkspaceTable } from "./workspaceShared";
 import { studyCost, studyFrameMatches, studyNumber, studyOutcomeRows, studyPhasePosition } from "./studyLibraryModel.js";
@@ -62,6 +63,7 @@ function DomainComparison({ study, domain, treatment, draw }: { study: Compariso
 }
 
 export function StudyLibrary() {
+  const hosted = Boolean(useHostedSession());
   const { runId = "run" } = useParams();
   const [observer] = useObserverViewState();
   const [params, setParams] = useSearchParams();
@@ -72,7 +74,7 @@ export function StudyLibrary() {
   if (observer.fork) query.set("fork_id", observer.fork);
   const session = useQuery({ queryKey: ["world-os", runId, "study-operator-session"],
     queryFn: ({ signal }) => workspaceApi<{ csrf_token: string }>("/api/v2/operator/session", { signal }),
-    enabled: live, retry: false, refetchOnWindowFocus: false });
+    enabled: live && !hosted, retry: false, refetchOnWindowFocus: false });
   const token = session.data?.csrf_token;
   const headers = { "X-CSRF-Token": token || "" };
   const catalog = useQuery({ queryKey: ["study-catalog", runId, observer.fork, observer.tick],
@@ -141,6 +143,8 @@ export function StudyLibrary() {
     || (mismatch ? new Error("Study evidence does not match the selected run, fork, study or result identity.") : null);
   const shownExport = exportState?.identity === identity ? exportState : null;
 
+  if (hosted) return <div className="world-os-empty"><h3>Saved study library is local-only</h3>
+    <p>Hosted workspaces do not expose local operator study archives.</p></div>;
   if (!live) return <div className="world-os-empty"><h3>Saved studies use the current operator workspace</h3>
     <p>Return the observer cursor to Live to open the local study library. Historical world evidence stays at the selected tick.</p></div>;
 

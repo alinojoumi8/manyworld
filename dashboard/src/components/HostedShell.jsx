@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { createMemoryRouter, Route, Routes } from "react-router";
 import { RouterProvider } from "react-router/dom";
 import { hostedApi, hostedPost } from "../api.js";
@@ -261,14 +261,18 @@ export function HostedShell({ config }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  if (session) {
+  const syncRouting = useCallback((nextSession, nextRun) => {
     configureHostedRouting({
-      tenantId: session.tenant_id,
-      runId: selectedRun?.run_id || null,
+      tenantId: nextSession?.tenant_id || null,
+      runId: nextRun?.run_id || null,
       csrfCookieName: config.csrf_cookie_name,
       csrfHeaderName: config.csrf_header_name,
     });
-  }
+  }, [config.csrf_cookie_name, config.csrf_header_name]);
+
+  useEffect(() => {
+    syncRouting(session, selectedRun);
+  }, [session, selectedRun, syncRouting]);
 
   const refreshDirectory = useCallback(async (current = session) => {
     if (!current) return;
@@ -289,6 +293,7 @@ export function HostedShell({ config }) {
   }, [session]);
 
   async function authenticated(value) {
+    syncRouting(value, null);
     setSession(value); setSelectedRun(null); setDirectoryOpen(true);
     await refreshDirectory(value);
   }
@@ -298,10 +303,7 @@ export function HostedShell({ config }) {
     try { await hostedPost("/auth/logout"); }
     catch (reason) { setError(errorMessage(reason)); }
     finally {
-      configureHostedRouting({
-        csrfCookieName: config.csrf_cookie_name,
-        csrfHeaderName: config.csrf_header_name,
-      });
+      syncRouting(null, null);
       setSession(null); setRuns([]); setMembers([]); setSelectedRun(null);
       setBusy(false);
     }
@@ -311,15 +313,16 @@ export function HostedShell({ config }) {
     await refreshDirectory();
     const result = await hostedApi(tenantApiPath(`/runs/${runId}`));
     if (result.tenant_id === session.tenant_id) {
+      syncRouting(session, result);
       setSelectedRun(result); setDirectoryOpen(false);
     }
   }
 
   if (!session) return <HostedAccess config={config} onAuthenticated={authenticated} />;
   return <div className="min-h-screen">
-    <SessionBar session={session} selectedRun={selectedRun} onChooseRun={() => setDirectoryOpen(true)} onLogout={logout} />
+    <SessionBar session={session} selectedRun={selectedRun} onChooseRun={() => { syncRouting(session, selectedRun); setDirectoryOpen(true); }} onLogout={logout} />
     {directoryOpen || !selectedRun ? <RunDirectory config={config} session={session} runs={runs} members={members} busy={busy} error={error}
-      onRefresh={() => refreshDirectory()} onSelect={run => { setSelectedRun(run); setDirectoryOpen(false); }}
+      onRefresh={() => refreshDirectory()} onSelect={run => { syncRouting(session, run); setSelectedRun(run); setDirectoryOpen(false); }}
       onCreated={created} onMembersChanged={() => refreshDirectory()} />
       : <>
         {(session.role === "agent_owner" || session.role === "admin") && <AgentConnectionsPanel session={session} run={selectedRun} />}

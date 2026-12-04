@@ -100,7 +100,10 @@ and records construction. See the [city guide](city/README.md) and
 
 Pin a recorded day to investigate history, or return to the live view. Public
 views respect visibility rules and do not expose private agent messages or hidden
-bank information. The [Civic Atlas guide](docs/civic-atlas.md) explains the
+bank information; profiles with `communications.unseal_lag_ticks` (such as
+`runs/flagship-unsealing.yaml`) unlock private backchannels strictly after the
+lag inside **The Unsealing Vault** with causal receipts, without changing agent
+knowledge or replay. The [Civic Atlas guide](docs/civic-atlas.md) explains the
 observatory and its evidence boundaries.
 
 ## Choose your next world
@@ -109,6 +112,7 @@ Stop the server with `Ctrl+C` before starting another profile.
 
 | Try this | Command or guide | Model calls |
 |---|---|---|
+| Flagship: Bank Run + Pay-to-Think + Unsealing Vault | `python run.py --config runs/flagship-unsealing.yaml --serve` | None (optional live overlay: `runs/flagship-unsealing-live.yaml`) |
 | Small mechanics world | `python run.py --config runs/base.yaml` | None |
 | 3D city and construction | `python run.py --config runs/simcity.yaml --serve` | None |
 | Regions, contracts, law, and politics | `python run.py --config runs/v2-institutional-rehearsal.yaml` | None |
@@ -177,7 +181,6 @@ and checks canonical table equality, preserving the source run and its semantics
 | [`server/`](server/), [`dashboard/`](dashboard/), [`city/`](city/) | API, observatory, and 3D city |
 | [`research/`](research/), [`experiments/`](experiments/), [`reports/`](reports/) | Studies, comparisons, and evidence |
 | [`hosted/`](hosted/), [`deploy/`](deploy/) | Optional tenant control plane and deployment |
-| [`builder_workspace/`](builder_workspace/) | Stored code proposals with proposal-only authority |
 
 Read the [architecture guide](docs/architecture.md) for ownership, persistence,
 privacy, and replay contracts.
@@ -193,7 +196,8 @@ Commons, and work with version-gated civic and compute services. Start with the
 
 These surfaces have different maturity levels. External-agent and Commons
 public rollout still have evidence gates; hosted operation is separately enabled.
-The Builder stores proposals and cannot apply patches, merge, or deploy. The
+No Civic Builder runtime is wired on this branch (the proposal-only sink is
+archived separately). The
 [World OS specifications](docs/world-os/README.md) and
 [implementation-status ledger](docs/implementation-status.md) distinguish
 implemented behavior, local verification, rollout gates, and proposed work.
@@ -202,6 +206,7 @@ implemented behavior, local verification, rollout gates, and proposed work.
 
 | I want to… | Start here |
 |---|---|
+| Start with the local `v0.1.0` flagship release | [Local release guide (`v0.1.0`)](docs/local-release-v0.1.md) |
 | Install, resume, replay, or generate a report | [Getting started](docs/getting-started.md) |
 | Navigate the observatory | [Civic Atlas](docs/civic-atlas.md) |
 | Design an experiment | [Research guide](docs/research-guide.md) |

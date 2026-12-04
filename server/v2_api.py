@@ -22,6 +22,7 @@ from server.projections import (
     build_search,
     build_snapshot,
     build_threads,
+    build_unsealing_feed,
     build_agent_journey,
     build_living_agents_workspace,
     build_construction_project_detail,
@@ -43,7 +44,13 @@ from server.projections import (
     SEARCH_KINDS,
 )
 from server.projections.cache import ProjectionSnapshotCache
-from server.projections.envelope import ProjectionRequestError, lineage, validate_fork, semantics_version
+from server.projections.envelope import (
+    ProjectionRequestError,
+    lineage,
+    ordinary_principal_for_store,
+    validate_fork,
+    semantics_version,
+)
 from server.projections.events import build_backfill
 from server.projections.price_lab import build_price_lab
 from server.projections.city_conversations import build_city_conversations
@@ -135,6 +142,17 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         *, agent_id: int | None = None, disclosure_case_id: int | None = None,
         truth: bool = False, owner_id: str = "local-operator",
     ) -> tuple[Principal, Any]:
+        if getattr(controller, "hosted_safe", False):
+            if truth:
+                raise HTTPException(
+                    status_code=403,
+                    detail="operator truth inspection is disabled in hosted mode",
+                )
+            if agent_id is not None or disclosure_case_id is not None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="agent-scoped inspection is disabled in hosted mode",
+                )
         if truth:
             principal = Principal(
                 f"operator:{owner_id}", operator_truth=True,
@@ -150,7 +168,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
             return Principal(
                 f"agent:{int(agent_id)}", agent_id=int(agent_id),
                 disclosure_case_id=disclosure_case_id), None
-        return Principal("ordinary-dashboard"), None
+        return ordinary_principal_for_store(store, getattr(world, "config", None)), None
 
     def projection_tick(tick: str | int | None, fork_id: str | None) -> int:
         try:
@@ -221,7 +239,8 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         data = build_city_activity(store, as_of_tick=as_of_tick, offset=offset,
                                    limit=limit, actor_id=actor_id, category=category,
                                    through_id=through_id)
-        return build_envelope(store, Principal("ordinary-dashboard"), "city.activity", data,
+        principal, _ = projection_principal()
+        return build_envelope(store, principal, "city.activity", data,
                               as_of_tick=as_of_tick)
 
     @router.get("/city/news")
@@ -230,8 +249,9 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         limit: int = Query(30, ge=1, le=100), before_id: int | None = Query(None, ge=1),
     ):
         as_of_tick = projection_tick(tick, fork_id)
+        principal, _ = projection_principal()
         data = build_city_news(store, as_of_tick=as_of_tick, limit=limit, before_id=before_id)
-        return build_envelope(store, Principal("ordinary-dashboard"), "city.news", data, as_of_tick=as_of_tick)
+        return build_envelope(store, principal, "city.news", data, as_of_tick=as_of_tick)
 
     @router.get("/search")
     async def search_projection(
@@ -267,12 +287,24 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         tick: str = Query("live"), fork_id: str | None = None,
     ):
         as_of_tick = projection_tick(tick, fork_id)
-        principal = Principal("ordinary-dashboard")
+        principal, _ = projection_principal()
         data = projection_cache.snapshot(
             store, principal, as_of_tick=as_of_tick, domains=("communications",))[
                 "communications"]
         return build_envelope(
             store, principal, "communications.summary", data, as_of_tick=as_of_tick)
+
+    @router.get("/communications/unsealing")
+    async def communication_unsealing(
+        tick: str = Query("live"), fork_id: str | None = None,
+        limit: int = Query(50, ge=1, le=100),
+    ):
+        as_of_tick = projection_tick(tick, fork_id)
+        principal, _ = projection_principal()
+        data = build_unsealing_feed(
+            store, principal, as_of_tick=as_of_tick, limit=limit)
+        return build_envelope(
+            store, principal, "communications.unsealing", data, as_of_tick=as_of_tick)
 
     @router.get("/communications/threads")
     async def communication_threads(
@@ -353,7 +385,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         fork_id: str | None = None,
     ):
         as_of_tick = projection_tick(tick, fork_id)
-        principal = Principal("ordinary-dashboard")
+        principal, _ = projection_principal()
         if kind == "place":
             data = world.economy.city.place_detail(object_id, as_of_tick)
             if data is None:
@@ -404,7 +436,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         population: Literal["core", "all", "clusters"] = Query("core"),
     ):
         as_of_tick = projection_tick(tick, fork_id)
-        principal = Principal("ordinary-dashboard")
+        principal, _ = projection_principal()
         selected = {item.strip() for item in layers.split(",") if item.strip()}
         data: dict[str, Any] = {}
         visible_construction = construction_projects_as_of(store, as_of_tick=as_of_tick)
@@ -573,8 +605,9 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
             store, principal, "world.map", data, as_of_tick=as_of_tick)
 
     def workspace_envelope(slug: str, data: dict[str, Any], as_of_tick: int):
+        principal, _ = projection_principal()
         return build_envelope(
-            store, Principal("ordinary-dashboard"), f"workspace.{slug}", data,
+            store, principal, f"workspace.{slug}", data,
             as_of_tick=as_of_tick)
 
     @router.get("/workspaces/world")
@@ -740,15 +773,17 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         before_id: int | None = Query(None, ge=1),
     ):
         as_of_tick = projection_tick(tick, fork_id)
+        principal, _ = projection_principal()
         return build_envelope(
-            store, Principal("ordinary-dashboard"), "city.conversations",
+            store, principal, "city.conversations",
             build_city_conversations(store, as_of_tick=as_of_tick, limit=limit, before_id=before_id),
             as_of_tick=as_of_tick,
         )
     @router.get("/urban-development")
     async def urban_development(tick: str = Query("live"), fork_id: str | None = None):
         as_of_tick = projection_tick(tick, fork_id)
-        return build_envelope(store, Principal("ordinary-dashboard"), "urban.development",
+        principal, _ = projection_principal()
+        return build_envelope(store, principal, "urban.development",
                               world.economy.urban.projection(as_of_tick), as_of_tick=as_of_tick)
 
 
@@ -757,7 +792,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         tick: str = Query("live"), fork_id: str | None = None,
     ):
         as_of_tick = projection_tick(tick, fork_id)
-        principal = Principal("ordinary-dashboard")
+        principal, _ = projection_principal()
         return build_envelope(
             store,
             principal,

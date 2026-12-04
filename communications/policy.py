@@ -11,6 +11,7 @@ class AccessBasis(str, Enum):
     DIRECT_DELIVERY = "direct_delivery"
     ORGANIZATION_AT_DELIVERY = "organization_at_delivery"
     PUBLIC_RELEASE = "public_release"
+    PUBLIC_UNSEALING = "public_unsealing"
     LEGAL_DISCLOSURE = "legal_disclosure"
     OPERATOR_TRUTH = "operator_truth"
 
@@ -30,6 +31,24 @@ class Principal:
     agent_id: int | None = None
     operator_truth: bool = False
     disclosure_case_id: int | None = None
+    unseal_lag_ticks: int | None = None
+
+
+def unseal_lag_from_config(config: dict | None) -> int | None:
+    """Resolve optional projection-only delayed unsealing lag from run config."""
+    if not isinstance(config, dict):
+        return None
+    comm = config.get("communications")
+    if not isinstance(comm, dict):
+        return None
+    raw = comm.get("unseal_lag_ticks")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        lag = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return lag if lag >= 1 else None
 
 
 @dataclass(frozen=True)
@@ -64,7 +83,8 @@ class CommunicationPolicy:
         if as_of_tick < 0:
             return AccessDecision(False)
         message = self.store.query_one(
-            "SELECT id,sender_agent_id,created_tick FROM comm_messages WHERE id=?",
+            "SELECT id,sender_agent_id,created_tick,deliver_at_tick,status "
+            "FROM comm_messages WHERE id=?",
             (int(message_id),),
         )
         if message is None or int(message["created_tick"]) > int(as_of_tick):
@@ -102,6 +122,14 @@ class CommunicationPolicy:
         )
         if published is not None:
             return AccessDecision(True, AccessBasis.PUBLIC_RELEASE)
+        if (
+            principal.unseal_lag_ticks is not None
+            and int(principal.unseal_lag_ticks) >= 1
+            and str(message["status"]) != "queued"
+            and int(message["deliver_at_tick"]) <= int(as_of_tick)
+            and int(as_of_tick) - int(message["created_tick"]) >= int(principal.unseal_lag_ticks)
+        ):
+            return AccessDecision(True, AccessBasis.PUBLIC_UNSEALING)
         if principal.operator_truth and self.truth_audit is not None:
             try:
                 audited = bool(self.truth_audit(principal, int(message_id), field, int(as_of_tick)))

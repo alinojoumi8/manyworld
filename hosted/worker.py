@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 import socket
 import sys
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any, Awaitable, Callable, Iterable, Mapping
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -30,26 +30,50 @@ from server.app import create_app
 
 WORKER_TOKEN_HEADER = "x-worker-token"
 
-_STRIPPED_ENV_PREFIXES = (
-    "AGENT_ECONOMY_HOSTED_",
-    "POSTGRES_",
-    "APP_DATABASE_",
-    "SUPERVISOR_DATABASE_",
-    "AWS_",
-    "S3_",
-    "MINIO_",
-    "CATALOG_BACKUP_",
-    "AE_BACKUP_",
-    "AE_RESTORE_",
-)
-_STRIPPED_ENV_KEYS = frozenset({
-    "DATABASE_URL",
-    "PGPASSWORD",
-    "PGUSER",
-    "PGHOST",
-    "PGPORT",
-    "PGDATABASE",
+# Strict allowlist for isolated simulation worker environments. Control-plane
+# DB/S3/backup secrets, password rotation variables, and ambient LLM API keys
+# never leak into child workers unless explicitly allowlisted for a profile.
+_ALLOWED_ENV_KEYS = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "TERM",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+    "WINDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "VIRTUAL_ENV",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "AGENT_ECONOMY_TEMP_DIR",
+    "AGENT_ECONOMY_LOG_LEVEL",
+    "AGENT_ECONOMY_LOG_FILE",
 })
+_ALLOWED_ENV_PREFIXES = (
+    "LC_",
+    "PYTHON",
+)
+_FORBIDDEN_ENV_SUBSTRINGS = (
+    "POSTGRES",
+    "DATABASE_URL",
+    "DATABASE_PASSWORD",
+    "AWS_SECRET",
+    "S3_SECRET",
+    "MINIO_",
+    "BACKUP_",
+    "RESTORE_",
+    "AGENT_ECONOMY_HOSTED_",
+)
 _ALLOWED_EXTERNAL_METHODS = frozenset({
     "connection",
     "create_connection",
@@ -60,14 +84,31 @@ _ALLOWED_EXTERNAL_METHODS = frozenset({
 })
 
 
-def sanitized_worker_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return a child environment stripped of control-plane DB/S3/backup secrets."""
+def _is_forbidden_control_plane_key(key: str) -> bool:
+    upper = key.upper()
+    return any(token in upper for token in _FORBIDDEN_ENV_SUBSTRINGS)
+
+
+def sanitized_worker_env(
+    source: Mapping[str, str] | None = None,
+    *,
+    extra_allowed_keys: Iterable[str] = (),
+) -> dict[str, str]:
+    """Return a minimal allowlisted child environment free of control-plane secrets."""
     env = dict(os.environ if source is None else source)
+    extras = frozenset(
+        str(k) for k in extra_allowed_keys
+        if isinstance(k, str) and k and not _is_forbidden_control_plane_key(k)
+    )
+    allowed_exact = _ALLOWED_ENV_KEYS | extras
     return {
         key: value
         for key, value in env.items()
-        if key not in _STRIPPED_ENV_KEYS
-        and not any(key.startswith(prefix) for prefix in _STRIPPED_ENV_PREFIXES)
+        if not _is_forbidden_control_plane_key(key)
+        and (
+            key in allowed_exact
+            or any(key.startswith(prefix) for prefix in _ALLOWED_ENV_PREFIXES)
+        )
     }
 
 
@@ -316,8 +357,12 @@ def build_worker_app(
         fn = getattr(service, method, None)
         if not callable(fn):
             raise HTTPException(status_code=404, detail="unknown_external_method")
+        def _invoke_serialized() -> Any:
+            with world.store.transaction_lock():
+                return fn(*args, **kwargs)
+
         try:
-            result = await asyncio.to_thread(fn, *args, **kwargs)
+            result = await asyncio.to_thread(_invoke_serialized)
         except ExternalAgentError as exc:
             return JSONResponse(
                 status_code=exc.status_code,

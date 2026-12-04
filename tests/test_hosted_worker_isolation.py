@@ -133,8 +133,12 @@ class UnifiedCatalog(SupervisorFakeCatalog):
 def test_sanitized_worker_env_strips_control_plane_secrets() -> None:
     env = sanitized_worker_env({
         "PATH": "/usr/bin",
+        "LC_ALL": "C.UTF-8",
+        "PYTHONUNBUFFERED": "1",
         "AGENT_ECONOMY_TEMP_DIR": "/var/lib/agent-economy/tmp",
         "AGENT_ECONOMY_HOSTED_DATABASE_PASSWORD": "secret-db-password",
+        "AGENT_ECONOMY_NEW_POSTGRES_PASSWORD": "new-pg-secret",
+        "AGENT_ECONOMY_S3_ENDPOINT_URL": "http://minio:9000",
         "POSTGRES_PASSWORD": "pg-secret",
         "APP_DATABASE_PASSWORD": "app-secret",
         "SUPERVISOR_DATABASE_PASSWORD": "sup-secret",
@@ -143,11 +147,20 @@ def test_sanitized_worker_env_strips_control_plane_secrets() -> None:
         "MINIO_ROOT_PASSWORD": "minio-secret",
         "AE_BACKUP_SFTP_HOST": "backup.internal",
         "DATABASE_URL": "postgresql://postgres:pw@db/ae",
+        "DEEPSEEK_API_KEY": "ds-secret",
+        "OPENAI_API_KEY": "oa-secret",
+        "ANTHROPIC_API_KEY": "an-secret",
+        "GEMINI_API_KEY": "gm-secret",
+        "UNRELATED_HOST_VAR": "drop-me",
     })
     assert env["PATH"] == "/usr/bin"
+    assert env["LC_ALL"] == "C.UTF-8"
+    assert env["PYTHONUNBUFFERED"] == "1"
     assert env["AGENT_ECONOMY_TEMP_DIR"] == "/var/lib/agent-economy/tmp"
     for forbidden in (
         "AGENT_ECONOMY_HOSTED_DATABASE_PASSWORD",
+        "AGENT_ECONOMY_NEW_POSTGRES_PASSWORD",
+        "AGENT_ECONOMY_S3_ENDPOINT_URL",
         "POSTGRES_PASSWORD",
         "APP_DATABASE_PASSWORD",
         "SUPERVISOR_DATABASE_PASSWORD",
@@ -156,8 +169,28 @@ def test_sanitized_worker_env_strips_control_plane_secrets() -> None:
         "MINIO_ROOT_PASSWORD",
         "AE_BACKUP_SFTP_HOST",
         "DATABASE_URL",
+        "DEEPSEEK_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "UNRELATED_HOST_VAR",
     ):
         assert forbidden not in env
+
+    opted_in = sanitized_worker_env(
+        {
+            "PATH": "/usr/bin",
+            "DEEPSEEK_API_KEY": "ds-explicit",
+            "CUSTOM_ALLOW": "ok",
+            "POSTGRES_PASSWORD": "never",
+            "AGENT_ECONOMY_HOSTED_SECRET": "never",
+        },
+        extra_allowed_keys=("CUSTOM_ALLOW", "DEEPSEEK_API_KEY", "POSTGRES_PASSWORD", "AGENT_ECONOMY_HOSTED_SECRET"),
+    )
+    assert opted_in["CUSTOM_ALLOW"] == "ok"
+    assert opted_in["DEEPSEEK_API_KEY"] == "ds-explicit"
+    assert "POSTGRES_PASSWORD" not in opted_in
+    assert "AGENT_ECONOMY_HOSTED_SECRET" not in opted_in
 
 
 def test_hosted_config_accepts_worker_mode_and_production_profiles_enable_process(tmp_path: Path) -> None:
@@ -339,6 +372,17 @@ def test_process_workers_isolate_tenants_reject_unauthenticated_port_probes_and_
             )
             assert world_map.status_code == 200, world_map.text
             assert world_map.json()["projection"] == "world.map"
+
+            # Hosted privacy lockdown: operator truth and agent-scoped reads fail closed (403).
+            for forbidden_query in (
+                "v2/communications/threads?truth=true",
+                "v2/communications/threads?agent_id=1",
+                "v2/communications/threads?disclosure_case_id=1",
+                "v2/causal/event/1?truth=true",
+                "v2/causal/event/1?agent_id=1",
+            ):
+                blocked = client.get(f"/api/v2/tenants/{TENANT_A}/runs/{run_a_id}/world/{forbidden_query}")
+                assert blocked.status_code == 403, f"{forbidden_query}: {blocked.status_code} {blocked.text}"
 
             # Prometheus /metrics exposes live worker count, spawn modes, and unexpected exit count.
             metrics_resp = client.get("/metrics")
@@ -573,5 +617,98 @@ def test_multi_run_dispatcher_process_mode_routes_and_enforces_tenant_isolation(
             )
             assert stepped.status_code == 200, stepped.text
             assert stepped.json()["tick"] == 1
+    finally:
+        asyncio.run(supervisor.shutdown())
+
+
+def test_store_rlock_prevents_concurrent_savepoint_and_external_rpc_races(tmp_path: Path) -> None:
+    import threading
+    from engine.store import Store
+
+    store = Store(str(tmp_path / "concurrent.db"))
+    store.init_run_meta("run-concurrent", 1, {"seed": 1})
+    errors: list[BaseException] = []
+    try:
+        def writer(worker_id: int) -> None:
+            try:
+                for i in range(40):
+                    with store.savepoint(f"sp_{worker_id}_{i}"):
+                        store.log_event(i, "concurrent_probe", {"worker": worker_id, "i": i})
+                        if i % 5 == 0:
+                            store.query("SELECT id, tick, kind FROM events ORDER BY id DESC LIMIT 5")
+                    store.commit()
+            except BaseException as exc:  # pragma: no cover - regression assertion
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(idx,)) for idx in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors, f"concurrent Store savepoints raised: {errors!r}"
+        assert store._savepoint_depth == 0
+        assert store.scalar("SELECT COUNT(*) FROM events WHERE kind='concurrent_probe'") == 160
+    finally:
+        store.close()
+
+
+def test_worker_external_rpc_concurrent_with_step_does_not_corrupt_sqlite(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    catalog = UnifiedCatalog()
+    auth = FakeAuth(catalog)
+    supervisor = HostedRunSupervisor(
+        catalog,
+        FilesystemArtifactStore(tmp_path / "artifacts"),
+        work_root=tmp_path / "work",
+        profiles={"ext": tiny_external_profile()},
+        worker_mode="process",
+        snapshot_interval_ticks=1,
+    )
+    app = create_hosted_app(
+        catalog=catalog,
+        auth=auth,
+        supervisor=supervisor,
+        clock=lambda: NOW,
+        public_base_url="https://hosted.example",
+    )
+    try:
+        with TestClient(app, base_url="https://hosted.example") as client:
+            login(client, tenant_id=TENANT_A)
+            headers = csrf_headers(client)
+            run_resp = client.post(
+                f"/api/v2/tenants/{TENANT_A}/runs",
+                json={"profile_slug": "ext", "display_name": "Concurrent Worker Run"},
+                headers=headers,
+            )
+            assert run_resp.status_code == 201, run_resp.text
+            run_id = run_resp.json()["run_id"]
+            def create_conn(idx: int) -> int:
+                resp = client.post(
+                    f"/api/v2/tenants/{TENANT_A}/agent-connections",
+                    json={
+                        "run_id": run_id,
+                        "display_name": f"Concurrent Bot {idx}",
+                        "tier": "observer",
+                        "scopes": ["world.read"],
+                    },
+                    headers=headers,
+                )
+                return resp.status_code
+
+            def step_world() -> int:
+                resp = client.post(
+                    f"/api/v2/tenants/{TENANT_A}/runs/{run_id}/control",
+                    json={"action": "step"},
+                    headers=headers,
+                )
+                return resp.status_code
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = [pool.submit(step_world)] + [pool.submit(create_conn, i) for i in range(4)]
+                statuses = [f.result() for f in futures]
+            assert statuses[0] == 200
+            assert all(code == 201 for code in statuses[1:]), statuses
     finally:
         asyncio.run(supervisor.shutdown())

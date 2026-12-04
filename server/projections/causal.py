@@ -55,9 +55,72 @@ def _semantic_row(store, node: dict) -> dict:
             })
     elif kind == "ledger_transaction":
         row = store.query_one(
-            "SELECT tick,kind,memo FROM transactions WHERE id=?", (object_id,))
+            "SELECT tick,kind,memo,currency_code FROM transactions WHERE id=?", (object_id,))
         if row:
-            base.update({"tick": int(row["tick"]), "label": row["kind"], "memo": row["memo"]})
+            amount_cents = int(store.scalar(
+                "SELECT COALESCE(SUM(CASE WHEN delta_cents > 0 THEN delta_cents ELSE 0 END), 0) "
+                "FROM ledger_entries WHERE txn_id=?",
+                (object_id,),
+                default=0,
+            ) or 0)
+            base.update({
+                "tick": int(row["tick"]),
+                "label": row["kind"],
+                "memo": row["memo"],
+                "amount_cents": amount_cents,
+                "currency_code": str(row["currency_code"] or "USD"),
+            })
+    elif kind == "message":
+        row = store.query_one(
+            "SELECT m.created_tick,m.sender_agent_id,m.visibility,m.status,t.subject,"
+            "a.name AS sender_name "
+            "FROM comm_messages m JOIN comm_threads t ON t.id=m.thread_id "
+            "LEFT JOIN agents a ON a.id=m.sender_agent_id WHERE m.id=?",
+            (object_id,),
+        )
+        if row:
+            base.update({
+                "tick": int(row["created_tick"]),
+                "label": str(row["subject"] or f"message #{object_id}"),
+                "subject": str(row["subject"] or ""),
+                "sender_agent_id": int(row["sender_agent_id"]),
+                "sender_name": str(row["sender_name"] or f"Agent {row['sender_agent_id']}"),
+                "visibility": str(row["visibility"]),
+                "status": str(row["status"]),
+            })
+    elif kind == "memory":
+        row = store.query_one(
+            "SELECT m.tick,m.agent_id,m.kind,m.importance,m.text,a.name AS agent_name "
+            "FROM memories m LEFT JOIN agents a ON a.id=m.agent_id WHERE m.id=?",
+            (object_id,),
+        )
+        if row:
+            text = str(row["text"] or "")
+            excerpt = text[:160] + ("…" if len(text) > 160 else "")
+            base.update({
+                "tick": int(row["tick"]),
+                "label": f"memory ({row['kind']})",
+                "agent_id": int(row["agent_id"]),
+                "agent_name": str(row["agent_name"] or f"Agent {row['agent_id']}"),
+                "memory_kind": str(row["kind"]),
+                "importance": float(row["importance"]),
+                "excerpt": excerpt,
+            })
+    elif kind == "belief":
+        row = store.query_one(
+            "SELECT b.updated_tick,b.agent_id,b.key,b.value,a.name AS agent_name "
+            "FROM beliefs b LEFT JOIN agents a ON a.id=b.agent_id WHERE b.id=?",
+            (object_id,),
+        )
+        if row:
+            base.update({
+                "tick": int(row["updated_tick"]),
+                "label": str(row["key"]),
+                "agent_id": int(row["agent_id"]),
+                "agent_name": str(row["agent_name"] or f"Agent {row['agent_id']}"),
+                "key": str(row["key"]),
+                "value": round(float(row["value"]), 4),
+            })
     else:
         base.update({"tick": int(node["tick"]), "label": kind.replace("_", " ")})
     return base

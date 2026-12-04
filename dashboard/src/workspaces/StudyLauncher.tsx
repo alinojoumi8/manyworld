@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router";
 import { workspaceApi } from "../app/api";
+import { useHostedSession } from "../app/hostedContext";
 import { useObserverViewState } from "../app/observerViewState";
 import { StudyLibrary } from "./StudyLibrary";
 import { StudyOrigin } from "./StudyOrigin";
@@ -42,6 +43,7 @@ export function PriceStudyWorkbench() {
 }
 
 export function StudyLauncher() {
+  const hosted = Boolean(useHostedSession());
   const { runId = "run" } = useParams();
   const [observer] = useObserverViewState();
   const [params, setParams] = useSearchParams();
@@ -64,7 +66,7 @@ export function StudyLauncher() {
   if (observer.fork) query.set("fork_id", observer.fork);
   const session = useQuery({ queryKey: ["world-os", runId, "study-operator-session"],
     queryFn: ({ signal }) => workspaceApi<{ csrf_token: string }>("/api/v2/operator/session", { signal }),
-    enabled: live, retry: false, refetchOnWindowFocus: false });
+    enabled: live && !hosted, retry: false, refetchOnWindowFocus: false });
   const token = session.data?.csrf_token;
   const headers = { "X-CSRF-Token": token || "", "Content-Type": "application/json" };
   const read = (path: string, signal: AbortSignal) => workspaceApi<any>(`${BASE}${path}?${query}`, { headers, signal });
@@ -152,6 +154,8 @@ export function StudyLauncher() {
     void queryClient.invalidateQueries({ queryKey: ["study-catalog", runId, observer.fork, observer.tick] });
     navigate({ study: job.study_id, study_mode: null, study_arm: null, study_draft: null, study_job: null });
   };
+  if (hosted) return <div className="world-os-empty"><h3>Study creation is local-only</h3>
+    <p>Hosted workspaces do not launch or modify local research studies.</p></div>;
   if (!live) return <div className="world-os-empty"><h3>Study creation needs the Live workspace</h3>
     <p>Return the observer cursor to Live to use local operator controls. Historical navigation does not start or fetch studies.</p></div>;
 

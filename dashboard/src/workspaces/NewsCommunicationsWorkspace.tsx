@@ -2,6 +2,7 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import { projectionApi } from "../app/api";
+import { useHostedSession } from "../app/hostedContext";
 import { commonObserverSearchParams, parseObserverViewState, projectionScopeParams } from "../app/observerViewState";
 import { FreshnessBadge, useWorkspaceOutletContext } from "../components/FreshnessBadge";
 import type { CommunicationMessage, CommunicationThread } from "../generated/worldOs";
@@ -17,6 +18,7 @@ type ThreadPage = { items: CommunicationThread[]; next_after_thread_id: number |
 type ViewMode = "ordinary" | "agent" | "truth";
 
 export function NewsCommunicationsWorkspace() {
+  const hosted = Boolean(useHostedSession());
   const { runId = "run", threadId } = useParams();
   const [search] = useSearchParams();
   const navigate = useNavigate();
@@ -24,7 +26,7 @@ export function NewsCommunicationsWorkspace() {
   const { transport } = useWorkspaceOutletContext();
   const tick = observerState.tick;
   const requestedMode = search.get("view");
-  const mode: ViewMode = requestedMode === "agent" || requestedMode === "truth"
+  const mode: ViewMode = !hosted && (requestedMode === "agent" || requestedMode === "truth")
     ? requestedMode : "ordinary";
   // "Agent view" only exists once a positive agent id is present. Without one
   // the server serves the ordinary principal, so the UI must neither claim an
@@ -142,8 +144,8 @@ export function NewsCommunicationsWorkspace() {
         <FreshnessBadge transport={transport} tick={tick} envelope={threads.data?.pages[0]} sourceLabel="Authorized communication projection" />
         <div className="world-os-view-switch" role="group" aria-label="Communication access view">
           <button type="button" aria-pressed={mode === "ordinary"} onClick={() => changeMode("ordinary")}>Ordinary</button>
-          <button type="button" aria-pressed={mode === "agent"} onClick={() => changeMode("agent")}>Agent view</button>
-          <button type="button" aria-pressed={mode === "truth"} onClick={() => changeMode("truth")}>Truth inspector</button>
+          {!hosted && <button type="button" aria-pressed={mode === "agent"} onClick={() => changeMode("agent")}>Agent view</button>}
+          {!hosted && <button type="button" aria-pressed={mode === "truth"} onClick={() => changeMode("truth")}>Truth inspector</button>}
         </div>
       </div>
     </div>
@@ -191,7 +193,7 @@ export function NewsCommunicationsWorkspace() {
           <ol className="world-os-message-chronology">
             {selectedThread.messages.map(item => <li key={item.id}>
               <button onClick={() => setSelectedMessageId(item.id)} aria-pressed={selectedMessageId === item.id}>
-                <span>t{item.created_tick}</span><strong>{item.sender?.name || `Agent ${item.sender_agent_id}`}</strong><small>{item.status} · {item.access_basis}</small>
+                <span>t{item.created_tick}</span><strong>{item.sender?.name || `Agent ${item.sender_agent_id}`}</strong><small>{item.status} · {item.access_basis === "public_unsealing" ? "public_unsealing (unsealed)" : item.access_basis}</small>
               </button>
             </li>)}
           </ol>

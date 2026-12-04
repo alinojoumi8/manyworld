@@ -397,7 +397,7 @@ _SAFE_WORLD_PATHS = tuple(
         r"/api/v2/(?:world-map|snapshot|events|search|urban-development)\Z",
         r"/api/v2/civic/(?:summary|cases)\Z",
         r"/api/v2/city/(?:activity|conversations|news)\Z",
-        r"/api/v2/communications/(?:summary|threads|messages/[0-9]{1,18})\Z",
+        r"/api/v2/communications/(?:summary|threads|unsealing|messages/[0-9]{1,18})\Z",
         r"/api/v2/causal/(?:[0-9]{1,18}|[a-z_]+/[0-9]{1,18})\Z",
         r"/api/v2/entities/[a-z_]+/[0-9]{1,18}\Z",
         r"/api/v2/agents/[0-9]{1,18}/(?:journey|attention)\Z",

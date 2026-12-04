@@ -232,8 +232,11 @@ class AgentKnowledgeProjection:
                 )
 
 
-def public_communication_summary(store, *, as_of_tick: int) -> dict:
+def public_communication_summary(
+    store, *, as_of_tick: int, unseal_lag_ticks: int | None = None,
+) -> dict:
     """Existence-safe aggregate for an ordinary dashboard observer."""
+    tick = int(as_of_tick)
     row = store.query_one(
         "SELECT COUNT(*) AS total,"
         "SUM(CASE WHEN EXISTS(SELECT 1 FROM comm_audiences a "
@@ -242,10 +245,40 @@ def public_communication_summary(store, *, as_of_tick: int) -> dict:
         "THEN 1 ELSE 0 END) AS published,"
         "SUM(CASE WHEN m.visibility<>'public' THEN 1 ELSE 0 END) AS private_total "
         "FROM comm_messages m WHERE m.created_tick<=?",
-        (int(as_of_tick), int(as_of_tick)),
+        (tick, tick),
     )
-    return {
+    summary = {
         "total": int(row["total"] or 0),
         "published": int(row["published"] or 0),
         "private_total": int(row["private_total"] or 0),
     }
+    if unseal_lag_ticks is None or int(unseal_lag_ticks) < 1:
+        return summary
+    lag = int(unseal_lag_ticks)
+    cutoff = tick - lag
+    unsealed_row = store.query_one(
+        "SELECT COUNT(*) AS unsealed_total "
+        "FROM comm_messages m "
+        "WHERE m.visibility<>'public' AND m.created_tick<=? "
+        "AND m.status<>'queued' AND m.deliver_at_tick<=? AND m.created_tick<=?",
+        (tick, tick, cutoff),
+    )
+    unsealed_total = int(unsealed_row["unsealed_total"] or 0) if unsealed_row else 0
+    sealed_private_total = max(0, summary["private_total"] - unsealed_total)
+    next_unseal = store.scalar(
+        "SELECT MIN(CASE WHEN m.created_tick + ? >= m.deliver_at_tick "
+        "THEN m.created_tick + ? ELSE m.deliver_at_tick END) "
+        "FROM comm_messages m "
+        "WHERE m.visibility<>'public' AND m.created_tick<=? "
+        "AND NOT (m.status<>'queued' AND m.deliver_at_tick<=? AND m.created_tick<=?)",
+        (lag, lag, tick, tick, cutoff),
+        default=None,
+    )
+    summary.update({
+        "unsealing_enabled": True,
+        "unseal_lag_ticks": lag,
+        "unsealed_total": unsealed_total,
+        "sealed_private_total": sealed_private_total,
+        "next_unseal_tick": int(next_unseal) if next_unseal is not None else None,
+    })
+    return summary

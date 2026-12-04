@@ -12,6 +12,7 @@ import { CityActivityPanel, useCityActivity } from '../city/CityActivityPanel';
 import { UrbanDevelopment, type CityProposal } from '../city/UrbanDevelopment';
 import { CityControls } from '../city/CityControls';
 import { useWorkspaceProjection } from './workspaceShared';
+import { unsealingVaultSummary } from './unsealingVaultModel.js';
 import '../city/city-workspace.css';
 import '../city/city-district.css';
 
@@ -79,6 +80,16 @@ export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNo
     queryFn:({signal})=>loadCityConversations(frame,path=>projectionApi(path,signal)),
     enabled:cityState.view==='recorded'&&Boolean(frame),retry:false,
   });
+  const commSummary=useQuery({
+    queryKey:['world-os',runId,observerState.fork,'communications-summary',frame?.tick??tick],
+    queryFn:({signal})=>{
+      const q=new URLSearchParams({tick:frame?String(frame.tick):tick});
+      if(observerState.fork)q.set('fork_id',observerState.fork);
+      return projectionApi<any>(`/api/v2/communications/summary?${q}`,signal);
+    },
+    enabled:Boolean(frame),retry:false,
+  });
+  const vaultSummary=unsealingVaultSummary(commSummary.data?.data);
   const pollRuntime=!hosted&&tick==='live'&&cityState.view!=='recorded'&&Boolean(frame)&&!TERMINAL.has(String(summary?.status));
   const runtime=useQuery({
     queryKey:['llm-runtime',runId,observerState.fork],
@@ -96,7 +107,11 @@ export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNo
   return <section className="world-os-world-workspace city-home">
     <div inert={panel?true:undefined} aria-hidden={panel?true:undefined}>
     <nav className="city-context-actions" aria-label="Explore City details">
-      {(hosted ? PANELS.filter(([path]) => path !== 'investigations') : PANELS).map(([path,label])=><Link key={path} to={href(path)}>{label}</Link>)}
+      {PANELS.map(([path,label])=><Link key={path} to={href(path)}>{label}</Link>)}
+      {vaultSummary.enabled&&<Link className="city-vault-pill" to={href('news-communications')+'#unsealing-vault'} title={vaultSummary.countdownText}>
+        <span className="city-vault-pill__dot" aria-hidden="true"/>
+        Vault: {vaultSummary.sealedCount} sealed · {vaultSummary.unsealedCount} unsealed
+      </Link>}
     </nav>
     <div className={'city-stage'+(cityState.view==='3d'?' city-stage--district':'')}>
       <CivicCity

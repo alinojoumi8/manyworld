@@ -35,7 +35,7 @@ def build_snapshot(store, principal: Principal, *, as_of_tick: int, domains: tup
             store, as_of_tick=as_of_tick, min_importance=1.5, limit=20)["items"]
     if "communications" in requested:
         data["communications"] = public_communication_summary(
-            store, as_of_tick=int(as_of_tick))
+            store, as_of_tick=int(as_of_tick), unseal_lag_ticks=principal.unseal_lag_ticks)
     if "events" in requested:
         data["events"] = build_events(
             store, as_of_tick=as_of_tick, after_id=max(0, int(store.scalar(

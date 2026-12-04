@@ -5,7 +5,7 @@ import hashlib
 import json
 from typing import Any
 
-from communications.policy import Principal
+from communications.policy import Principal, unseal_lag_from_config
 from engine.store import load_json
 
 
@@ -65,6 +65,18 @@ def semantics_version(store) -> int:
     return int(config.get("engine_semantics_version", 1))
 
 
+def ordinary_principal_for_store(store, config: dict | None = None) -> Principal:
+    """Resolve the ordinary observer principal consistently across REST and WS."""
+    resolved = config
+    if resolved is None:
+        meta = store.get_meta()
+        resolved = load_json(meta["config_json"], {}) or {} if meta else {}
+    return Principal(
+        "ordinary-dashboard",
+        unseal_lag_ticks=unseal_lag_from_config(resolved),
+    )
+
+
 def view_key(principal: Principal) -> str:
     material = {
         "principal_id": principal.principal_id,
@@ -73,6 +85,8 @@ def view_key(principal: Principal) -> str:
         "disclosure_case_id": principal.disclosure_case_id,
         "policy_version": POLICY_VERSION,
     }
+    if principal.unseal_lag_ticks is not None:
+        material["unseal_lag_ticks"] = int(principal.unseal_lag_ticks)
     return hashlib.sha256(canonical_json(material).encode("utf-8")).hexdigest()[:24]
 
 

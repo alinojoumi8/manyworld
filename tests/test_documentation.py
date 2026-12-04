@@ -35,7 +35,7 @@ HANDBOOK_DOCS = (
     "jev.md",
     "jev-domains.md",
     "hermes-diagnostics.md",
-    "README.md", "getting-started.md", "civic-atlas.md", "research-guide.md",
+    "README.md", "getting-started.md", "local-release-v0.1.md", "civic-atlas.md", "research-guide.md",
     "architecture.md", "configuration.md", "api-reference.md",
     "operator-runbook.md", "troubleshooting.md", "development.md",
     "implementation-status.md", "live-provider-validation.md",
@@ -271,6 +271,7 @@ def test_normative_contracts_cover_current_additive_boundaries_and_queue():
 def test_documented_profiles_exist():
     for profile in (
         "runs/base.yaml", "runs/production.yaml",
+        "runs/flagship-unsealing.yaml", "runs/flagship-unsealing-live.yaml",
         "runs/acceptance/rehearsal.yaml", "runs/acceptance/pilot.yaml",
         "runs/acceptance/production.yaml",
         "runs/experiments/rumor_vs_control.yaml",
