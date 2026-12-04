@@ -745,13 +745,6 @@ class World:
                         cancel_after_phase = True
                     finally:
                         self._invalidate_world_state()
-                    # Decisions and startup menus have been applied atomically;
-                    # drop them from phase_state so subsequent phase checkpoints
-                    # do not repeatedly re-serialize hundreds of kilobytes of JSON.
-                    if "decisions" in state or "startup_authorizations" in state:
-                        state.pop("decisions", None)
-                        state.pop("startup_authorizations", None)
-                        state_dirty = True
                 elif phase == "MARKET":
                     try:
                         with self.store.savepoint(f"tick_{tick}_market"):
@@ -805,6 +798,8 @@ class World:
                                 exc, (BudgetExceeded, ProviderUnavailable, GatewayInterrupted)
                             )
                             self.store.end_write_batch(batch_name, rollback=rollback)
+                            if rollback:
+                                self.conversations.reload_history()
                         raise
                     else:
                         if batch_name is not None:

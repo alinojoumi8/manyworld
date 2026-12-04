@@ -639,3 +639,47 @@ def test_firms_batch_cache_ledger_self_transfer_and_belief_cache_safety(tmp_path
     finally:
         world.close()
         store.close()
+
+
+def test_pr149_codex_p1_regressions(tmp_path: Path) -> None:
+    """Cover PR #149 P1 review findings:
+    1. coverage_first=True under Semantics 16+ preserves person_key ordering.
+    2. Metrics HHI sums in ascending firm_id order (bit-identical to GROUP BY firm_id).
+    3. EVENING rollback restores Conversations utterance history caches.
+    """
+    from engine.keyed_random import person_key
+
+    cfg = load_config("runs/base.yaml")
+    cfg["engine_semantics_version"] = 16
+    cfg["checkpoint_every"] = 0
+    cfg["population"]["size"] = 12
+    cfg.setdefault("conversations", {})["coverage_first"] = True
+    store, world, _ = open_run(cfg, None, None, data_dir=tmp_path)
+    try:
+        # 1. coverage_first + Semantics 16+ preserves person_key ordering.
+        pairs = world.conversations.plan_pairs(1)
+        assert pairs, "expected at least one conversation pair"
+        for a, b in pairs:
+            assert person_key(store, a) <= person_key(store, b)
+
+        # 2. HHI summation matches ascending firm_id order bit-for-bit.
+        store.execute("DELETE FROM events WHERE kind='goods_sale'")
+        for fid, rev in ((3, 79619), (2, 56724), (1, 51094)):
+            store.log_event(1, "goods_sale", {"firm_id": fid, "total_cents": rev}, phase="EXECUTION")
+        store.commit()
+        snap = world.metrics.snapshot(1)
+        assert snap["hhi"] == world.metrics._market_hhi(1)
+
+        # 3. EVENING write-batch rollback restores conversation utterance caches.
+        before_used = set(world.conversations._used_line_keys)
+        before_global = list(world.conversations._recent_global)
+        batch = store.begin_write_batch("evening_rb_test")
+        asyncio.run(world.conversations._converse(1, pairs[0][0], pairs[0][1], topic_slot=0))
+        assert len(world.conversations._used_line_keys) > len(before_used)
+        store.end_write_batch(batch, rollback=True)
+        world.conversations.reload_history()
+        assert set(world.conversations._used_line_keys) == before_used
+        assert list(world.conversations._recent_global) == before_global
+    finally:
+        world.close()
+        store.close()

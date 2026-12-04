@@ -641,6 +641,15 @@ class Conversations:
         self._base_pool: list[tuple[float, int, int]] = []
         self._base_pool_raw: list[tuple[float, bool]] = []
         self._base_pool_adj: dict[int, list[int]] = {}
+        self.reload_history()
+
+    def reload_history(self) -> None:
+        """Rebuild in-memory utterance caches from committed SQLite rows."""
+        self._recent_global.clear()
+        self._recent_by_agent.clear()
+        self._recent_by_topic.clear()
+        self._used_line_keys.clear()
+        self._prior_index_cache.clear()
         for row in self.store.query(
                 "SELECT m.agent_id, m.text, c.topic FROM messages m "
                 "JOIN conversations c ON c.id=m.conv_id ORDER BY m.id"):
@@ -924,7 +933,7 @@ class Conversations:
                             break
                 _, a, b = pick
                 used.add(a); used.add(b)
-                chosen.append((a, b))
+                chosen.append(tuple(sorted((a, b), key=lambda aid: keys[aid])) if keyed else (a, b))
             return chosen
         while pool and len(chosen) < k:
             candidates = pool

@@ -205,6 +205,10 @@ async function mockWorkspaceApis(
         enabled: false, tick: historical ? 3 : 6,
         queue: { depth: 0, oldest_age_ticks: 0 }, offices: [],
       }, "civic.summary");
+    } else if (path === "/api/v2/communications/summary") {
+      body = envelope("communications", url, {
+        total: 0, published: 0, private_total: 0, unsealing_enabled: false,
+      }, "communications.summary");
     } else if (path === "/api/v2/events") {
       body = envelope("events", url, {
         items: [], next_after_id: null, truncated: false,

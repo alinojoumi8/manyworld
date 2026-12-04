@@ -45,9 +45,10 @@ class Metrics:
             out["labor_income"] = self._labor_income(tick)
             out["gdp_proxy_30d"] = sales_30d / 100.0
             if self.semantics_version >= 4:
-                hhi_total = sum(max(0.0, rev) for rev in hhi_by_firm.values())
+                ordered_revs = [hhi_by_firm[fid] for fid in sorted(hhi_by_firm)]
+                hhi_total = sum(max(0.0, rev) for rev in ordered_revs)
                 cached_hhi = (
-                    sum((rev / hhi_total * 100.0) ** 2 for rev in hhi_by_firm.values())
+                    sum((rev / hhi_total * 100.0) ** 2 for rev in ordered_revs)
                     if hhi_total > 0.0 else 0.0
                 )
             else:
