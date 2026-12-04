@@ -243,7 +243,7 @@ class ActionExecutor:
             except (TypeError, ValueError) as exc:
                 return self._reject(
                     tick, actor_id, action, f"invalid {atype} pack command: {exc}", phase)
-            action = {"type": atype, **validated}
+            action = {**validated, "type": atype}
             if envelope.evidence_event_ids:
                 action["evidence_event_ids"] = list(envelope.evidence_event_ids)
             if envelope.model_call_id is not None:

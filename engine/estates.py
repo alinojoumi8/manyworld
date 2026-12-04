@@ -23,10 +23,11 @@ class CashEstates:
         self.e = economy
         self.store = economy.store
         self.ledger = economy.ledger
+        self.enabled = bool(economy.engine_semantics_version >= 19)
 
     def settle(self, tick: int, agent_id: int, heir_id: int | None) -> int:
         """Called inside the death savepoint after collectible wages arrive."""
-        if self.e.engine_semantics_version < 19:
+        if not self.enabled or self.e.engine_semantics_version < 19:
             raise EstateError("cash estate receipts require Semantics 19")
         existing = self.store.query_one("SELECT * FROM cash_estates WHERE deceased_agent_id=?", (agent_id,))
         if existing:

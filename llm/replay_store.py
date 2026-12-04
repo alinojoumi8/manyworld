@@ -13,9 +13,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 from typing import Any, Callable, Optional
 
+from engine.semantics import semantics_version
 from observability import get_logger, log_event as operational_log
 from .budget import REPLAY_OPERATIONAL_PURPOSES
 from .router import LLMRequest, LLMResponse
@@ -141,6 +143,88 @@ def localize_replay_event_references(
     return value
 
 
+_PROMPT_EVENT_FIELD_RE = re.compile(
+    r'("(?:request_event_id|event_id|source_event_id|trigger_event_id)"\s*:\s*)(\d+)'
+)
+_PROMPT_EVIDENCE_LIST_RE = re.compile(
+    r'("evidence_event_ids"\s*:\s*\[)([^\]]*)(\])'
+)
+_PROMPT_EVENT_HASH_RE = re.compile(r'(\bevent\s*#)(\d+)')
+
+
+def _localize_prompt_event_ids(text: str, resolver: Callable[[int], int]) -> str:
+    """Translate surrogate SQLite event IDs embedded in recorded prompt text."""
+    def _replace_scalar(match: re.Match[str]) -> str:
+        return f"{match.group(1)}{resolver(int(match.group(2)))}"
+
+    def _replace_list(match: re.Match[str]) -> str:
+        body = re.sub(r"\d+", lambda m: str(resolver(int(m.group(0)))), match.group(2))
+        return f"{match.group(1)}{body}{match.group(3)}"
+
+    localized = _PROMPT_EVENT_FIELD_RE.sub(_replace_scalar, text)
+    localized = _PROMPT_EVIDENCE_LIST_RE.sub(_replace_list, localized)
+    localized = _PROMPT_EVENT_HASH_RE.sub(_replace_scalar, localized)
+    return localized
+
+
+def _exact_localized_recorded_row(
+    gateway: Any,
+    req: LLMRequest,
+    allowed_models: tuple[str, ...],
+):
+    """Find an exact logical match when excluded operational rows shifted events.id.
+
+    Requires byte-for-byte equality of ``system``, ``model`` (within planned
+    targets), ``daily_random_seed`` (Semantics 16+), and ``user`` after
+    verifiably mapping every embedded source event ID through
+    ``local_event_id_for_replay()``. Any genuine prompt drift returns ``None``.
+    """
+    if req.evaluation is not None or gateway.replay_conn is None:
+        return None
+    candidates = gateway.replay_conn.execute(
+        "SELECT * FROM llm_calls WHERE tick=? AND agent_id IS ? "
+        "AND role=? AND purpose=? ORDER BY id",
+        (req.tick, req.agent_id, req.role, req.purpose),
+    ).fetchall()
+    if not candidates:
+        return None
+    check_rng_seed = semantics_version(gateway.config, default=2) >= 16
+    req_rng_seed = (req.context or {}).get("rng_seed")
+    for candidate in candidates:
+        if int(candidate["id"]) in gateway._replay_used_call_ids:
+            continue
+        if allowed_models and str(candidate["model"]) not in allowed_models:
+            continue
+        raw_req = candidate["request_json"]
+        if not raw_req:
+            continue
+        try:
+            src_doc = json.loads(raw_req)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(src_doc, dict):
+            continue
+        if src_doc.get("system") != req.system:
+            continue
+        if check_rng_seed:
+            src_ctx = src_doc.get("context")
+            src_rng_seed = src_ctx.get("rng_seed") if isinstance(src_ctx, dict) else None
+            if src_rng_seed != req_rng_seed:
+                continue
+        src_user = src_doc.get("user")
+        if not isinstance(src_user, str) or src_user == req.user:
+            continue
+        try:
+            localized_user = _localize_prompt_event_ids(
+                src_user, gateway._local_event_id_for_replay
+            )
+        except ReplayReferenceError:
+            continue
+        if localized_user == req.user:
+            return candidate
+    return None
+
+
 def lookup_recorded_call(
     gateway: Any,
     cache_key: str,
@@ -149,12 +233,15 @@ def lookup_recorded_call(
     parsed_transform: Optional[Callable[[Any], Any]] = None,
     parsed_validator: Optional[Callable[[Any], Optional[str]]] = None,
     alternate_keys: tuple[str, ...] = (),
+    allowed_models: tuple[str, ...] = (),
 ):
     """Look up one recorded call in ``gateway.replay_conn``.
 
-    Exact-key lookup (primary + planned fallback keys) runs unconditionally.
-    Semantic compatibility fallback ``(tick, agent_id, role, purpose)`` runs
-    ONLY when ``gateway.allow_compatibility_fallback`` is True.
+    Exact-key lookup (primary + planned fallback keys + verifiable event-ID
+    localization when excluded operational rows shift SQLite ``events.id``)
+    runs unconditionally. Semantic compatibility fallback
+    ``(tick, agent_id, role, purpose)`` runs ONLY when
+    ``gateway.allow_compatibility_fallback`` is True.
     """
     if gateway.replay_conn is None:
         return None
@@ -177,6 +264,11 @@ def lookup_recorded_call(
         if row is not None:
             matched_key, position = key, key_position
             break
+    if row is None:
+        localized = _exact_localized_recorded_row(gateway, req, allowed_models)
+        if localized is not None:
+            row = localized
+            match_mode = "exact_key"
     if row is None and req.evaluation is None and gateway.allow_compatibility_fallback:
         candidates = gateway.replay_conn.execute(
             "SELECT * FROM llm_calls WHERE tick=? AND agent_id IS ? "

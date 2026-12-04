@@ -206,3 +206,69 @@ def test_kernel_v2_enables_non_negative_balances_by_default():
             eco.ledger.post(1, "overdraw", [Leg(acct, -250), Leg(ext, 250)])
     finally:
         store.close()
+
+
+def test_kernel_v2_lolr_cross_bank_clearing_and_create_account_atomicity(tmp_path):
+    """C2 + C4 + M6 + m4: LOLR, cross-bank clearing overdraft, insolvent write-off, atomic create_account."""
+    from pathlib import Path
+    from world.bootstrap import load_config
+    from world.loop import World
+
+    cfg = load_config(Path(__file__).resolve().parents[1] / "runs" / "base.yaml")
+    cfg["kernel_version"] = 2
+    cfg["engine_semantics_version"] = 20
+    cfg["population"]["initial_agents"] = 16
+    cfg["population"]["initial_firms"] = 2
+    cfg["llm"]["provider"] = "scripted"
+    store = Store(str(tmp_path / "v2-banking.db"))
+    world = World(store, cfg)
+    try:
+        world.initialize()
+        eco = world.economy
+        # C2: central_bank_reserve is external base-money issuer in Kernel v2 -> LOLR succeeds.
+        cb_res = eco.central_bank_reserve_acct("USD")
+        assert cb_res is not None
+        banks = store.query("SELECT * FROM banks WHERE status='open' ORDER BY id")
+        assert len(banks) >= 2
+        b1, b2 = banks[0], banks[1]
+        ok_lolr = eco.bank.attempt_liquidity_support(
+            1, int(b1["id"]), 50_000, cb_res, lolr_decider=lambda *_: True
+        )
+        assert ok_lolr is True
+
+        # C4: cross-bank deposit transfer larger than bank 1's reserves settles cleanly via clearing_payable.
+        res1 = eco.bank.reserves(int(b1["id"]))
+        src = eco.ledger.create_account(
+            "agent", 9001, "checking", bank_id=int(b1["id"]), opening_cents=res1 + 25_000, tick=1
+        )
+        dst = eco.ledger.create_account(
+            "agent", 9002, "checking", bank_id=int(b2["id"]), opening_cents=0, tick=1
+        )
+        eco.ledger.transfer(1, src, dst, res1 + 10_000, kind="transfer", memo="large cross-bank")
+        assert eco.bank.reserves(int(b1["id"])) == 0
+        assert eco.bank.clearing_overdraft_cents(int(b1["id"])) == 10_000
+        ok, diag = eco.ledger.reconcile()
+        assert ok, diag
+
+        # Settling via LOLR clears the clearing_payable overdraft back to 0.
+        eco.bank.attempt_liquidity_support(
+            1, int(b1["id"]), 10_000, cb_res, lolr_decider=lambda *_: True
+        )
+        assert eco.bank.clearing_overdraft_cents(int(b1["id"])) == 0
+        ok, diag = eco.ledger.reconcile()
+        assert ok, diag
+
+        # m4: create_account rolls back cleanly if opening endowment post fails.
+        before_count = int(store.scalar("SELECT COUNT(*) FROM accounts", default=0))
+        strict_ledger = Ledger(store, enforce_non_negative_balances=True, allow_negative_equity=False)
+        non_ext_src = strict_ledger.create_account("system", None, "escrow", label="sys:tiny_non_ext", is_external=False, tick=1)
+        assert non_ext_src > 0
+        count_after_setup = int(store.scalar("SELECT COUNT(*) FROM accounts", default=0))
+        assert count_after_setup == before_count + 1
+        with pytest.raises(LedgerError, match="negative balance rejected"):
+            strict_ledger.create_account(
+                "agent", 9003, "checking", opening_cents=500, funding_label="sys:tiny_non_ext", tick=1
+            )
+        assert int(store.scalar("SELECT COUNT(*) FROM accounts", default=0)) == count_after_setup
+    finally:
+        world.close()

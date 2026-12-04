@@ -452,8 +452,20 @@ class Lifecycle:
         if getattr(self, "urban", None):
             self.urban.founder_death(tick, agent_id)
 
+        use_estate_cases = bool(
+            self.engine_semantics_version >= 20
+            and getattr(self, "estate_cases", None) is not None
+            and getattr(self.estate_cases, "enabled", False)
+        )
+        use_cash_estates = bool(
+            self.engine_semantics_version == 19
+            and getattr(self, "cash_estates", None) is not None
+            and getattr(self.cash_estates, "enabled", False)
+        )
+        use_any_estates = use_estate_cases or use_cash_estates
+
         # 1) Settle debts via the creditor waterfall (dead agent's cash first).
-        loans = [] if self.engine_semantics_version >= 19 else self.store.query(
+        loans = [] if use_any_estates else self.store.query(
             "SELECT * FROM loans WHERE borrower_type='agent' AND borrower_id=? AND status='active'",
             (agent_id,))
         for loan in loans:
@@ -476,18 +488,18 @@ class Lifecycle:
 
         heir_id = self._find_heir(agent_id)
         cash_filter = " AND kind IN ('checking','savings','fx')" if self.engine_semantics_version >= 18 else ""
-        if 18 <= self.engine_semantics_version < 20:
+        if self.engine_semantics_version >= 18 and not use_estate_cases:
             self.earned_wages.inherit(tick, agent_id, heir_id)
-        if self.engine_semantics_version == 19:
+        if use_cash_estates:
             self.cash_estates.settle(tick, agent_id, heir_id)
         estate_id = None
-        if self.engine_semantics_version >= 20:
+        if use_estate_cases:
             estate_id = self.estate_cases.open(tick, agent_id)
             beneficiaries = self.store.query("SELECT agent_id FROM estate_beneficiaries WHERE estate_id=? ORDER BY id", (estate_id,))
             heir_id = beneficiaries[0]["agent_id"] if len(beneficiaries) == 1 else None
 
-        # 2) Legacy cash transfer; Semantics 19 records this inside the waterfall.
-        cash_accounts = [] if self.engine_semantics_version >= 19 else self.store.query(
+        # 2) Legacy cash transfer; active estate packs record this inside their waterfall.
+        cash_accounts = [] if use_any_estates else self.store.query(
                 "SELECT id, balance_cents, bank_id, currency_code FROM accounts "
                 "WHERE owner_type='agent' AND owner_id=? AND balance_cents>0" + cash_filter, (agent_id,))
         for acct in cash_accounts:
@@ -510,7 +522,7 @@ class Lifecycle:
                                  memo="escheat to government")
 
         # 3) Transfer share holdings to heir (or wind down sole-proprietor firms).
-        if self.engine_semantics_version < 20:
+        if not use_estate_cases:
             self._transfer_shares_on_death(tick, agent_id, heir_id)
 
         # 4) Terminate employment; clear roles.
@@ -527,11 +539,12 @@ class Lifecycle:
             "agent_id": agent_id, "name": agent["name"], "cause": cause,
             "occupation": agent["occupation"], "heir_id": heir_id,
             **({"residence": "outside", "outside_life_policy": OUTSIDE_LIFE_POLICY} if not local else {}),
-            **({"estate_id": estate_id} if self.engine_semantics_version >= 20 else {})}, phase="NIGHT_CLOSE",
+            **({"estate_id": estate_id} if use_estate_cases else {})}, phase="NIGHT_CLOSE",
             subject_type="agent", subject_id=agent_id, importance=4.0)
         if self.engine_semantics_version >= 20:
             self.business_control.on_death(tick, agent_id, death_event_id)
-            self.project_rights.refresh(tick)
+            if use_estate_cases:
+                self.project_rights.refresh(tick)
         if (self.p["population_mode"] == "stable"
                 and local
                 and (self.engine_semantics_version < 15 or int(agent["age"]) >= 18)):

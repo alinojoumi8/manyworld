@@ -62,7 +62,7 @@ def wire_core_institutions(
     enforce_non_negative = bool(
         ledger_cfg.get("enforce_non_negative_balances", is_kernel_v2(config))
     )
-    allow_negative_equity = bool(ledger_cfg.get("allow_negative_equity", False))
+    allow_negative_equity = bool(ledger_cfg.get("allow_negative_equity", True))
 
     economy.business_control = BusinessControl(economy)
     economy.ledger = Ledger(

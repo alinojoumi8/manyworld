@@ -324,3 +324,127 @@ def test_pack_registry_rejects_duplicate_missing_dep_and_cycle():
     reg.register(PackB())
     with pytest.raises(PackRegistrationError, match="cyclic"):
         reg.ordered_packs()
+
+
+def test_kernel_v2_disabled_estates_handles_agent_death_and_builtin_projections(tmp_path):
+    """C1 + M1: death settlement works with estates disabled and every built-in projection succeeds."""
+    from pathlib import Path
+    from world.bootstrap import load_config
+    from world.loop import World
+
+    base_cfg_path = Path(__file__).resolve().parents[1] / "runs" / "base.yaml"
+    cfg = load_config(base_cfg_path)
+    cfg["kernel_version"] = 2
+    cfg["engine_semantics_version"] = 20
+    cfg["population"]["initial_agents"] = 18
+    cfg["population"]["initial_firms"] = 3
+    cfg["llm"]["provider"] = "scripted"
+    cfg["packs"] = {"estates": {"enabled": False}}
+
+    store = Store(str(tmp_path / "v2-no-estates.db"))
+    store.init_run_meta("v2-no-estates", 42, cfg)
+    world = World(store, cfg)
+    try:
+        world.initialize()
+        asyncio.run(world.step())
+        assert world.economy.packs.is_enabled("estates") is False
+        assert world.economy.cash_estates.enabled is False
+        assert world.economy.estate_cases.enabled is False
+
+        # Every built-in pack projection executes without SQLite errors.
+        for name in world.economy.packs.list_projections():
+            proj = world.economy.packs.build_projection(name, world.economy)
+            assert isinstance(proj, dict), name
+
+        # Triggering death with estates disabled settles via the simple waterfall cleanly.
+        victim = store.query_one(
+            "SELECT id FROM agents WHERE alive=1 AND (role IS NULL OR role='') ORDER BY id LIMIT 1"
+        )
+        assert victim is not None
+        world.economy.lifecycle.settle_death(2, int(victim["id"]), cause="natural")
+        assert store.scalar("SELECT alive FROM agents WHERE id=?", (int(victim["id"]),)) == 0
+        assert store.scalar("SELECT COUNT(*) FROM estate_cases", default=0) == 0
+        assert store.scalar("SELECT COUNT(*) FROM cash_estates", default=0) == 0
+        ok, diag = world.economy.ledger.reconcile()
+        assert ok, diag
+    finally:
+        world.close()
+
+    # Also verify estates_summary with estates explicitly enabled.
+    cfg_on = load_config(base_cfg_path)
+    cfg_on["kernel_version"] = 2
+    cfg_on["engine_semantics_version"] = 20
+    cfg_on["population"]["initial_agents"] = 18
+    cfg_on["population"]["initial_firms"] = 3
+    cfg_on["llm"]["provider"] = "scripted"
+    cfg_on["packs"] = {"estates": {"enabled": True}}
+    store_on = Store(str(tmp_path / "v2-estates-on.db"))
+    store_on.init_run_meta("v2-estates-on", 42, cfg_on)
+    world_on = World(store_on, cfg_on)
+    try:
+        world_on.initialize()
+        for name in world_on.economy.packs.list_projections():
+            proj = world_on.economy.packs.build_projection(name, world_on.economy)
+            assert isinstance(proj, dict), name
+        victim = store_on.query_one(
+            "SELECT id FROM agents WHERE alive=1 AND (role IS NULL OR role='') ORDER BY id LIMIT 1"
+        )
+        world_on.economy.lifecycle.settle_death(1, int(victim["id"]), cause="natural")
+        summary = world_on.economy.packs.build_projection("estates_summary", world_on.economy)
+        assert summary["enabled"] is True
+        assert summary["cases"] == 1
+        ok, diag = world_on.economy.ledger.reconcile()
+        assert ok, diag
+    finally:
+        world_on.close()
+
+
+def test_pack_single_line_multi_sql_and_registration_guards():
+    """M2 + m3: single-line multi-SQL splits cleanly; core action overrides and late registration fail."""
+    class OneLineSqlPack(BaseDomainPack):
+        name = "one_line_sql"
+        version = "1.0.0"
+
+        def migrations(self):
+            return (
+                PackMigration(
+                    version="001",
+                    sql=(
+                        "CREATE TABLE p2_a (id INTEGER PRIMARY KEY, note TEXT DEFAULT 'a;b'); "
+                        "CREATE TABLE p2_b (id INTEGER PRIMARY KEY);"
+                    ),
+                ),
+            )
+
+    class CoreCollisionPack(BaseDomainPack):
+        name = "core_collision"
+        version = "1.0.0"
+
+        def actions(self):
+            return (
+                PackActionSpec(
+                    action_type="transfer",
+                    handler=lambda eco, tick, actor_id, action, phase: {"ok": True},
+                ),
+            )
+
+    store = Store(":memory:")
+    try:
+        reg = PackRegistry({}, 20)
+        reg.register(OneLineSqlPack())
+        applied = reg.apply_migrations(store)
+        assert applied == [("one_line_sql", "001")]
+        assert store.query_one("SELECT 1 FROM sqlite_master WHERE name='p2_a'") is not None
+        assert store.query_one("SELECT 1 FROM sqlite_master WHERE name='p2_b'") is not None
+
+        eco = Economy(store, {"engine_semantics_version": 20, "seed": 1}, random.Random(1), random.Random(2))
+        reg.wire_all(eco)
+        with pytest.raises(PackRegistrationError, match="after wire_all"):
+            reg.register(CoreCollisionPack())
+
+        bad_reg = PackRegistry({}, 20)
+        bad_reg.register(CoreCollisionPack())
+        with pytest.raises(PackRegistrationError, match="core action type"):
+            bad_reg.wire_all(eco)
+    finally:
+        store.close()

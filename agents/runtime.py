@@ -1920,7 +1920,6 @@ class AgentRuntime:
                 "WHERE tick=? AND kind='summary') ORDER BY agent_id", (tick, tick))
         rollup_every = max(1, int(
             self.config.get("cognition", {}).get("memory_rollup_every", 7)))
-        eligible = None
         # Semantics-v5 uses deterministic daily compression for everyone and a
         # model-capable weekly reflection for the core below. Older semantics
         # retain their daily model path unchanged.
@@ -1979,8 +1978,6 @@ class AgentRuntime:
                     "SELECT DISTINCT agent_id,NULL AS population_tier FROM memories "
                     "WHERE kind='summary' AND demoted=0 AND tick BETWEEN ? AND ? "
                     "ORDER BY agent_id", (rollup_start, tick))
-            if eligible is not None:
-                weekly_rows = [row for row in weekly_rows if eligible[int(row['agent_id'])]]
             if int(self.config.get("engine_semantics_version", 1)) >= 15:
                 minors = {int(row["id"]) for row in self.store.query("SELECT id FROM agents WHERE age<18")}
                 weekly_rows = [dict(row, population_tier="periphery") if int(row["agent_id"]) in minors else row

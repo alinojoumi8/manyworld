@@ -265,3 +265,144 @@ def test_utility_periphery_policy_heterogeneity_and_determinism():
     assert "move_deposits" in cautious_types
     assert "move_deposits" not in bold_types
     assert "buy_goods" in bold_types
+
+
+def test_open_run_strict_replay_overrides_source_fuzzy_flag(tmp_path):
+    """M4: opening replay without --allow-fuzzy-replay forces strict mode even if source stored True."""
+    from pathlib import Path
+    from world.bootstrap import load_config, open_run
+
+    cfg = load_config(Path(__file__).resolve().parents[1] / "runs" / "base.yaml")
+    cfg["population"]["initial_agents"] = 12
+    cfg["population"]["initial_firms"] = 2
+    cfg["llm"]["provider"] = "scripted"
+    cfg["llm"]["allow_compatibility_fallback"] = True
+    src_store, src_world, src_id = open_run(cfg, None, None, data_dir=tmp_path)
+    try:
+        asyncio.run(src_world.step())
+    finally:
+        src_world.close()
+
+    rep_store, rep_world, _ = open_run(
+        {"llm": {}}, None, src_id, data_dir=tmp_path, allow_compatibility_fallback=False
+    )
+    try:
+        assert rep_world.gateway.allow_compatibility_fallback is False
+    finally:
+        rep_world.close()
+
+
+def test_governor_zero_cost_reserve_and_repair_followup_budget_cap(tmp_path):
+    """M3 + m5: zero-cost reserve honors bucket policy, repair cannot overshoot cap, no double-count."""
+    from llm.adapters import Adapter, AdapterResult
+    from llm.budget import Governor
+    from llm.gateway import Gateway
+
+    store = Store(str(tmp_path / "gov-cap.db"))
+    try:
+        gov = Governor(store, {"cap_usd": 1.0, "helper_reserve_usd": 0.0})
+        assert gov.can_spend(0.0, "hermes_selection") is False
+        with pytest.raises(BudgetExceeded):
+            gov.reserve_cost(0.0, "hermes_selection")
+
+        # Out-of-order _record_cost_locked after SQLite sweep must not double-count.
+        c1 = store.insert(
+            "llm_calls", tick=1, agent_id=1, role="citizen", provider="mock", model="m",
+            purpose="decision", cache_key="k1", request_json="{}", response_json="{}",
+            in_tokens=1, out_tokens=1, cached=0, cost_usd=0.25, latency_ms=1, created_at="now",
+        )
+        assert abs(gov.total_spend() - 0.25) < 1e-9
+        gov.record_cost(c1, 0.25, "decision")
+        assert abs(gov.total_spend() - 0.25) < 1e-9
+
+        # Repair follow-up must raise BudgetExceeded instead of overshooting world_budget.
+        class BadJsonAdapter(Adapter):
+            def __init__(self):
+                self.calls = 0
+
+            async def complete(self, model, messages, *, max_tokens, temperature, cache_key=None, **kwargs):
+                self.calls += 1
+                return AdapterResult(text="not json at all", in_tokens=10_000, out_tokens=10_000)
+
+        cfg = {
+            "engine_semantics_version": 20,
+            "budget": {
+                "cap_usd": 0.03,
+                "oracle_reserve_usd": 0.0,
+                "report_reserve_usd": 0.0,
+                "helper_reserve_usd": 0.0,
+            },
+            "llm": {
+                "default_route": {"provider": "scripted", "model": "cheap-m"},
+                "pricing": {"cheap-m": {"in": 1.0, "out": 1.0, "cache": 0.0}},
+            },
+        }
+        store2 = Store(str(tmp_path / "gov-repair.db"))
+        try:
+            gw = Gateway(store2, cfg)
+            adapter = BadJsonAdapter()
+            gw.adapters["badjson"] = adapter
+            gw.default_route = {"provider": "badjson", "model": "cheap-m"}
+            req = LLMRequest(
+                role="citizen", purpose="decision", system="sys", user="usr",
+                agent_id=1, tick=1, max_tokens=100,
+            )
+            with pytest.raises(BudgetExceeded):
+                asyncio.run(gw.complete(req, schema_hint='{"actions": []}'))
+            assert adapter.calls == 1
+            assert gw.governor.world_spend() <= 0.03 + 1e-9
+            assert gw.governor.reserved_spend() == 0.0
+        finally:
+            store2.close()
+    finally:
+        store.close()
+
+
+def test_utility_citizen_decision_handles_list_skills_none_traits_zero_cash_sell_and_ipo():
+    """M5: list skills, None traits, zero-cash shareholder sells, and IPO bids work cleanly."""
+    # None traits must not crash.
+    p_none = calibrate_utility_params(
+        {"risk_tolerance": None, "age": None, "dependents": None},
+        {},
+        {"run_threshold": None, "skills": None},
+    )
+    assert 0.05 <= p_none.risk_tolerance <= 0.95
+
+    # Real CognitionEconomy skills list affects career_ambition.
+    p_no_skills = calibrate_utility_params({"risk_tolerance": 0.5, "age": 30}, {}, {"skills": []})
+    p_skilled = calibrate_utility_params(
+        {"risk_tolerance": 0.5, "age": 30},
+        {},
+        {"skills": [{"skill_key": "coding", "level": 5}, {"skill_key": "finance", "level": 5}]},
+    )
+    assert p_skilled.career_ambition > p_no_skills.career_ambition
+
+    # Zero-cash shareholder can still sell shares when bearish.
+    sell_ctx = {
+        "tick": 5,
+        "rng_seed": 77,
+        "periphery_policy_mode": "utility_v2",
+        "portfolio_day": True,
+        "agent": {"id": 3, "age": 40, "dependents": 0, "risk_tolerance": 0.3, "health": "healthy"},
+        "banks": [{"id": 1, "status": "open", "confidence_signal": "stable"}],
+        "beliefs": {"trust:bank:1": 0.7, "sentiment": -0.8},
+        "heard": [],
+        "news": [],
+        "prices": [],
+        "listed_firms": [{"firm_id": 10, "last_price": 5_000}],
+        "state": {"checking_balance": 0, "savings_balance": 0, "bank_id": 1, "employed": True, "shares": {"10": 4}},
+    }
+    sell_dec = utility_citizen_decision(sell_ctx)
+    sell_orders = [a for a in sell_dec["actions"] if a["type"] == "place_order" and a["side"] == "sell"]
+    assert len(sell_orders) == 1
+
+    # Cash-rich citizen submits IPO bids when affordable offerings exist.
+    ipo_ctx = {
+        **sell_ctx,
+        "beliefs": {"trust:bank:1": 0.7, "sentiment": 0.4},
+        "ipo_offerings": [{"offering_id": 2, "reserve_price": 1_000}],
+        "listed_firms": [],
+        "state": {"checking_balance": 50_000, "savings_balance": 0, "bank_id": 1, "employed": True, "shares": {}},
+    }
+    ipo_dec = utility_citizen_decision(ipo_ctx)
+    assert any(a["type"] == "place_ipo_bid" for a in ipo_dec["actions"])

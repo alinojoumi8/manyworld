@@ -287,15 +287,26 @@ def calibrate_utility_params(
     context: dict,
 ) -> UtilityParams:
     """Deterministically calibrate ``UtilityParams`` from agent SCF traits."""
-    raw_risk = float(agent.get("risk_tolerance", 0.5))
+    risk_val = agent.get("risk_tolerance")
+    raw_risk = 0.5 if risk_val is None else float(risk_val)
     risk = max(0.05, min(0.95, raw_risk))
-    age = max(18, min(90, int(agent.get("age", 35))))
-    dependents = max(0, min(6, int(agent.get("dependents", 0))))
-    skills = context.get("skills") or {}
-    skill_score = (
-        min(1.0, sum(float(v.get("level", 0) if isinstance(v, dict) else 0) for v in skills.values()) / 10.0)
-        if isinstance(skills, dict)
-        else 0.0
+    age_val = agent.get("age")
+    age = max(18, min(90, 35 if age_val is None else int(age_val)))
+    dep_val = agent.get("dependents")
+    dependents = max(0, min(6, 0 if dep_val is None else int(dep_val)))
+    skills = context.get("skills")
+    if isinstance(skills, dict):
+        skill_items = skills.values()
+    elif isinstance(skills, (list, tuple)):
+        skill_items = skills
+    else:
+        skill_items = ()
+    skill_score = min(
+        1.0,
+        sum(
+            float((v.get("level") or 0) if isinstance(v, dict) else 0)
+            for v in skill_items
+        ) / 10.0,
     )
     # Cautious, older, or dependent-heavy households keep larger precautionary buffers.
     liquidity_buffer_ratio = round(
@@ -319,7 +330,8 @@ def calibrate_utility_params(
         4,
     )
     # Heterogeneous run threshold around context baseline: cautious agents run earlier.
-    base_run = float(context.get("run_threshold", 0.35))
+    run_val = context.get("run_threshold")
+    base_run = 0.35 if run_val is None else float(run_val)
     bank_run_threshold = round(
         max(0.20, min(0.58, base_run + 0.16 * (0.5 - risk) + 0.06 * (liquidity_buffer_ratio - 0.30))),
         4,
@@ -384,9 +396,13 @@ def utility_citizen_decision(
     belief_updates: list[dict] = []
     reasons: list[str] = []
 
-    health = agent.get("health", "healthy")
-    cash = int(state.get("checking_balance", 0))
-    savings = max(0, int(context.get("savings_balance", state.get("savings_balance", 0))))
+    health = agent.get("health") or "healthy"
+    cash_val = state.get("checking_balance")
+    cash = 0 if cash_val is None else int(cash_val)
+    raw_sav = context.get("savings_balance")
+    if raw_sav is None:
+        raw_sav = state.get("savings_balance")
+    savings = max(0, 0 if raw_sav is None else int(raw_sav))
 
     confidence_targets = {
         "failed": 0.05,
@@ -573,9 +589,25 @@ def utility_citizen_decision(
                 reasons.append("applying for work")
 
     if context.get("portfolio_day") and health == "healthy" and not ran:
-        listed = context.get("listed_firms", [])
         investable = max(0, int(discretionary_cash * (0.15 + 0.35 * params.risk_tolerance)))
-        if listed and investable > 0:
+        offerings = context.get("ipo_offerings", [])
+        affordable_offerings = [
+            offering for offering in offerings
+            if investable >= int(offering.get("reserve_price") or 0) > 0
+        ]
+        if affordable_offerings:
+            offering = rng.choice(affordable_offerings)
+            reserve = int(offering["reserve_price"])
+            qty = max(1, min(5, investable // max(1, reserve * 4)))
+            actions.append({
+                "type": "place_ipo_bid",
+                "offering_id": offering["offering_id"],
+                "qty": qty,
+                "max_price": reserve,
+            })
+            reasons.append("submitting a utility-sized IPO bid")
+        listed = context.get("listed_firms", [])
+        if listed:
             pick = rng.choice(listed)
             last_price = pick.get("last_price")
             fundamental_price = max(
@@ -584,7 +616,7 @@ def utility_citizen_decision(
                 int(pick.get("goods_price") or 0),
             )
             price = int(last_price or fundamental_price)
-            held = int(state.get("shares", {}).get(str(pick["firm_id"]), 0))
+            held = int((state.get("shares") or {}).get(str(pick["firm_id"]), 0))
             opinion_bps = max(
                 -500,
                 min(

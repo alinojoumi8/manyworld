@@ -409,10 +409,11 @@ class ContextBuilder:
         if (self.config.get("llm", {}).get("decision_policy") or {}).get("version") == POLICY_VERSION_V4:
             from .domain_observations import enrich_decision_context
             enrich_decision_context(self, agent_row, tick, ctx)
-        if getattr(self.e, "kernel_v2", False) or (
-            isinstance(self.config.get("behavior"), dict)
-            and self.config["behavior"].get("periphery_policy_mode") == "utility_v2"
-        ):
+        behavior_cfg = self.config.get("behavior") if isinstance(self.config.get("behavior"), dict) else {}
+        policy_mode = behavior_cfg.get("periphery_policy_mode")
+        if policy_mode is None and getattr(self.e, "kernel_v2", False):
+            policy_mode = "utility_v2"
+        if policy_mode == "utility_v2":
             ctx["periphery_policy_mode"] = "utility_v2"
         if getattr(self.e, "packs", None) is not None:
             self.e.packs.collect_context_slices(self.e, agent_row, tick, ctx)

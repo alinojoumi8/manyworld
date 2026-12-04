@@ -22,16 +22,83 @@ from .protocol import (
 def _split_sql_statements(sql: str) -> list[str]:
     """Split a multi-statement SQL script without using executescript's implicit COMMIT."""
     statements: list[str] = []
-    buffer: list[str] = []
-    for line in sql.splitlines(keepends=True):
-        buffer.append(line)
-        candidate = "".join(buffer)
-        if sqlite3.complete_statement(candidate):
-            stripped = candidate.strip()
-            if stripped:
-                statements.append(stripped)
-            buffer.clear()
-    remainder = "".join(buffer).strip()
+    buf: list[str] = []
+    i = 0
+    n = len(sql)
+    in_single = False
+    in_double = False
+    in_line_comment = False
+    in_block_comment = False
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            buf.append(ch)
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment:
+            buf.append(ch)
+            if ch == "*" and nxt == "/":
+                buf.append(nxt)
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'" and nxt == "'":
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == '"' and nxt == '"':
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            buf.append(ch)
+            buf.append(nxt)
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            buf.append(ch)
+            buf.append(nxt)
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        buf.append(ch)
+        if ch == ";":
+            candidate = "".join(buf)
+            if sqlite3.complete_statement(candidate):
+                stripped = candidate.strip()
+                if stripped:
+                    statements.append(stripped)
+                buf.clear()
+        i += 1
+    remainder = "".join(buf).strip()
     if remainder:
         statements.append(remainder)
     return statements
@@ -56,6 +123,8 @@ class PackRegistry:
 
     def register(self, pack: DomainPack) -> None:
         """Register one pack prior to wiring."""
+        if self._wired:
+            raise PackRegistrationError("cannot register domain packs after wire_all()")
         name = str(getattr(pack, "name", "") or "").strip()
         if not name:
             raise PackRegistrationError("DomainPack must declare a non-empty name")
@@ -134,7 +203,7 @@ class PackRegistry:
         if not any(migs for _, migs in pending_packs):
             return []
 
-        store.conn.execute(
+        store.execute(
             "CREATE TABLE IF NOT EXISTS pack_migrations ("
             "pack_name TEXT NOT NULL, "
             "version TEXT NOT NULL, "
@@ -155,8 +224,8 @@ class PackRegistry:
                     continue
                 with store.savepoint(f"pack_mig_{pack.name}_{mig.version}"):
                     for stmt in _split_sql_statements(mig.sql):
-                        store.conn.execute(stmt)
-                    store.conn.execute(
+                        store.execute(stmt)
+                    store.execute(
                         "INSERT INTO pack_migrations (pack_name, version, description, applied_at) "
                         "VALUES (?, ?, ?, ?)",
                         (pack.name, str(mig.version), str(mig.description or ""), now),
@@ -171,6 +240,8 @@ class PackRegistry:
         """Wire every registered pack and index active actions & projections."""
         if self._wired:
             return
+        from ..actions import VALID_TYPES
+
         self._actions.clear()
         self._projections.clear()
         for pack in self.ordered_packs():
@@ -180,6 +251,10 @@ class PackRegistry:
                 continue
             for spec in pack.actions():
                 atype = str(spec.action_type)
+                if atype in VALID_TYPES:
+                    raise PackRegistrationError(
+                        f"pack {pack.name!r} cannot override core action type {atype!r}"
+                    )
                 if atype in self._actions:
                     owner = self._actions[atype][0]
                     raise PackRegistrationError(
@@ -215,9 +290,11 @@ class PackRegistry:
         spec = self.action_spec(atype)
         if spec is None:
             return {"ok": False, "reason": f"unknown pack action type: {atype}"}
-        payload = action
+        payload = dict(action)
         if spec.validator is not None:
-            payload = spec.validator(dict(action))
+            raw_payload = {k: v for k, v in action.items() if k != "type"}
+            validated = spec.validator(raw_payload)
+            payload = {**validated, "type": atype}
         return spec.handler(economy, tick, actor_id, payload, phase)
 
     def run_phase_hook(self, hook_name: str, economy: Any, *args: Any) -> None:

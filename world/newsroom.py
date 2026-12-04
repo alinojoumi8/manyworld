@@ -652,11 +652,8 @@ class Conversations:
     async def evening(self, tick: int,
                       pairs: Optional[list[tuple[int, int]]] = None) -> int:
         pairs = self.plan_pairs(tick) if pairs is None else pairs
-        eligible = None
         count = 0
         for topic_slot, (a, b) in enumerate(pairs):
-            if eligible is not None and not (eligible[a] and eligible[b]):
-                continue
             await self._converse(tick, a, b, topic_slot=topic_slot)
             count += 1
         return count

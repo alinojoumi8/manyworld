@@ -36,7 +36,7 @@ class LaborFirmsPack(BaseDomainPack):
             store.scalar("SELECT COUNT(*) FROM jobs WHERE status='open'", default=0)
         )
         employed = int(
-            store.scalar("SELECT COUNT(*) FROM employment WHERE status='active'", default=0)
+            store.scalar("SELECT COUNT(*) FROM employments WHERE status='active'", default=0)
         )
         return {
             "tick": store.tick if tick is None else int(tick),

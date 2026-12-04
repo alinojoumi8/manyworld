@@ -825,15 +825,10 @@ class City:
             ") ranked WHERE rn=1 ORDER BY agent_id,slot"
         )
         parameters = (int(tick), int(tick), int(tick))
-        local = None
         self.store.execute("DELETE FROM effective_presence WHERE tick=?", (int(tick),))
         insert = ("INSERT INTO effective_presence "
                   "(tick,slot,agent_id,place_id,lease_id,priority,source_type) ")
-        if local is None:
-            self.store.execute(insert + selection, parameters)
-        else:
-            for row in local:
-                self.store.execute(insert + "VALUES (?,?,?,?,?,?,?)", row)
+        self.store.execute(insert + selection, parameters)
 
     # -- nightly reconciliation -------------------------------------------
     def run_nightly(self, tick: int) -> None:

@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Callable, Optional
 
+from engine.semantics import semantics_version
 from engine.store import ReadOnlyReplaySnapshot, load_json, open_read_only_connection
 from engine.storage_policy import StoragePolicy
 from .adapters import Adapter, AdapterHTTPError, AdapterResult, AdapterTimeoutError, build_adapters
@@ -683,25 +684,27 @@ class Gateway:
                     break
             return None
 
-        reservation = 0.0
+        typed_reservation: Optional[BudgetReservation] = None
         already_recorded = self.store.query_one("SELECT id FROM llm_calls WHERE cache_key=? LIMIT 1",
             (self._cache_key(typed, target.provider, target.model),))
         if not self.replay and already_recorded is None:
             reservation = self._estimate_cost(typed, self.pricing.get(target.model, {}))
             reservation *= max(1, self.provider_retries + 1)
-            if not self.governor.can_spend(reservation + self._typed_reserved_usd, req.purpose):
-                raise BudgetExceeded("typed request would exceed the shared in-flight allowance")
-            self._typed_reserved_usd += reservation
+            if reservation > 0.0 or req.purpose in ADVISORY_SELECTION_PURPOSES:
+                typed_reservation = self.governor.reserve_cost(reservation, req.purpose)
         try:
-            return await self.complete(typed, parsed_validator=validate)
+            return await self.complete(
+                typed, parsed_validator=validate, _budget_reservation=typed_reservation
+            )
         finally:
-            self._typed_reserved_usd = max(0.0, self._typed_reserved_usd - reservation)
+            self.governor.release_reservation(typed_reservation)
 
     # ── main entry ───────────────────────────────────────────────────────────
     async def complete(
             self, req: LLMRequest, *, schema_hint: str = "",
             parsed_transform: Optional[Callable[[Any], Any]] = None,
             parsed_validator: Optional[Callable[[Any], Optional[str]]] = None,
+            _budget_reservation: Optional[BudgetReservation] = None,
             ) -> LLMResponse:
         plan = self.route_plan(req)
         selected_target = plan.targets[0]
@@ -737,7 +740,8 @@ class Gateway:
                 cache_key, req, schema_hint, parsed_transform, parsed_validator,
                 alternate_keys=tuple(
                     self._cache_key(req, target.provider, target.model)
-                    for target in plan.targets[1:]))
+                    for target in plan.targets[1:]),
+                allowed_models=tuple(target.model for target in plan.targets))
             if replayed is not None:
                 response, source_row = replayed
                 response.call_id = self._log_replay_call(req, cache_key, source_row)
@@ -803,10 +807,14 @@ class Gateway:
                 req, self.pricing.get(
                     target.model, {"in": 0, "out": 0, "cache": 0}))
             for target in plan.targets)
-        budget_reservation: Optional[BudgetReservation] = None
-        if est_cost > 0:
+        budget_reservations: list[BudgetReservation] = []
+        if _budget_reservation is not None:
+            budget_reservations.append(_budget_reservation)
+        elif est_cost > 0 or req.purpose in ADVISORY_SELECTION_PURPOSES:
             try:
-                budget_reservation = self.governor.reserve_cost(est_cost, req.purpose)
+                initial_res = self.governor.reserve_cost(est_cost, req.purpose)
+                if initial_res is not None:
+                    budget_reservations.append(initial_res)
             except BudgetExceeded:
                 operational_log(logger, logging.WARNING, "llm.budget.rejected",
                                 run_id=self.run_id, model=model, purpose=req.purpose,
@@ -815,6 +823,28 @@ class Gateway:
                                 reserved_usd=self.governor.reserved_spend(),
                                 cap_usd=self.governor.cap_usd)
                 raise
+
+        def reserve_followup(
+            spent_so_far: float,
+            next_req: LLMRequest,
+            next_pricing: dict,
+            *,
+            min_next_est: float = 0.0,
+        ) -> None:
+            next_est = max(
+                self._estimate_cost(next_req, next_pricing) / 2.0,
+                max(0.0, float(min_next_est)),
+            )
+            if next_est <= 0.0:
+                return
+            currently_reserved = sum(
+                res.amount_usd for res in budget_reservations if not res.settled
+            )
+            extra_needed = (float(spent_so_far) + next_est) - currently_reserved
+            if extra_needed > 1e-12:
+                extra = self.governor.reserve_cost(extra_needed, req.purpose)
+                if extra is not None:
+                    budget_reservations.append(extra)
 
         started = datetime.now(timezone.utc)
         try:
@@ -926,10 +956,15 @@ class Gateway:
                         (datetime.now(timezone.utc) - started).total_seconds() * 1000)
                     partial_call_id = self._log_call(
                         req, provider, model, cache_key, partial, cost_p, cached_p,
-                        partial_latency_ms, reservation=budget_reservation)
+                        partial_latency_ms, reservations=budget_reservations)
                     self._link_attempts(partial_call_id, attempt_ids)
 
                 try:
+                    _, initial_cost = self._price(
+                        model, initial_result.in_tokens, initial_result.out_tokens,
+                        initial_result.cached_in_tokens, pricing)
+                    reserve_followup(
+                        initial_cost, repair, pricing, min_next_est=initial_cost)
                     if plan.tiered:
                         (repaired_result, repair_attempts, _repair_target,
                          repair_attempt_ids) = await self._call_route_plan(
@@ -1004,6 +1039,9 @@ class Gateway:
                     fallback_model=fallback_target.model, role=req.role,
                     purpose=req.purpose, agent_id=req.agent_id, tick=req.tick)
                 try:
+                    fallback_pricing = self.pricing.get(
+                        fallback_target.model, {"in": 0, "out": 0, "cache": 0})
+                    reserve_followup(failed_cost, req, fallback_pricing)
                     (fallback_result, fallback_attempts, selected_target,
                      fallback_attempt_ids) = await self._call_route_plan(
                         plan, req, req.messages(), self._sampling_temperature("primary", req.temperature),
@@ -1025,7 +1063,7 @@ class Gateway:
                         req, failed_provider, failed_model,
                         self._cache_key(req, failed_provider, failed_model),
                         failed_result, failed_cost, failed_cached, latency_ms,
-                        reservation=budget_reservation)
+                        reservations=budget_reservations)
                     self._link_attempts(call_id, attempt_ids)
                     if isinstance(exc, BudgetExceeded):
                         raise
@@ -1079,6 +1117,16 @@ class Gateway:
                         context=req.context, agent_id=req.agent_id, tick=req.tick,
                         max_tokens=req.max_tokens, temperature=0.2)
                     try:
+                        _, fallback_initial_cost = self._price(
+                            model, fallback_initial.in_tokens,
+                            fallback_initial.out_tokens,
+                            fallback_initial.cached_in_tokens, pricing)
+                        reserve_followup(
+                            failed_cost + fallback_initial_cost,
+                            fallback_repair,
+                            pricing,
+                            min_next_est=fallback_initial_cost,
+                        )
                         (repaired_fallback, repair_attempts, _repair_target,
                          repair_attempt_ids) = await self._call_route_plan(
                             plan, fallback_repair, fallback_repair.messages(), self._sampling_temperature("repair", 0.2),
@@ -1141,7 +1189,7 @@ class Gateway:
                             req, provider, model, cache_key, combined,
                             round(failed_cost + fallback_cost, 8),
                             failed_cached or fallback_cached, latency_ms,
-                            reservation=budget_reservation)
+                            reservations=budget_reservations)
                         self._link_attempts(call_id, attempt_ids)
                         if isinstance(exc, BudgetExceeded):
                             raise
@@ -1239,7 +1287,7 @@ class Gateway:
                         cost = cost_override
                     call_id = self._log_call(
                         req, provider, model, cache_key, result, cost, cached, latency_ms,
-                        reservation=budget_reservation)
+                        reservations=budget_reservations)
                     self._link_attempts(call_id, attempt_ids)
                     failure = finalize_provider_failure(
                         self.store, self.run_id, req,
@@ -1265,7 +1313,7 @@ class Gateway:
                 cost = cost_override
             call_id = self._log_call(
                 req, provider, model, cache_key, result, cost, cached, latency_ms,
-                reservation=budget_reservation)
+                reservations=budget_reservations)
             self._link_attempts(call_id, attempt_ids)
             if parsed_transform is not None:
                 parsed = parsed_transform(parsed)
@@ -1281,7 +1329,8 @@ class Gateway:
                                in_tokens=result.in_tokens, out_tokens=result.out_tokens,
                                cost_usd=cost, cached=cached, ok=ok, call_id=call_id)
         finally:
-            self.governor.release_reservation(budget_reservation)
+            for res in budget_reservations:
+                self.governor.release_reservation(res)
 
     async def _call_route_plan(
             self, plan: RoutePlan, req: LLMRequest, messages: list[dict],
@@ -1903,7 +1952,7 @@ class Gateway:
         if self.config.get("llm", {}).get("research_sampling") is not None:
             identity["research_sampling"] = self.config["llm"]["research_sampling"]
             identity["research_provider"] = provider
-        if int(self.config.get("engine_semantics_version", 2)) >= 16:
+        if semantics_version(self.config, default=2) >= 16:
             # Scripted contexts can have the same rendered text but distinct
             # random calls (e.g. two outlets after their desk agents die).
             # Bind that seed so durable reuse cannot collapse their evidence.
@@ -1928,10 +1977,12 @@ class Gateway:
             self, cache_key: str, req: LLMRequest, schema_hint: str = "",
             parsed_transform: Optional[Callable[[Any], Any]] = None,
             parsed_validator: Optional[Callable[[Any], Optional[str]]] = None,
-            alternate_keys: tuple[str, ...] = ()):
+            alternate_keys: tuple[str, ...] = (),
+            allowed_models: tuple[str, ...] = ()):
         return lookup_recorded_call(
             self, cache_key, req, schema_hint,
-            parsed_transform, parsed_validator, alternate_keys)
+            parsed_transform, parsed_validator, alternate_keys,
+            allowed_models=allowed_models)
 
     def _durable_lookup(
             self, cache_key: str, schema_hint: str = "",
@@ -2033,7 +2084,8 @@ class Gateway:
 
     def _log_call(self, req: LLMRequest, provider: str, model: str, cache_key: str,
                   result, cost: float, cached: bool, latency_ms: int,
-                  *, reservation: Optional[BudgetReservation] = None) -> int:
+                  *, reservation: Optional[BudgetReservation] = None,
+                  reservations: list[BudgetReservation] | tuple[BudgetReservation, ...] = ()) -> int:
         level_before = self.governor.level() if cost > 0.0 else 0
         request_json = self._encode_request_json(req)
         safe_raw = (
@@ -2053,8 +2105,11 @@ class Gateway:
         tick_seen = self._tick_durable_keys.get(int(req.tick))
         if tick_seen is not None:
             tick_seen.add(cache_key)
-        if reservation is not None:
-            self.governor.settle_reservation(reservation, call_id, cost, req.purpose)
+        all_reservations = list(reservations)
+        if reservation is not None and reservation not in all_reservations:
+            all_reservations.append(reservation)
+        if all_reservations:
+            self.governor.settle_reservations(all_reservations, call_id, cost, req.purpose)
         else:
             self.governor.record_cost(call_id, cost, req.purpose)
         # End-of-run narration is an operational artifact: meter it against the

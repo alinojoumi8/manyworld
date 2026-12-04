@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from engine.actions import ActionExecutor
+from engine.semantics import semantics_version
 from engine.store import Store, load_json, open_read_only_connection
 from engine.local_participation import departed_after, is_local
 from .citizen_actions import action_spec, citizen_world_action_types
@@ -61,7 +62,7 @@ class ParticipantService:
         self.config = config
         self.local_currency_action_surfaces = bool(
             config.get("llm", {}).get("local_currency_action_surfaces", False))
-        self.engine_semantics_version = int(config.get("engine_semantics_version", 2))
+        self.engine_semantics_version = semantics_version(config, default=2)
         self.population = None
         self.enabled = bool(config.get("participant_mode", {}).get("enabled", False))
         if self.enabled and config.get("acceptance"):

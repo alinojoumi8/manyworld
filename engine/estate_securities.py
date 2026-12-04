@@ -49,6 +49,8 @@ class EstateSecurities(EstateAssetCustody):
 
 
     def operator_for(self, firm_id):
+        if not self.enabled:
+            return None
         for row in self.store.query("SELECT l.estate_id,SUM(l.qty-COALESCE((SELECT SUM(p.qty) "
                 "FROM estate_security_sale_lots p WHERE p.lot_id=l.id),0)-COALESCE((SELECT SUM(u.qty) "
                 "FROM estate_unlisted_sales u WHERE u.lot_id=l.id),0)) qty FROM estate_security_lots l "

@@ -131,7 +131,13 @@ class EstatesPack(BaseDomainPack):
         total = int(store.scalar("SELECT COUNT(*) FROM estate_cases", default=0))
         open_cases = int(
             store.scalar(
-                "SELECT COUNT(*) FROM estate_cases WHERE status NOT IN ('closed','settled')",
+                "SELECT COUNT(*) FROM estate_cases WHERE completed_event_id IS NULL",
+                default=0,
+            )
+        )
+        total_claims = int(
+            store.scalar(
+                "SELECT COALESCE(SUM(claim_count), 0) FROM estate_cases",
                 default=0,
             )
         )
@@ -140,6 +146,7 @@ class EstatesPack(BaseDomainPack):
             "tick": store.tick if tick is None else int(tick),
             "cases": total,
             "open_cases": open_cases,
+            "claims": total_claims,
         }
 
 

@@ -225,17 +225,19 @@ class Governor:
 
         Raises ``BudgetExceeded`` immediately if committed spend plus active
         in-flight reservations plus ``est_cost`` would breach the cap or bucket
-        reserve. Returns ``None`` for zero-cost calls.
+        reserve (including zero-cost calls when the bucket reserve is disabled
+        or already exhausted). Returns ``None`` when ``est_cost <= 0`` and
+        allowed.
         """
-        est = float(est_cost)
-        if est <= 0.0:
-            return None
+        est = max(0.0, float(est_cost))
         with self._lock:
             if not self._can_spend_locked(est, purpose):
                 raise BudgetExceeded(
                     f"call would breach cap (spend={self._total_spend_usd:.4f}, "
                     f"reserved={self._reserved_total_usd:.4f}, est={est:.4f}, cap={self.cap_usd})"
                 )
+            if est <= 0.0:
+                return None
             self._reservation_seq += 1
             token = BudgetReservation(
                 token_id=self._reservation_seq,
@@ -258,6 +260,26 @@ class Governor:
             if stored is not None:
                 self._recompute_reserved_locked()
 
+    def settle_reservations(
+        self,
+        reservations: list[BudgetReservation] | tuple[BudgetReservation, ...],
+        call_id: int,
+        actual_cost_usd: float,
+        purpose: str,
+    ) -> None:
+        """Atomically release one or more reservations and commit actual cost."""
+        with self._lock:
+            removed = False
+            for reservation in reservations:
+                if reservation is not None and not reservation.settled:
+                    stored = self._reservations.pop(reservation.token_id, None)
+                    reservation.settled = True
+                    if stored is not None:
+                        removed = True
+            if removed:
+                self._recompute_reserved_locked()
+            self._record_cost_locked(call_id, actual_cost_usd, purpose)
+
     def settle_reservation(
         self,
         reservation: Optional[BudgetReservation],
@@ -266,17 +288,22 @@ class Governor:
         purpose: str,
     ) -> None:
         """Atomically release a reservation and commit the actual call cost."""
-        with self._lock:
-            if reservation is not None and not reservation.settled:
-                stored = self._reservations.pop(reservation.token_id, None)
-                reservation.settled = True
-                if stored is not None:
-                    self._recompute_reserved_locked()
-            self._record_cost_locked(call_id, actual_cost_usd, purpose)
+        self.settle_reservations(
+            () if reservation is None else (reservation,),
+            call_id,
+            actual_cost_usd,
+            purpose,
+        )
 
     def _record_cost_locked(self, call_id: int, cost_usd: float, purpose: str) -> None:
+        cid = int(call_id)
+        if cid <= self._last_call_id:
+            # Another thread's _ensure_current() already swept this call row
+            # from SQLite; resync from DB to avoid double-counting.
+            self._refresh_spend()
+            return
         cost = float(cost_usd)
-        self._last_call_id = max(self._last_call_id, int(call_id))
+        self._last_call_id = cid
         self._total_spend_usd += cost
         if purpose in ADVISORY_SELECTION_PURPOSES:
             self._helper_spend_usd += cost

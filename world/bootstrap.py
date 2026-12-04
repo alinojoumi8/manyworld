@@ -742,8 +742,12 @@ def open_run(config: dict, resume: str | None, replay: str | None, *,
             or (isinstance(config.get("llm"), dict)
                 and config["llm"].get("allow_compatibility_fallback", False))
         )
-        if opt_in_fuzzy:
-            replay_cfg.setdefault("llm", {})["allow_compatibility_fallback"] = True
+        replay_cfg.pop("allow_compatibility_fallback", None)
+        replay_llm_cfg = replay_cfg.get("llm")
+        if not isinstance(replay_llm_cfg, dict):
+            replay_llm_cfg = {}
+            replay_cfg["llm"] = replay_llm_cfg
+        replay_llm_cfg["allow_compatibility_fallback"] = opt_in_fuzzy
         replay_cfg.update({
             "seed": source_seed,
             "replay_source_path": str(source_db.resolve()),

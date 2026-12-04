@@ -1419,7 +1419,11 @@ class World:
                 str(b["currency_code"] or "USD"))
             required = int(self.economy.bank.deposits(bid) *
                            int(b["reserve_requirement_bps"]) / 10000)
-            shortfall = required - self.economy.bank.reserves(bid)
+            net_reserves = (
+                self.economy.bank.reserves(bid)
+                - self.economy.bank.clearing_overdraft_cents(bid)
+            )
+            shortfall = required - net_reserves
             if shortfall > 0:
                 supported = False
                 if cb is not None:

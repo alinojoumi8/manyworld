@@ -61,8 +61,12 @@ SYS_CONSTRUCTION = "sys:construction_materials"  # construction procurement
 
 
 # Credit-normal contra-liability accounts whose double-entry balance is <= 0
-# (mirroring positive receivable accounts so payable + receivable == 0).
-LIABILITY_ACCOUNT_KINDS = frozenset({"wage_payable", "legal_wage_payable"})
+# (mirroring positive receivable/clearing accounts so assets + liabilities == 0).
+LIABILITY_ACCOUNT_KINDS = frozenset({
+    "wage_payable",
+    "legal_wage_payable",
+    "clearing_payable",
+})
 
 
 class Ledger:
@@ -81,8 +85,12 @@ class Ledger:
         self._account_currency_cache: dict[int, str] = {}
         self._currency_cache_gen: int = -1
 
-    def _is_non_negative_guarded(self, is_external: int, kind: str) -> bool:
+    def _is_non_negative_guarded(
+        self, is_external: int, kind: str, owner_type: str = ""
+    ) -> bool:
         if bool(is_external):
+            return False
+        if owner_type == "central_bank":
             return False
         if kind in LIABILITY_ACCOUNT_KINDS:
             return False
@@ -92,18 +100,24 @@ class Ledger:
 
     def _load_account_balances(
         self, account_ids: set[int]
-    ) -> dict[int, tuple[int, int, str]]:
-        """Return ``account_id -> (balance_cents, is_external, kind)``."""
-        out: dict[int, tuple[int, int, str]] = {}
+    ) -> dict[int, tuple[int, int, str, str]]:
+        """Return ``account_id -> (balance_cents, is_external, kind, owner_type)``."""
+        out: dict[int, tuple[int, int, str, str]] = {}
         ids = sorted(account_ids)
         for start in range(0, len(ids), 500):
             chunk = ids[start:start + 500]
             marks = ",".join("?" for _ in chunk)
-            for aid, bal, is_ext, kind in self.store.query_tuples(
-                f"SELECT id, balance_cents, is_external, kind FROM accounts WHERE id IN ({marks})",
+            for aid, bal, is_ext, kind, owner_type in self.store.query_tuples(
+                "SELECT id, balance_cents, is_external, kind, owner_type "
+                f"FROM accounts WHERE id IN ({marks})",
                 chunk,
             ):
-                out[int(aid)] = (int(bal), int(is_ext), str(kind or ""))
+                out[int(aid)] = (
+                    int(bal),
+                    int(is_ext),
+                    str(kind or ""),
+                    str(owner_type or ""),
+                )
         return out
 
     # ── account management ───────────────────────────────────────────────────
@@ -115,25 +129,26 @@ class Ledger:
         if (
             self.enforce_non_negative_balances
             and opening_cents < 0
-            and self._is_non_negative_guarded(1 if is_external else 0, kind)
+            and self._is_non_negative_guarded(1 if is_external else 0, kind, owner_type)
         ):
             raise LedgerError(
                 f"negative opening balance {opening_cents} rejected for non-external account (kind={kind})"
             )
         currency_code = str(currency_code or "USD").upper()
-        acct_id = self.store.insert(
-            "accounts", owner_type=owner_type, owner_id=owner_id, bank_id=bank_id,
-            kind=kind, label=label, balance_cents=0, is_external=1 if is_external else 0,
-            currency_code=currency_code,
-        )
-        if opening_cents:
-            # Fund from a visible source account so the books stay balanced. Genesis
-            # uses the external endowment; arrivals mint from population_inflow (R11).
-            src = self.system_account(funding_label, currency_code=currency_code)
-            self.post(self.store.tick if tick is None else tick, "endowment", [
-                Leg(acct_id, opening_cents, "opening balance"),
-                Leg(src, -opening_cents, "endowment source"),
-            ], memo=f"endow {label or acct_id}")
+        with self.store.savepoint("ledger_create_account"):
+            acct_id = self.store.insert(
+                "accounts", owner_type=owner_type, owner_id=owner_id, bank_id=bank_id,
+                kind=kind, label=label, balance_cents=0, is_external=1 if is_external else 0,
+                currency_code=currency_code,
+            )
+            if opening_cents:
+                # Fund from a visible source account so the books stay balanced. Genesis
+                # uses the external endowment; arrivals mint from population_inflow (R11).
+                src = self.system_account(funding_label, currency_code=currency_code)
+                self.post(self.store.tick if tick is None else tick, "endowment", [
+                    Leg(acct_id, opening_cents, "opening balance"),
+                    Leg(src, -opening_cents, "endowment source"),
+                ], memo=f"endow {label or acct_id}")
         return acct_id
 
     def ensure_system_account(self, label: str, *, currency_code: str = "USD") -> int:
@@ -205,14 +220,20 @@ class Ledger:
         unique_ids = list(dict.fromkeys(int(leg.account_id) for leg in legs))
         marks = ",".join("?" for _ in unique_ids)
         currencies: dict[int, str] = {}
-        balances: dict[int, tuple[int, int, str]] = {}
-        for aid, currency, bal, is_ext, acct_kind in self.store.query_tuples(
-            f"SELECT id, currency_code, balance_cents, is_external, kind FROM accounts WHERE id IN ({marks})",
+        balances: dict[int, tuple[int, int, str, str]] = {}
+        for aid, currency, bal, is_ext, acct_kind, owner_type in self.store.query_tuples(
+            "SELECT id, currency_code, balance_cents, is_external, kind, owner_type "
+            f"FROM accounts WHERE id IN ({marks})",
             unique_ids,
         ):
             iaid = int(aid)
             currencies[iaid] = str(currency or "USD")
-            balances[iaid] = (int(bal), int(is_ext), str(acct_kind or ""))
+            balances[iaid] = (
+                int(bal),
+                int(is_ext),
+                str(acct_kind or ""),
+                str(owner_type or ""),
+            )
 
         totals: dict[str, int] = {}
         net_deltas: dict[int, int] = {}
@@ -231,8 +252,8 @@ class Ledger:
             )
         if self.enforce_non_negative_balances:
             for aid, delta in net_deltas.items():
-                bal, is_ext, acct_kind = balances[aid]
-                if self._is_non_negative_guarded(is_ext, acct_kind) and bal + delta < 0:
+                bal, is_ext, acct_kind, owner_type = balances[aid]
+                if self._is_non_negative_guarded(is_ext, acct_kind, owner_type) and bal + delta < 0:
                     raise LedgerError(
                         f"negative balance rejected for non-external account {aid} "
                         f"(kind={acct_kind}, balance={bal}, delta={delta}, txn='{kind}')"
@@ -375,9 +396,9 @@ class Ledger:
                     )
                 if enforce_nn and running_meta is not None and running_bal is not None:
                     for aid, delta in txn_net.items():
-                        _, is_ext, acct_kind = running_meta[aid]
+                        _, is_ext, acct_kind, owner_type = running_meta[aid]
                         cur_bal = running_bal[aid]
-                        if self._is_non_negative_guarded(is_ext, acct_kind) and cur_bal + delta < 0:
+                        if self._is_non_negative_guarded(is_ext, acct_kind, owner_type) and cur_bal + delta < 0:
                             raise LedgerError(
                                 f"negative balance rejected for non-external account {aid} "
                                 f"(kind={acct_kind}, balance={cur_bal}, delta={delta}, txn='{kind}')"
@@ -473,9 +494,14 @@ class Ledger:
 
         with self.store.savepoint("ledger_post_batch"):
             needed_set: set[int] = set()
-            for to_id, from_id, _ in transfers:
+            normalized_transfers: list[tuple[int, int, int]] = []
+            for raw_to, raw_from, raw_amt in transfers:
+                to_id = int(raw_to)
+                from_id = int(raw_from)
+                amt = int(raw_amt)
                 needed_set.add(to_id)
                 needed_set.add(from_id)
+                normalized_transfers.append((to_id, from_id, amt))
             currencies_by_acct = self._resolve_currencies(needed_set)
             enforce_nn = self.enforce_non_negative_balances
             running_meta = self._load_account_balances(needed_set) if enforce_nn else None
@@ -500,7 +526,7 @@ class Ledger:
             cmemo = credit_memo or memo
             dmemo = debit_memo or memo
 
-            for offset, (to_id, from_id, amt) in enumerate(transfers, start=1):
+            for offset, (to_id, from_id, amt) in enumerate(normalized_transfers, start=1):
                 c0 = cget(to_id)
                 if c0 is None:
                     raise LedgerError(f"account {to_id} does not exist (txn '{kind}')")
@@ -512,14 +538,14 @@ class Ledger:
                         f"unbalanced transaction '{kind}' by currency: {{{c0!r}: {amt}, {c1!r}: {-amt}}}"
                     )
                 if enforce_nn and running_meta is not None and running_bal is not None and to_id != from_id:
-                    _, to_ext, to_kind = running_meta[to_id]
-                    _, from_ext, from_kind = running_meta[from_id]
-                    if self._is_non_negative_guarded(to_ext, to_kind) and running_bal[to_id] + amt < 0:
+                    _, to_ext, to_kind, to_owner = running_meta[to_id]
+                    _, from_ext, from_kind, from_owner = running_meta[from_id]
+                    if self._is_non_negative_guarded(to_ext, to_kind, to_owner) and running_bal[to_id] + amt < 0:
                         raise LedgerError(
                             f"negative balance rejected for non-external account {to_id} "
                             f"(kind={to_kind}, balance={running_bal[to_id]}, delta={amt}, txn='{kind}')"
                         )
-                    if self._is_non_negative_guarded(from_ext, from_kind) and running_bal[from_id] - amt < 0:
+                    if self._is_non_negative_guarded(from_ext, from_kind, from_owner) and running_bal[from_id] - amt < 0:
                         raise LedgerError(
                             f"negative balance rejected for non-external account {from_id} "
                             f"(kind={from_kind}, balance={running_bal[from_id]}, delta={-amt}, txn='{kind}')"
@@ -600,9 +626,40 @@ class Ledger:
             from_reserve = self._bank_reserve(int(f[0]))
             to_reserve = self._bank_reserve(int(t[0]))
             if from_reserve and to_reserve:
-                legs += [Leg(from_reserve, -amount_cents, "reserve settlement"),
-                         Leg(to_reserve, amount_cents, "reserve settlement")]
+                if self.enforce_non_negative_balances:
+                    avail = max(0, self.balance(from_reserve))
+                    if avail >= amount_cents:
+                        legs += [Leg(from_reserve, -amount_cents, "reserve settlement"),
+                                 Leg(to_reserve, amount_cents, "reserve settlement")]
+                    else:
+                        overdraft = amount_cents - avail
+                        clearing = self._ensure_bank_clearing_payable(int(f[0]), f[2])
+                        if avail > 0:
+                            legs.append(Leg(from_reserve, -avail, "reserve settlement"))
+                        legs.append(Leg(clearing, -overdraft, "interbank clearing overdraft"))
+                        legs.append(Leg(to_reserve, amount_cents, "reserve settlement"))
+                else:
+                    legs += [Leg(from_reserve, -amount_cents, "reserve settlement"),
+                             Leg(to_reserve, amount_cents, "reserve settlement")]
         return self.post(tick, kind, legs, memo=memo)
+
+    def _ensure_bank_clearing_payable(self, bank_id: int, currency_code: str) -> int:
+        currency = str(currency_code or "USD").upper()
+        row = self.store.query_one(
+            "SELECT id FROM accounts WHERE owner_type='bank' AND owner_id=? "
+            "AND kind='clearing_payable' AND currency_code=? ORDER BY id LIMIT 1",
+            (int(bank_id), currency),
+        )
+        if row is not None:
+            return int(row["id"])
+        return self.create_account(
+            "bank",
+            int(bank_id),
+            "clearing_payable",
+            bank_id=int(bank_id),
+            label=f"bank:{int(bank_id)}:clearing_payable",
+            currency_code=currency,
+        )
 
     def _bank_reserve(self, bank_id: int) -> Optional[int]:
         gen = int(getattr(self.store, "_rollback_generation", 0))
@@ -641,7 +698,7 @@ class Ledger:
             "WHERE a.balance_cents <> COALESCE(le.total_cents,0)"
         )
         liability_marks = ",".join("?" for _ in LIABILITY_ACCOUNT_KINDS)
-        neg_clause = f" AND kind NOT IN ({liability_marks})"
+        neg_clause = f" AND owner_type <> 'central_bank' AND kind NOT IN ({liability_marks})"
         if self.allow_negative_equity:
             neg_clause += " AND kind <> 'equity'"
         negatives = self.store.query_tuples(

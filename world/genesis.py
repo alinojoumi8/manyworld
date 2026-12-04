@@ -14,6 +14,7 @@ from typing import Optional, TYPE_CHECKING
 
 from engine.core import Economy
 from engine.ledger import SYS_EXTERNAL, SYS_INFLOW
+from engine.semantics import is_kernel_v2
 from agents.memory import Memory
 from agents.personas.library import Persona, sample_persona, sample_population
 from world.recovery import assess_recovery, recovery_settings
@@ -95,11 +96,13 @@ class Genesis:
             currencies = ([currency] + [
                 code for code in configured_currencies if code != currency
             ]) if configured_currencies else currencies
+        cb_external = is_kernel_v2(self.config)
         for code in currencies:
             self.e.ledger.create_account(
                 "central_bank", 1, "reserve",
                 label=("central_bank_reserve" if code == currency
                        else f"central_bank_reserve:{code}"),
+                is_external=cb_external,
                 currency_code=code)
         gov_agent = self.store.insert(
             "agents", name="Governor Vale", kind="staff", occupation="central banker",
