@@ -45,10 +45,15 @@ class Migration:
     sql: str
     checksum_sha256: str
     verify: Optional[Callable] = None
+    apply_fn: Optional[Callable] = None
 
     @classmethod
-    def create(cls, version: int, name: str, sql: str, verify=None) -> "Migration":
-        return cls(version, name, _normalize_sql(sql), migration_checksum(sql), verify)
+    def create(
+        cls, version: int, name: str, sql: str, verify=None, apply_fn=None
+    ) -> "Migration":
+        return cls(
+            version, name, _normalize_sql(sql), migration_checksum(sql), verify, apply_fn
+        )
 
 
 _MIGRATIONS = (
@@ -99,7 +104,10 @@ _MIGRATIONS = (
         verify=v025_asset_succession.verify),
     Migration.create(27, v027_urban_development.NAME, v027_urban_development.SQL, verify=v027_urban_development.verify),
     Migration.create(28, v028_frontier.NAME, v028_frontier.SQL, verify=v028_frontier.verify),
-    Migration.create(29, v029_memories_fts.NAME, v029_memories_fts.SQL, verify=v029_memories_fts.verify),
+    Migration.create(
+        29, v029_memories_fts.NAME, v029_memories_fts.SQL,
+        verify=v029_memories_fts.verify, apply_fn=v029_memories_fts.apply,
+    ),
 )
 
 
@@ -173,7 +181,11 @@ def apply_migrations(conn, *, source_schema: int | None, target_schema: int) -> 
         source = max(applied) if applied else (source_schema or 0)
         checksum = migration.checksum_sha256
         try:
-            conn.executescript("BEGIN IMMEDIATE;\n" + migration.sql)
+            if migration.apply_fn is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                migration.apply_fn(conn)
+            else:
+                conn.executescript("BEGIN IMMEDIATE;\n" + migration.sql)
             if migration.verify is not None:
                 migration.verify(conn)
             conn.execute(

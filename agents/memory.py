@@ -419,12 +419,15 @@ class Memory:
         fts_ranks: dict[int, float] = {}
         query_terms = _extract_fts5_terms(query_text=query_text, query_entities=query_entities)
         fts_query = " OR ".join(f'"{term}"' for term in query_terms)
-        if fts_query and self._has_fts5():
+        if fts_query:
             fts_limit = max(64, int(k) * 10)
             read_only_fallback_min_id: Optional[int] = None
-            query_synced_fts = True
+            has_fts5 = self._has_fts5()
+            query_synced_fts = has_fts5
             synced_max_id: Optional[int] = None
-            if self.store.read_only:
+            if not has_fts5:
+                read_only_fallback_min_id = 0
+            elif self.store.read_only:
                 state_row = self.store.query_one(
                     "SELECT max_synced_id, dirty FROM memories_fts_state WHERE id=1"
                 )

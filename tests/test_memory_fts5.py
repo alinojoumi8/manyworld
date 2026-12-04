@@ -335,3 +335,35 @@ def test_fts5_readonly_unsynced_fallback_gap_insert_unicode_and_batch_abort(tmp_
         )
     finally:
         ro_store.close()
+
+
+def test_v029_migration_degrades_safely_when_sqlite_lacks_fts5(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fresh Store creation and recall degrade cleanly on SQLite builds without FTS5."""
+    from engine.migrations import v029_memories_fts
+
+    monkeypatch.setattr(v029_memories_fts, "sqlite_has_fts5", lambda _conn: False)
+    db_path = tmp_path / "no_fts5.db"
+    store = Store(str(db_path))
+    try:
+        assert int(store.scalar("SELECT schema_version FROM run_meta WHERE id=1") or 0) == 0
+        assert store.query_one(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_fts'"
+        ) is None
+        assert store.query_one(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_fts_state'"
+        ) is not None
+        store.init_run_meta("no-fts5", 1, {"seed": 1})
+        store.execute("INSERT INTO agents (id, name, kind) VALUES (1, 'Fallback Agent', 'citizen')")
+        mem = Memory(store, {"memory": {"fts5_enabled": False}})
+        target_id = mem.observe(1, 1, "Rare palladium smelter announcement.", importance=1.0)
+        for t in range(2, 230):
+            mem.observe(1, t, f"Routine note {t}.", importance=1.0)
+        store.commit()
+        # Even without memories_fts, both default recall and explicit use_fts5=True succeed.
+        assert len(mem.retrieve(1, 240, k=4, use_fts5=False)) == 4
+        hits = mem.retrieve(1, 240, k=4, query_text="palladium smelter", use_fts5=True)
+        assert any(int(r["id"]) == target_id for r in hits)
+    finally:
+        store.close()

@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import functools
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import psutil
 from llm.completion_guard import CompletionGuard
@@ -566,6 +566,7 @@ class World:
             and self.economy.world_state is not None
         )
         tick_commit_batch: str | None = None
+        tick_finalized = False
         last_safe_prng = self._capture_prng_snapshot()
 
         def _flush_tick_commit_batch(*, persist_frontier: bool = False) -> None:
@@ -866,6 +867,7 @@ class World:
                         phase=self.phases[-1], phase_state_json="{}", legacy_partial=0,
                         **self._prng_meta_columns())
                     self.store.commit()
+                    tick_finalized = True
                     persisted_key = None
                     persisted_state_json = None
                     state_dirty = True
@@ -928,7 +930,7 @@ class World:
             # nor run_meta retain post-rollback draws.
             self._restore_prng_snapshot(last_safe_prng)
             if tick_commit_batch is not None:
-                _flush_tick_commit_batch(persist_frontier=True)
+                _flush_tick_commit_batch(persist_frontier=not tick_finalized)
             else:
                 self.restore_prng_state()
             raise
