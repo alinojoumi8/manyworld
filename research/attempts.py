@@ -137,7 +137,7 @@ def finalize_attempt(row: dict, *, attempt_dir: Path, reasons: list[str],
                 replay_path = replay_checkpoint(row, claim, attempt_dir)
             else:
                 # Lazy import keeps the CLI dispatcher independent of research code.
-                from run import open_run, replay_headless
+                from world.bootstrap import open_run, replay_headless
                 replay_store, replay_world, _ = open_run(
                     {}, None, run_id, data_dir=attempt_dir / "replay",
                     replay_source_dir=source_dir)

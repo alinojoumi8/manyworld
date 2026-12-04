@@ -107,8 +107,6 @@ class LegalInstitution:
         if control is not None and control.enabled and not self.store.scalar(
                 "SELECT alive FROM agents WHERE id=?", (actor_id,)):
             return False
-        if control is not None and control.e.engine_semantics_version >= 21 and not control.e.population.is_available(actor_id):
-            return False
         if party_type == "agent":
             return actor_id == party_id
         if party_type == "firm":
@@ -132,9 +130,6 @@ class LegalInstitution:
         if row is None or not row["alive"]:
             return False
         control = getattr(self, "business_control", None)
-        if control is not None and control.e.engine_semantics_version >= 21:
-            if int(row['age']) < 18 or not control.e.population.is_available(actor_id):
-                return False
         return bool(row and row["alive"] and ((row["occupation"] or "").lower() == "lawyer"
                     or (row["role"] or "") in {"lawyer", "counsel"}))
 

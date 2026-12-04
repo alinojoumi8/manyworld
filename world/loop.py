@@ -91,7 +91,8 @@ class _CancelledAfterWriterCompleted(BaseException):
 
 class World:
     def __init__(self, store: Store, config: dict, *, replay: bool = False,
-                 completion_guard: CompletionGuard | None = None):
+                 completion_guard: CompletionGuard | None = None,
+                 extra_packs=()):
         self.store = store
         self.config = config
         self.storage_policy = StoragePolicy.from_mapping(config.get("storage_policy"))
@@ -105,7 +106,10 @@ class World:
 
         cfg = dict(config)
         cfg["replay"] = replay
-        self.economy = Economy(store, config, self.engine_prng, self.lifecycle_prng)
+        self.economy = Economy(
+            store, config, self.engine_prng, self.lifecycle_prng,
+            extra_packs=extra_packs,
+        )
         ws_cfg = config.get("world_state") or {}
         raw_offload = ws_cfg.get("offload_writer", "auto")
         if isinstance(raw_offload, str):
@@ -202,6 +206,7 @@ class World:
             assign_personal_names(self.store, self.config, 0)
             self.economy.cognition.seed_world(0)
             self.shocks.load_from_config()
+            self.economy.packs.run_phase_hook("on_initialize", self.economy)
             ok, diag = self.economy.ledger.reconcile()
             if not ok:
                 raise ReconciliationError(f"genesis does not reconcile: {diag}")
@@ -546,8 +551,8 @@ class World:
             phase = "NIGHT_CLOSE"
         state = load_json(meta["phase_state_json"], {}) or {}
         startup_settings = self.config.get('entrepreneurship', {})
-        save_startup_menus = ((self.engine_semantics_version >= 21
-            or (self.config.get("llm", {}).get("decision_policy") or {}).get("version") == "bounded-economic-choice-v4")
+        save_startup_menus = (
+            (self.config.get("llm", {}).get("decision_policy") or {}).get("version") == "bounded-economic-choice-v4"
             and bool(startup_settings.get('enabled', False))
             and tick >= max(0, int(startup_settings.get('activation_tick', 0))))
         persisted_key: tuple[int, str] | None = None
@@ -1102,7 +1107,8 @@ class World:
         if self.engine_semantics_version >= 20:
             e.legal_representation.reconcile(tick)
             e.business_control.refresh_custody(tick)
-            e.project_rights.refresh(tick)
+            if e.packs.is_enabled("estates"):
+                e.project_rights.refresh(tick)
         if self.engine_semantics_version >= 18:
             # Resolve population and location before allocating this day's time.
             e.city.run_nightly(tick)
@@ -1115,6 +1121,7 @@ class World:
             self.metrics.snapshot(tick)
             self.oracle.resolve_open(tick)
         self.economy.ballots.open_day(tick)
+        self.economy.packs.run_phase_hook("on_night_close", self.economy, tick)
         # Reconcile scheduled/opening mechanics before any LLM decisions.
         self._assert_reconciled(tick, "NIGHT_CLOSE")
 
@@ -1297,6 +1304,7 @@ class World:
             except HouseholdError as error:
                 raise ReconciliationError(f"tick {tick} FINALIZE: {error}") from error
         self.economy.urban.finalize(tick)
+        self.economy.packs.run_phase_hook("on_finalize", self.economy, tick)
         # Tick-T metrics describe the completed day, including its settled actions.
         self.metrics.snapshot(tick)
         # Predictions resolve against completed-day state.
@@ -1330,10 +1338,12 @@ class World:
         if self.engine_semantics_version >= 19:
             from engine.estates import EstateError
             try:
-                self.economy.cash_estates.check_invariants()
+                if self.economy.packs.is_enabled("estates"):
+                    self.economy.cash_estates.check_invariants()
+                    if self.engine_semantics_version >= 20:
+                        self.economy.estate_cases.check_invariants()
+                        self.economy.project_rights.check_invariants()
                 if self.engine_semantics_version >= 20:
-                    self.economy.estate_cases.check_invariants()
-                    self.economy.project_rights.check_invariants()
                     self.economy.legal_awards.check_invariants()
             except EstateError as error:
                 raise ReconciliationError(f"tick {tick} {phase}: {error}") from error
@@ -1351,6 +1361,7 @@ class World:
                 self.economy.households.check_invariants(tick)
             except HouseholdError as error:
                 raise ReconciliationError(f"tick {tick} {phase}: {error}") from error
+        self.economy.packs.run_phase_hook("on_reconcile", self.economy, tick, phase)
         ok, diag = self.economy.ledger.reconcile()
         if not ok:
             dump_path = Path(self.store.path).with_suffix(f".halt_t{tick}.json")
@@ -1372,13 +1383,26 @@ class World:
         )
         transfers: list[tuple[int, int, int]] = []
         append = transfers.append
+        cap_to_equity = (
+            self.economy.ledger.enforce_non_negative_balances
+            and not self.economy.ledger.allow_negative_equity
+        )
+        remaining_equity: dict[int, int] = {}
         for acct_id, bal_cents, eq_id in rows:
             interest = int(bal_cents * daily)
             if interest <= 0:
                 continue
-            # Bank pays interest out of its equity (if equity lacks funds it still
-            # posts — equity may go negative, which is meaningful: a weak bank).
-            append((int(acct_id), int(eq_id), interest))
+            eq_int = int(eq_id)
+            if cap_to_equity:
+                if eq_int not in remaining_equity:
+                    remaining_equity[eq_int] = max(0, self.economy.ledger.balance(eq_int))
+                interest = min(interest, remaining_equity[eq_int])
+                if interest <= 0:
+                    continue
+                remaining_equity[eq_int] -= interest
+            # Legacy Semantics 1-20 allows equity to go negative (a weak bank);
+            # Kernel v2 enforces strict non-negativity on every non-external account.
+            append((int(acct_id), eq_int, interest))
         if transfers:
             self.economy.ledger.post_pair_transfers_batch(
                 tick,
@@ -1429,6 +1453,7 @@ class World:
         self.store.execute(
             "UPDATE loan_applications SET status='expired' WHERE status='pending' AND tick < ?",
             (tick - 7,))
+        self.economy.packs.run_phase_hook("on_market", self.economy, tick)
 
     # ── arrivals (R11: minted from population_inflow, visible + conserved) ────
     def _spawn_due_arrivals(self, tick: int) -> None:
@@ -1529,10 +1554,6 @@ class World:
             # Social ties to a few residents + starting beliefs.
             residents = [int(r["id"]) for r in self.store.query(
                 "SELECT id FROM agents WHERE alive=1 AND id<>? ORDER BY id", (agent_id,))]
-            if self.engine_semantics_version >= 21:
-                residents = [other for other in residents
-                             if self.economy.population.is_available(other)
-                             and self.economy.population.is_local(other, tick)]
             if arrival_key:
                 seed = int(self.config.get("seed", 42))
                 resident_keys = {other: person_key(self.store, other) for other in residents}

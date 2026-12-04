@@ -406,9 +406,6 @@ class City:
             subject_id=agent_id,
             importance=2.0,
         )
-        if self.e.engine_semantics_version >= 21:
-            self.e.households.register_person(
-                tick, agent_id, "genesis" if tick == 0 else "engine_created")
         return agent_id
 
     def _promote_successor(
@@ -619,9 +616,6 @@ class City:
     ) -> int:
         if slot not in SLOTS:
             raise CityError(f"unsupported city slot: {slot}")
-        if (self.e.engine_semantics_version >= 21
-                and not self.e.population.is_available(agent_id)):
-            raise CityError("local occupancy requires a living resident")
         if end_tick == LONG_LEASE_END and source_type != "appointment":
             existing = self.store.query_one(
                 "SELECT id FROM occupancy_leases WHERE agent_id=? AND place_id=? "
@@ -641,11 +635,6 @@ class City:
         dedupe = self._lease_key(
             agent_id, place_id, slot, start_tick, end_tick, priority,
             source_type, source_id)
-        if self.e.engine_semantics_version >= 21:
-            existing = self.store.query_one(
-                "SELECT id FROM occupancy_leases WHERE dedupe_key=?", (dedupe,))
-            if existing is not None:
-                self._check_population_lease_reuse(int(existing["id"]))
         self.store.execute(
             "INSERT OR IGNORE INTO occupancy_leases "
             "(dedupe_key,agent_id,place_id,slot,start_tick,end_tick,priority,"
@@ -772,8 +761,6 @@ class City:
             return
         agents = self.store.query(
             "SELECT * FROM agents WHERE alive=1 AND region_id IS NOT NULL ORDER BY id")
-        if self.e.engine_semantics_version >= 21:
-            agents = [agent for agent in agents if self.e.population.is_available(int(agent["id"]))]
         self.store.execute(
             "UPDATE occupancy_leases SET status='cancelled',ended_tick=? "
             "WHERE status='active' AND agent_id IN "
@@ -839,10 +826,6 @@ class City:
         )
         parameters = (int(tick), int(tick), int(tick))
         local = None
-        if self.e.engine_semantics_version >= 21:
-            # Validate residence before replacing the day's derived presence.
-            local = [tuple(row) for row in self.store.query(selection, parameters)
-                     if self.e.population.is_local(int(row["agent_id"]), tick)]
         self.store.execute("DELETE FROM effective_presence WHERE tick=?", (int(tick),))
         insert = ("INSERT INTO effective_presence "
                   "(tick,slot,agent_id,place_id,lease_id,priority,source_type) ")
@@ -1017,13 +1000,6 @@ class City:
             "FROM agency_staff s JOIN agents a ON a.id=s.agent_id "
             "WHERE s.active=1 AND (a.alive=0 OR a.region_id<>s.region_id "
             "OR COALESCE(a.role,'')<>'permit_clerk') ORDER BY s.id")
-        if self.e.engine_semantics_version >= 21:
-            known = {row["id"] for row in invalid}
-            invalid.extend(row for row in self.store.query(
-                "SELECT s.id,s.agent_id,s.agency_id,s.region_id FROM agency_staff s "
-                "JOIN agents a ON a.id=s.agent_id WHERE s.active=1 AND a.alive=1 ORDER BY s.id")
-                if row["id"] not in known and not self.e.population.is_available(row["agent_id"]))
-            invalid.sort(key=lambda row: row["id"])
         for staff in invalid:
             self._end_staff_assignment(tick, staff)
         for region in self._region_rows():
@@ -1072,13 +1048,6 @@ class City:
             "SELECT * FROM agents WHERE id=?", (int(actor_id),))
         if agent is None or not bool(agent["alive"]):
             return {"ok": False, "reason": "applicant is not alive"}
-        if self.e.engine_semantics_version >= 21 and (
-                int(agent["age"]) < 18 or not self.e.population.is_available(int(actor_id))):
-            return {"ok": False, "reason": "applicant is not a locally available adult"}
-        if self.engine_semantics_version >= 21:
-            failure = self._lawyer_failure(payload["lawyer_agent_id"])
-            if failure is not None:
-                return {"ok": False, "reason": failure}
         if agent["region_id"] is None:
             return {"ok": False, "reason": "applicant has no civic region"}
         if self.store.query_one(
@@ -1460,9 +1429,6 @@ class City:
         if (lawyer is None or not bool(lawyer["alive"])
                 or str(lawyer["occupation"] or "").lower() != "lawyer"):
             return "dead_or_unqualified_lawyer"
-        if self.engine_semantics_version >= 21 and (
-                int(lawyer["age"]) < 18 or not self.e.population.is_available(int(agent_id))):
-            return "lawyer_unavailable"
         return None
 
     def _market_facts(self, case) -> dict[str, Any]:

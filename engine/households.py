@@ -122,8 +122,6 @@ class Households:
             if self.e.engine_semantics_version >= 16:
                 payload["random_key"] = random_key or f"agent:{agent_id}"
             self._event(tick, "person_registered", agent_id, payload)
-            if self.e.engine_semantics_version >= 21:
-                self.e.population.history.record_origin(agent_id)
             return household
 
     def register_new_people(self, tick: int, *, genesis: bool = False) -> None:
@@ -157,8 +155,6 @@ class Households:
             member = self.membership(parent_id)
             if not parent or not parent["alive"] or int(parent["age"]) < ADULT_AGE or not member:
                 raise HouseholdError("birth needs a living adult in an active household")
-            if self.e.engine_semantics_version >= 21 and not self.e.population.is_local(parent_id, tick):
-                raise HouseholdError("outside births are not part of the population protocol")
             child_id = self.store.insert(
                 "agents", name="New person", kind="citizen",
                 occupation="child", age=0, health="healthy", dependents=0,
@@ -196,8 +192,6 @@ class Households:
             self._event(tick, "birth", child_id, payload)
             self._event(tick, "parenthood", parent_id,
                         {"child_agent_id": child_id, "household_id": int(member["household_id"])})
-            if self.e.engine_semantics_version >= 21:
-                self.e.population.history.record_origin(child_id)
             return child_id
 
     def scheduled_births(self, tick: int) -> None:
@@ -254,8 +248,6 @@ class Households:
             member = self.membership(agent_id)
             if not agent or not agent["alive"] or int(agent["age"]) < ADULT_AGE or not member:
                 raise HouseholdError("separation needs a living adult member")
-            if self.e.engine_semantics_version >= 21 and not self.e.population.is_local(agent_id, tick):
-                raise HouseholdError("household separation requires a local resident")
             previous = int(member["household_id"])
             household = self.store.query_one("SELECT * FROM households WHERE id=?", (previous,))
             count = int(self.store.scalar("SELECT COUNT(*) FROM household_memberships WHERE household_id=? AND left_tick IS NULL", (previous,)))
@@ -327,11 +319,7 @@ class Households:
         """Existing individual migration creates a new household in its destination."""
         if not self.enabled:
             return
-        if self.e.engine_semantics_version >= 21:
-            with self.store.savepoint("household_residence_reconcile"):
-                self._reconcile_residence(tick)
-        else:
-            self._reconcile_residence(tick)
+        self._reconcile_residence(tick)
 
     def _reconcile_residence(self, tick: int) -> None:
         for row in self.store.query(
@@ -358,12 +346,7 @@ class Households:
     def reconcile_custody(self, tick: int) -> None:
         if not self.enabled:
             return
-        if self.e.engine_semantics_version >= 21:
-            with self.store.savepoint("household_custody_reconcile"):
-                self._validate_care_residence()
-                self._reconcile_custody(tick)
-        else:
-            self._reconcile_custody(tick)
+        self._reconcile_custody(tick)
 
     def _validate_care_residence(self) -> None:
         """Validate living care households, including families together outside."""
@@ -448,8 +431,6 @@ class Households:
                     "JOIN household_memberships m ON m.agent_id=a.id AND m.left_tick IS NULL "
                     "WHERE a.alive=1 AND a.age<18 ORDER BY a.id"):
                 child_id = int(child["id"])
-                if self.e.engine_semantics_version >= 21 and not self.e.population.is_local(child_id, tick):
-                    continue
                 if self.store.query_one("SELECT 1 FROM child_needs WHERE tick=? AND child_agent_id=?", (tick, child_id)):
                     continue
                 guardian = self.guardian_id(child_id)
@@ -521,11 +502,6 @@ class Households:
             raise HouseholdError(f"guardianship reconciliation failed for relation {invalid['id']}")
 
     def record_census(self, tick: int) -> None:
-        if self.e.engine_semantics_version >= 21:
-            with self.store.savepoint("both_population_censuses"):
-                self._record_all_living_census(tick)
-                self.e.population.history.record_census(tick)
-            return
         self._record_all_living_census(tick)
 
     def _record_all_living_census(self, tick: int) -> None:

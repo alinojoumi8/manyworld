@@ -429,7 +429,7 @@ def execute_working_attempt(*, batch: dict, spec: StudySpec, config: dict,
         store, world, reasons = None, None, []
         try:
             if resume:
-                from run import open_run
+                from world.bootstrap import open_run
                 store, world, _ = open_run({}, run_id, None, data_dir=directory / "source", completion_guard=completion_guard)
             elif spec.origin:
                 from research.checkpoint_origins import open_continuation

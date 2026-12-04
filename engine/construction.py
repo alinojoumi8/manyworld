@@ -117,9 +117,6 @@ class ConstructionEconomy:
             return cached
         if not self.enabled:
             return {"ok": False, "reason": "construction economy is not enabled"}
-        if (self.e.engine_semantics_version >= 21
-                and not self.e.population.is_available(actor_id)):
-            return {"ok": False, "reason": "construction requires a local actor"}
         return None
 
     def _project(self, project_id: int):
@@ -1023,9 +1020,6 @@ class ConstructionEconomy:
     ) -> dict[str, Any] | None:
         """Return bounded, exact actions authored by the deciding agent."""
         if not self.enabled or not bool(self.config.get("agent_initiation", True)):
-            return None
-        if (self.e.engine_semantics_version >= 21
-                and not self.e.population.is_available(agent_id)):
             return None
         agent = self.store.query_one(
             "SELECT id,name,region_id FROM agents WHERE id=? AND alive=1",

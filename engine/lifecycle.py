@@ -83,21 +83,11 @@ class Lifecycle:
 
     # ── nightly driver ───────────────────────────────────────────────────────
     def run_nightly(self, tick: int) -> None:
-        if self.engine_semantics_version >= 21:
-            # Direct engine callers need the same all-or-nothing lifecycle
-            # boundary as World NIGHT_CLOSE, including new-person registration.
-            with self.store.savepoint("population_lifecycle_nightly"):
-                self._run_nightly(tick)
-            return
         self._run_nightly(tick)
 
     def _run_nightly(self, tick: int) -> None:
         if self.engine_semantics_version >= 15:
             self.households.register_new_people(tick)
-        if self.engine_semantics_version >= 21:
-            # A cancelled local service must not resume billing while its
-            # holder remains outside. Validate recorded endings before use.
-            self.households.e.population.commitments.check_invariants()
         self._collect_premiums(tick)
         epidemic_multiplier = self.store.metric_latest("epidemic_multiplier", 1.0) or 1.0
         if self.engine_semantics_version < 15:

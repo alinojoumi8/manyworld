@@ -547,14 +547,6 @@ class CognitionEconomy:
         return ""
 
     def _premium_counts(self) -> tuple[int, int]:
-        if self.engine_semantics_version >= 21:
-            local = {int(row["id"]) for row in self.store.query(
-                "SELECT id FROM agents WHERE alive=1 AND kind='citizen' AND role IS NULL ORDER BY id")
-                if is_local(self, int(row["id"]))}
-            occupied = {int(row["agent_id"]) for row in self.store.query(
-                "SELECT DISTINCT agent_id FROM compute_subscriptions "
-                "WHERE tier='premium' AND status IN ('active','pending')")}
-            return len(local), len(local & occupied)
         population = int(self.store.scalar(
             "SELECT COUNT(*) FROM agents WHERE alive=1 AND kind='citizen' AND role IS NULL",
             default=0))
@@ -599,15 +591,9 @@ class CognitionEconomy:
     def run_nightly(self, tick: int) -> None:
         if not self.enabled:
             return
-        if self.engine_semantics_version >= 21:
-            with self.store.savepoint("population_compute_nightly"):
-                self._run_nightly(tick)
-            return
         self._run_nightly(tick)
 
     def _run_nightly(self, tick: int) -> None:
-        if self.engine_semantics_version >= 21:
-            self.population.commitments.check_invariants()
         expiring = self.store.query(
             "SELECT id,agent_id,tier FROM compute_subscriptions "
             "WHERE status='active' AND expiry_tick<=? ORDER BY agent_id,id", (tick,))

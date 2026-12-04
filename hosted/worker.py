@@ -24,7 +24,7 @@ import uvicorn
 
 from agents.external_contract import ExternalAgentError
 from engine.schema import SCHEMA_VERSION
-from run import open_run
+from world.bootstrap import open_run
 from server.app import create_app
 
 

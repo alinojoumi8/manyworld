@@ -223,10 +223,14 @@ class Bank:
             currency_code = str(bank["currency_code"] or "USD").upper()
             loss_acct = self.ledger.system_account(
                 SYS_LOSS, currency_code=currency_code)
-            self.ledger.post(tick, "loan_loss_chargeoff", [
-                Leg(equity_acct, -charged_off, "unrecovered loan principal"),
-                Leg(loss_acct, charged_off, "loan principal written off"),
-            ], memo=f"charge off loan {loan_id}")
+            equity_debit = charged_off
+            if self.ledger.enforce_non_negative_balances and not self.ledger.allow_negative_equity:
+                equity_debit = min(charged_off, max(0, self.ledger.balance(equity_acct)))
+            if equity_debit > 0:
+                self.ledger.post(tick, "loan_loss_chargeoff", [
+                    Leg(equity_acct, -equity_debit, "unrecovered loan principal"),
+                    Leg(loss_acct, equity_debit, "loan principal written off"),
+                ], memo=f"charge off loan {loan_id}")
         self.store.update("loans", loan_id, outstanding_cents=0, status="default")
         payload = {
             "loan_id": loan_id, "bank_id": int(loan["bank_id"]),
@@ -403,12 +407,6 @@ class Bank:
         return pending
 
     def _has_living_central_banker(self) -> bool:
-        if self.engine_semantics_version >= 21:
-            candidates = self.store.query(
-                "SELECT id FROM agents WHERE role='central_banker' AND alive=1 ORDER BY id")
-            # Evaluate all histories before accepting the first eligible actor.
-            available = [is_local(self, int(row["id"])) for row in candidates]
-            return any(available)
         return self.store.query_one(
             "SELECT 1 FROM agents WHERE role='central_banker' AND alive=1 "
             "ORDER BY id LIMIT 1") is not None

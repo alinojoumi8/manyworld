@@ -92,8 +92,6 @@ class CommonsService:
             "LEFT JOIN external_agent_connections c ON c.actor_id=p.agent_id "
             "WHERE p.agent_id=?", (int(agent_id),))
         if row is None:
-            if self.economy.engine_semantics_version >= 21:
-                raise CommonsError(404, "commons profile not found")
             return self.ensure_profile(int(agent_id))
         return self._profile_document(row)
 
@@ -510,9 +508,6 @@ class CommonsService:
     @_atomic_operation
     def overview(self, viewer_agent_id: int, *, limit: int = 30,
                  kind: str = "chronological") -> dict[str, Any]:
-        if self.economy.engine_semantics_version >= 21:
-            self._local_agent(viewer_agent_id)
-            self.ensure_profile(viewer_agent_id)
         communities = [dict(row) for row in self.store.query(
             "SELECT c.*,COUNT(CASE WHEN m.status='active' THEN 1 END) AS member_count "
             "FROM commons_communities c LEFT JOIN commons_memberships m ON m.community_id=c.id "

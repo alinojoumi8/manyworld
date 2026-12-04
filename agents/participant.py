@@ -81,32 +81,12 @@ class ParticipantService:
         return int(agent["id"])
 
     def _available(self, agent) -> bool:
-        return bool(agent and agent["alive"] and agent["kind"] == "citizen"
-                    and (self.engine_semantics_version < 21
-                         or (agent["age"] >= 18 and is_local(self, int(agent["id"])))))
+        return bool(agent and agent["alive"] and agent["kind"] == "citizen")
 
     def _controllable(self, agent) -> bool:
-        if self._available(agent):
-            return True
-        return bool(self.engine_semantics_version >= 21 and agent and agent['alive']
-                    and agent['kind'] == 'citizen' and agent['age'] >= 18
-                    and not is_local(self, int(agent['id'])))
+        return self._available(agent)
 
     def _lease_continuous(self, row) -> bool:
-        if self.engine_semantics_version < 21:
-            return True
-        acquisition = self.store.query_one(
-            "SELECT id,payload_json FROM events WHERE kind='participant_control_acquired' "
-            "AND phase='CONTROL' AND subject_type='agent' AND subject_id=? AND tick=? ORDER BY id DESC LIMIT 1",
-            (row["agent_id"], row["acquired_tick"]))
-        if acquisition is None:
-            return False
-        frontier = int(acquisition['id'])
-        if departed_after(self, int(row['agent_id']), frontier):
-            return False
-        if load_json(acquisition['payload_json'], {}).get('scope') == 'return_only':
-            return not self.store.query_one("SELECT 1 FROM person_residence_events WHERE agent_id=? "
-                "AND cause='return' AND event_id>?", (row['agent_id'], frontier))
         return True
 
     def release_if_unavailable(self, tick: int, *, commit: bool) -> bool:
@@ -156,10 +136,7 @@ class ParticipantService:
         if not agent:
             raise ParticipantError(404, "citizen not found")
         if not self._controllable(agent):
-            raise ParticipantError(409, "only a living adult resident citizen can be controlled"
-                                   if self.engine_semantics_version >= 21 else "only a living citizen can be controlled")
-        if self.engine_semantics_version >= 21:
-            self.release_if_unavailable(self.store.tick, commit=False)
+            raise ParticipantError(409, "only a living citizen can be controlled")
         current = self.active_agent_id()
         if current is not None and current != int(agent_id):
             raise ParticipantError(409, f"citizen {current} is already under participant control")
@@ -173,9 +150,7 @@ class ParticipantService:
         self.store.set_meta(participant_influenced=1)
         self.store.log_event(
             self.store.tick, "participant_control_acquired",
-            {"agent_id": int(agent_id), "name": agent["name"],
-             **({'scope': 'local' if self._available(agent) else 'return_only'}
-                if self.engine_semantics_version >= 21 else {})}, phase="CONTROL",
+            {"agent_id": int(agent_id), "name": agent["name"]}, phase="CONTROL",
             subject_type="agent", subject_id=int(agent_id), importance=1.5)
         self.store.commit()
         return self.status(running=False)
@@ -269,8 +244,6 @@ class ParticipantService:
             "controlled_agent": control, "completed_tick": self.store.tick,
             "next_tick": self.store.tick + 1, "queued_action": queued,
             "action_catalog": catalog,
-            **({'control_scope': ('return_only' if agent_id is not None and not is_local(self, agent_id)
-                                  else 'local')} if self.engine_semantics_version >= 21 else {}),
             "last_result": ({
                 "agent_id": int(last["agent_id"]), "target_tick": int(last["target_tick"]),
                 "action": load_json(last["action_json"], {}), "status": last["status"],
@@ -985,8 +958,6 @@ class ParticipantService:
                 "SELECT * FROM participant_actions WHERE agent_id=? AND target_tick=? "
                 "AND status='queued' ORDER BY id DESC LIMIT 1", (agent_id, tick))
             if row is None:
-                if self.engine_semantics_version >= 21 and not is_local(self, agent_id):
-                    return None
                 self.store.log_event(
                     tick, "participant_idle", {"agent_id": agent_id}, phase="MORNING",
                     subject_type="agent", subject_id=agent_id, importance=0.8)
@@ -995,17 +966,6 @@ class ParticipantService:
                         "reasoning": "Participant explicitly supplied no command.",
                         "llm_call_id": None, "participant_action_id": None}
         action = load_json(row["action_json"], {})
-        if self.engine_semantics_version >= 21 and not is_local(self, int(row['agent_id'])):
-            if not self.population.outside_action_allowed(int(row['agent_id']), action, tick=tick):
-                raise ParticipantError(409, 'outside participant action is not an authorized return request')
-            # A return-only control lease is consumed by one submitted command.
-            # Waiting afterward does not create idle decisions or local duties.
-            control = self._control()
-            if control and control['active'] and control['agent_id'] == row['agent_id']:
-                self.store.execute('UPDATE participant_control SET active=0,updated_at=? WHERE id=1', (_utcnow(),))
-                self.store.log_event(tick, 'participant_control_released',
-                    {'agent_id': int(row['agent_id']), 'reason': 'population_command_submitted'},
-                    phase='CONTROL', subject_type='agent', subject_id=int(row['agent_id']), importance=1.5)
         return {
             "agent_id": int(row["agent_id"]), "purpose": "participant",
             "envelope": {"actions": [action], "belief_updates": []},
@@ -1039,12 +999,6 @@ class ParticipantService:
                     if idle:
                         return {"replay_idle": True, "agent_id": int(json.loads(idle["payload_json"])["agent_id"])}
                 return None
-            if self.engine_semantics_version >= 21:
-                actor = self.store.query_one("SELECT * FROM agents WHERE id=?", (int(source["agent_id"]),))
-                if (not self._available(actor) and not (self._controllable(actor)
-                        and self.population.outside_action_allowed(int(source['agent_id']),
-                            load_json(source['action_json'], {}), tick=tick))):
-                    raise ParticipantError(409, "recorded participant action has no local adult actor")
             self.store.execute(
                 "INSERT OR IGNORE INTO participant_actions(agent_id,target_tick,action_json,reasoning,"
                 "status,source_action_id,created_at) VALUES(?,?,?,?,'queued',?,?)",

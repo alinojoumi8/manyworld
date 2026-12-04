@@ -53,24 +53,9 @@ class EstateAssetCustody:
         self.enabled = economy.estate_cases.enabled
 
     def _adult(self, actor):
-        if self.e.engine_semantics_version >= 21 and self.store.scalar("SELECT alive FROM agents WHERE id=?", (actor,)):
-            if not self.e.population.is_available(actor):
-                return None
         return self.store.query_one("SELECT * FROM agents WHERE id=? AND alive=1 AND age>=18", (actor,))
 
     def buyer_unavailable_at(self, agent_id, tick, event_id):
-        if self.e.engine_semantics_version >= 21:
-            if not self.e.population.history.is_living_resident(agent_id, tick, event_frontier=event_id-1):
-                return True
-            # The atomic death transition closes bids after opening the estate
-            # but before appending the final death event. Only an opening that
-            # already existed at this bid's ending can support that ordering.
-            return bool(self.store.scalar("SELECT c.id FROM estate_cases c JOIN events e ON e.id=c.completed_event_id "
-                "WHERE c.deceased_agent_id=? AND c.opened_tick<=? AND e.id<? "
-                "AND e.tick=c.opened_tick AND e.kind='estate_case_opened' AND e.phase='NIGHT_CLOSE' "
-                "AND e.subject_type='agent' AND e.subject_id=c.deceased_agent_id "
-                "AND json_extract(e.payload_json,'$.estate_id')=c.id "
-                "AND json_extract(e.payload_json,'$.agent_id')=c.deceased_agent_id", (agent_id, tick, event_id)))
         return bool(self.store.scalar("SELECT id FROM estate_cases WHERE deceased_agent_id=? AND opened_tick<=?", (agent_id, tick)))
 
     def _funded(self, bid):
@@ -164,8 +149,6 @@ class EstateAssetCustody:
         # A descendant can inherit through several branches. Rank their total
         # beneficial interest once, without multiplying it by their guardians.
         # Each authority still preserves its own exact recorded path and weight.
-        if self.e.engine_semantics_version >= 21:
-            result = [entry for entry in result if self.e.population.is_available(entry["actor_id"])]
         return sorted(result, key=lambda r: (r["guardian_id"] is not None,
             -beneficial_weights[r["beneficiary_id"]], r["beneficiary_id"], r["actor_id"], r["path"]))
 

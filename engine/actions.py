@@ -235,10 +235,25 @@ class ActionExecutor:
             return self._reject(tick, actor_id, action, f"invalid action envelope: {exc}", phase)
         action = envelope.engine_action()
         atype = envelope.action_type
+        pack_spec = self.e.packs.action_spec(atype) if getattr(self.e, "packs", None) is not None else None
         definition = None
-        if (self.engine_semantics_version >= 8 and atype in VALID_TYPES
+        if pack_spec is not None and pack_spec.validator is not None:
+            try:
+                validated = pack_spec.validator(dict(envelope.payload))
+            except (TypeError, ValueError) as exc:
+                return self._reject(
+                    tick, actor_id, action, f"invalid {atype} pack command: {exc}", phase)
+            action = {"type": atype, **validated}
+            if envelope.evidence_event_ids:
+                action["evidence_event_ids"] = list(envelope.evidence_event_ids)
+            if envelope.model_call_id is not None:
+                action["model_call_id"] = envelope.model_call_id
+            if envelope.rationale_summary:
+                action["rationale_summary"] = envelope.rationale_summary
+        elif (self.engine_semantics_version >= 8 and atype in VALID_TYPES
                 and not (atype in ESTATE_BID_TYPES
-                         and self.engine_semantics_version < 20)):
+                         and (self.engine_semantics_version < 20
+                              or not self.e.packs.is_enabled("estates")))):
             try:
                 definition, payload = self.command_registry.validate(
                     atype, envelope.payload, self.engine_semantics_version)
@@ -272,7 +287,8 @@ class ActionExecutor:
         # the exact legacy unknown-action rejection so stored 1-6 runs cannot
         # acquire a new result/event payload merely because the v7 handler is
         # now present in this binary.
-        if (atype not in VALID_TYPES
+        if pack_spec is None and (
+                atype not in VALID_TYPES
                 or (atype in COMMUNICATION_TYPES and self.engine_semantics_version < 8)
                 or (atype == "withdraw_savings" and self.engine_semantics_version < 7)
                 or (atype in {"buy_compute_plan", "cancel_compute_plan",
@@ -292,7 +308,8 @@ class ActionExecutor:
                     and self.engine_semantics_version < 17)
                 or (atype == "set_time_plan" and self.engine_semantics_version < 18)
                 or (atype in ESTATE_BID_TYPES
-                    and self.engine_semantics_version < 20)
+                    and (self.engine_semantics_version < 20
+                         or not self.e.packs.is_enabled("estates")))
                 or (atype in {"construct_building", "cancel_urban_construction", "demolish_building"} and self.engine_semantics_version < 13)):
             result = self._reject(tick, actor_id, action, f"unknown action type: {atype}", phase)
             self.store.update("action_proposals", proposal_id, validation_status="rejected",
@@ -314,8 +331,11 @@ class ActionExecutor:
             self.store.update("action_proposals", proposal_id, validation_status="rejected",
                               result_json=json.dumps(result, sort_keys=True))
             return result
-        handler_name = definition.handler_name if definition is not None else f"_do_{atype}"
-        handler = getattr(self, handler_name, None)
+        if pack_spec is not None:
+            handler = lambda t, aid, act, ph, _spec=pack_spec: _spec.handler(self.e, t, aid, act, ph)
+        else:
+            handler_name = definition.handler_name if definition is not None else f"_do_{atype}"
+            handler = getattr(self, handler_name, None)
         if handler is None:
             result = self._reject(tick, actor_id, action, f"unhandled action: {atype}", phase)
             self.store.update("action_proposals", proposal_id, validation_status="rejected",
@@ -458,7 +478,9 @@ class ActionExecutor:
                             )
         except Exception as exc:  # never let a bad action crash the tick
             self._invalidate_agent_cache()
-            self.e.firms._invalidate_firm_cache()
+            firms = getattr(self.e, "firms", None)
+            if firms is not None:
+                firms._invalidate_firm_cache()
             operational_log(logger, logging.ERROR, "action.execution.failed",
                             tick=tick, actor_id=actor_id, action_type=atype,
                             phase=phase, error_type=type(exc).__name__, error=str(exc))
@@ -486,7 +508,9 @@ class ActionExecutor:
             "set_policy_rate", "withdraw_savings", "hire", "quit_job", "fire",
             "accept_job_offer", "move_deposits", "transfer",
         }:
-            self.e.firms._invalidate_firm_cache()
+            firms = getattr(self.e, "firms", None)
+            if firms is not None:
+                firms._invalidate_firm_cache()
         if not result.get("ok"):
             self._reject(tick, actor_id, action, result.get("reason", "rejected"), phase)
         self.store.update(
@@ -990,9 +1014,6 @@ class ActionExecutor:
         lawyer = self._agent(lawyer_id) if lawyer_id else None
         if not lawyer or not lawyer["alive"] or (lawyer["occupation"] or "").lower() != "lawyer":
             return "a living lawyer is required to incorporate"
-        if self.engine_semantics_version >= 21 and (
-                int(lawyer["age"]) < 18 or not self.e.population.is_available(lawyer_id)):
-            return "a locally available adult lawyer is required to incorporate"
         name = str(action.get("name", "")).strip()[:60]
         if not name:
             return "company needs a name"

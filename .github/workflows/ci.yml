@@ -156,6 +156,10 @@ jobs:
           tests/test_world_os_v8_benchmarks.py
           tests/test_external_agent_gateway.py
           tests/test_architecture_boundaries.py
+          tests/test_ledger_properties.py
+          tests/test_credit_properties.py
+          tests/test_domain_packs.py
+          tests/test_strict_replay.py
           tests/test_week1_hardening.py
           tests/test_personal_names.py
           tests/test_hermes_citizens_operator.py
@@ -754,3 +758,25 @@ jobs:
       - name: Stop integration services
         if: always()
         run: docker rm -f ae-r22-ci-postgres ae-r22-ci-minio || true
+
+  quality-gate:
+    name: Kernel v2 lint and type-check ratchet
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install lint and type-check tools
+        run: |
+          python -m venv "$RUNNER_TEMP/quality-venv"
+          "$RUNNER_TEMP/quality-venv/bin/pip" install -q "ruff>=0.8,<1" "pyright>=1.1,<2"
+      - name: Run Ruff correctness gate across backend packages
+        run: |
+          "$RUNNER_TEMP/quality-venv/bin/ruff" check --select E9,F63,F7,F82 engine agents world server hosted llm run.py
+          "$RUNNER_TEMP/quality-venv/bin/ruff" check engine/packs engine/semantics.py engine/legacy_replay.py engine/ledger.py engine/core.py engine/wiring.py llm/budget.py llm/router.py llm/transport.py llm/replay_store.py world/bootstrap.py agents/prompt_slices.py
+      - name: Run Pyright on Kernel v2 modules
+        run: "$RUNNER_TEMP/quality-venv/bin/pyright"

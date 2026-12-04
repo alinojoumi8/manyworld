@@ -32,7 +32,7 @@ from hosted.artifacts import (
     restore_sqlite_snapshot,
     validate_snapshot_artifact_key,
 )
-from run import open_run
+from world.bootstrap import open_run
 from run_config import load_config
 from server.app import create_app
 from hosted.snapshot_retention import prune_local_snapshots

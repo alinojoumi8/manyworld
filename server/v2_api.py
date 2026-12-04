@@ -962,17 +962,6 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
 
     @router.get("/map")
     async def economic_map():
-        if semantics_version(store) >= 21:
-            # Keep the classic observer on the same committed population and
-            # privacy boundary as the canonical map.
-            envelope = await world_map_projection(tick='live', fork_id=None,
-                layers='regions,agents,organizations,places,presence,flows', population='core')
-            data = envelope['data']
-            return dict(enabled=bool(world.economy.regions.enabled), regions=data['regions'],
-                        core_agents=data['agents'], firms=data['organizations'], flows=data['flows'],
-                        places=data['places'], presence=data['presence'],
-                        population_summary=data['population_summary'],
-                        civic=world.economy.city.public_summary(store.tick))
         regions = world.economy.regions.region_state()
         hidden_homes = hidden_home_place_ids(store, store.tick)
         core_agents = [dict(row) for row in store.query(
@@ -1216,7 +1205,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         checkpoint = await world.checkpoint_async(store.tick, reason="god_mode_fork")
         if not checkpoint:
             raise HTTPException(status_code=500, detail="checkpoint failed")
-        from run import fork_run
+        from world.bootstrap import fork_run
         run_id = fork_run(str(checkpoint), data_dir=Path(store.path).parent)
         return {"parent_run_id": store.get_meta()["run_id"], "fork_tick": store.tick,
                 "run_id": run_id, "checkpoint": checkpoint}

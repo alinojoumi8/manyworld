@@ -68,10 +68,6 @@ class Genesis:
         self._population()
         self._firms()
         self._health_institutions()
-        if self.e.engine_semantics_version >= 21:
-            # Local services require origin-bound residence before selecting
-            # participants. The final genesis census follows city staff creation.
-            self.e.households.register_new_people(0, genesis=True)
         self.e.city.initialize(0)
         self.e.urban.initialize(0)
         self._social_graph()
@@ -150,6 +146,13 @@ class Genesis:
                 Leg(int(b["reserve_account_id"]), target, "initial reserves"),
                 Leg(ext, -target, "reserve endowment"),
             ], memo=f"endow reserves bank {bid}")
+            if getattr(self.e, "kernel_v2", False):
+                eq_ratio = float(self.config.get("banks", {}).get("initial_equity_ratio", 0.10))
+                eq_target = max(1_000_000, int(deposits * eq_ratio))
+                self.e.ledger.post(0, "equity_endowment", [
+                    Leg(int(b["equity_account_id"]), eq_target, "initial paid-in capital"),
+                    Leg(ext, -eq_target, "bank equity endowment"),
+                ], memo=f"endow equity bank {bid}")
 
     # ── institutional staff ──────────────────────────────────────────────────
     def _institutions(self) -> None:

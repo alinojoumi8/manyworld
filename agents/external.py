@@ -172,10 +172,6 @@ class ExternalAgentService:
         tier = str(tier)
         if tier not in TIER_SCOPES:
             raise ExternalAgentError(400, "invalid permission tier", "invalid_tier")
-        if (tier != 'observer' and self.economy.engine_semantics_version >= 21
-                and self.store.active_tick is not None):
-            raise ExternalAgentError(409, 'actor arrival requests require a committed day boundary',
-                                     'external_input_boundary')
         allowed = set(TIER_SCOPES[tier]) | {SCOPE_MODERATION}
         requested = _clean_scopes(scopes if scopes is not None else TIER_SCOPES[tier])
         if not set(requested).issubset(allowed):
@@ -620,9 +616,6 @@ class ExternalAgentService:
             f"{metric_filter}ORDER BY m.name LIMIT 100")}
         firm_statuses = ("operating", "listed")
         quote_metadata = ""
-        if self.economy.engine_semantics_version >= 21:
-            firm_statuses = ("private", "listed")
-            quote_metadata = ",f.currency_code,f.region_id,'posted_quote' AS price_basis"
         prices = [dict(row) for row in self.store.query(
             "SELECT f.id AS firm_id,f.name,f.sector,f.inventory,"
             "json_extract(f.product_json,'$.unit_price_cents') AS unit_price_cents"
@@ -1061,18 +1054,6 @@ class ExternalAgentService:
             if self._commons_factory is None:
                 raise RuntimeError("commons_factory is required to replay recorded Commons inputs")
             commons = self._commons_factory(self.economy)
-            if self.economy.engine_semantics_version >= 21:
-                # Inspect every actor before creating even the first entry or
-                # impression. A later invalid input must not leave a partial
-                # imported batch. Passive authors/owners are not acting here.
-                actors = {int(row["author_agent_id"]) for row in entry_rows}
-                actors.update(int(row["viewer_agent_id"]) for row in impression_groups)
-                actors.update(int(row["agent_id"]) for row in reaction_rows)
-                actors.update(int(row["subject_id"]) for row in conn.execute(
-                    "SELECT subject_id FROM events WHERE tick=? AND phase='COMMONS' "
-                    "AND subject_type='agent' AND subject_id IS NOT NULL", (completed_tick,)))
-                for actor_id in sorted(actors):
-                    commons._local_agent(actor_id)
             if not entry_rows and not impression_groups and not reaction_rows:
                 return
 
@@ -1214,14 +1195,6 @@ class ExternalAgentService:
             (auth["id"], key))
         if prior is not None:
             return self.receipt(auth, str(prior["id"]))
-        if self.economy.engine_semantics_version >= 21 and self.store.active_tick is not None:
-            raise ExternalAgentError(409, 'external actions require a committed day boundary',
-                                     'external_input_boundary')
-        if int(self.config.get("engine_semantics_version", 1)) >= 21:
-            requested_tick = submission.get("target_tick")
-            if type(requested_tick) is not int or not 1 <= requested_tick <= 2**63 - 1:
-                raise ExternalAgentError(400, "target_tick must be a positive integer",
-                                         "invalid_submission")
         actor_id = int(auth["actor_id"]) if auth.get("actor_id") is not None else None
         if actor_id is None:
             raise ExternalAgentError(409, "dedicated actor is not available", "actor_pending")

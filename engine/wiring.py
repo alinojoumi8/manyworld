@@ -3,6 +3,9 @@
 Separating subsystem construction and cross-subsystem hook binding from
 ``engine.core.Economy`` keeps the facade concise while preserving exact
 construction order and PRNG/replay semantics across all versions.
+
+Estate succession modules are consolidated behind the opt-in
+``engine.packs.estates.EstatesPack`` and wired through ``Economy.packs``.
 """
 from __future__ import annotations
 
@@ -18,15 +21,6 @@ from .construction import ConstructionEconomy
 from .credit import Bank
 from .daily_time import DailyTime
 from .earned_wages import EarnedWages
-from .estate_administration import EstateAdministration
-from .estate_cases import EstateCases
-from .estate_disputes import EstateDisputes
-from .estate_legal_work import EstateLegalWork
-from .estate_property import EstateProperty
-from .estate_property_sales import EstatePropertySales
-from .estate_securities import EstateSecurities
-from .estate_unlisted_sales import EstateUnlistedSales
-from .estates import CashEstates
 from .exchange import Exchange
 from .families import HouseholdDecisions
 from .firms import Firms
@@ -41,8 +35,8 @@ from .legal_authority import LegalDecisionAuthority
 from .legal_representation import LegalRepresentation
 from .lifecycle import Lifecycle
 from .politics import PoliticalEconomy
-from .project_rights import ProjectRights
 from .regions import RegionalEconomy
+from .semantics import is_kernel_v2
 from .startups import StartupLifecycle
 from .store import Store
 from .urban_development import UrbanDevelopment
@@ -64,9 +58,18 @@ def wire_core_institutions(
     )
     city_enabled = semantics >= 12 and bool(config.get("city", {}).get("enabled", False))
     seed = int(config.get("seed", 42))
+    ledger_cfg = config.get("ledger") if isinstance(config.get("ledger"), dict) else {}
+    enforce_non_negative = bool(
+        ledger_cfg.get("enforce_non_negative_balances", is_kernel_v2(config))
+    )
+    allow_negative_equity = bool(ledger_cfg.get("allow_negative_equity", False))
 
     economy.business_control = BusinessControl(economy)
-    economy.ledger = Ledger(store)
+    economy.ledger = Ledger(
+        store,
+        enforce_non_negative_balances=enforce_non_negative,
+        allow_negative_equity=allow_negative_equity,
+    )
     cb = config.get("exchange", {}).get("circuit_breaker_drop")
     economy.exchange = Exchange(
         store,
@@ -143,25 +146,19 @@ def wire_core_institutions(
 
 
 def wire_civic_and_estate_services(economy: Any, config: dict) -> None:
-    """Instantiate city, daily-time, estate, civic, urban, and ballot modules."""
+    """Instantiate city, daily-time, civic, legal, urban, and ballot modules.
+
+    The 10 estate succession modules are instantiated and configured by
+    ``EstatesPack`` via ``economy.packs.wire_all(economy)``.
+    """
     economy.city = City(economy, config.get("city"))
     economy.construction = ConstructionEconomy(economy, config.get("construction"))
     economy.daily_time = DailyTime(economy, config.get("daily_time"))
     economy.earned_wages = EarnedWages(economy, economy.daily_time.p["normal_workday_minutes"])
-    economy.cash_estates = CashEstates(economy)
-    economy.project_rights = ProjectRights(economy)
-    economy.estate_cases = EstateCases(economy)
     economy.civic_authority = CivicAuthority(economy)
     economy.legal_awards = LegalAwards(economy)
     economy.wage_awards = WageAwards(economy)
-    economy.estate_disputes = EstateDisputes(economy)
-    economy.estate_securities = EstateSecurities(economy)
-    economy.estate_property = EstateProperty(economy)
-    economy.estate_property_sales = EstatePropertySales(economy)
-    economy.estate_unlisted_sales = EstateUnlistedSales(economy)
-    economy.estate_administration = EstateAdministration(economy)
     economy.legal_representation = LegalRepresentation(economy)
-    economy.estate_legal_work = EstateLegalWork(economy)
     economy.legal_authority = LegalDecisionAuthority(economy)
     economy.urban = UrbanDevelopment(economy)
     economy.ballots = RecordedBallots(economy)
@@ -174,19 +171,12 @@ def bind_cross_subsystem_hooks(economy: Any) -> None:
     economy.firms.urban = economy.urban
 
     economy.lifecycle.earned_wages = economy.earned_wages
-    economy.lifecycle.cash_estates = economy.cash_estates
-    economy.lifecycle.project_rights = economy.project_rights
-    economy.lifecycle.estate_cases = economy.estate_cases
     economy.lifecycle.business_control = economy.business_control
     economy.lifecycle.urban = economy.urban
 
     economy.legal.awards = economy.legal_awards
     economy.legal.representation = economy.legal_representation
     economy.legal.authority = economy.legal_authority
-    economy.exchange.estate_securities = economy.estate_securities
-
-    if economy.estate_cases.enabled:
-        economy.ledger.cash_receipt_hook = economy.estate_cases.cash_received
 
     for institution in (
         economy.firms,

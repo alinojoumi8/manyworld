@@ -121,7 +121,7 @@ Stop the server with `Ctrl+C` before launching another profile.
 | **Multi-region law, contracts & politics** | `python run.py --config runs/v2-institutional-rehearsal.yaml` | None |
 | **Play as a citizen yourself** | `python run.py --config runs/participant.yaml` | None |
 | **1,000-agent benchmark gate (`<100ms` p95)** | `python scripts/benchmark_world_state.py --agents 1000 --ticks 30 --compare-baseline` | None |
-| **Bring local or hosted AI models** | [Provider configuration](docs/configuration.md) · [`runs/v2-live-minimax.yaml`](runs/v2-live-minimax.yaml) | Profile-dependent *(explicit spending cap)* |
+| **Bring local or hosted AI models** | [Provider configuration](docs/configuration.md) · [`runs/v2-live-minimax.yaml`](runs/v2-live-minimax.yaml) | Profile-dependent *($150 cap on MiniMax profile)* |
 | **Connect your own external agent (MCP / REST)** | [Client quickstart](clients/README.md) | Depends on your agent |
 
 > [!CAUTION]
