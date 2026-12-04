@@ -198,7 +198,13 @@ class CausalLinkService:
             )
             for row in rows:
                 edge_id = int(row["id"])
+                if row["source_kind"] == current_kind and row["source_id"] == current_id:
+                    neighbor = (str(row["target_kind"]), str(row["target_id"]))
+                else:
+                    neighbor = (str(row["source_kind"]), str(row["source_id"]))
                 if edge_id in seen_edge_ids:
+                    if neighbor in visited:
+                        cycles.append({"kind": neighbor[0], "id": neighbor[1], "cycle": True})
                     continue
                 if len(edges) >= max_edges:
                     truncated = True
@@ -206,10 +212,6 @@ class CausalLinkService:
                 seen_edge_ids.add(edge_id)
                 edge = dict(row)
                 edges.append(edge)
-                if row["source_kind"] == current_kind and row["source_id"] == current_id:
-                    neighbor = (str(row["target_kind"]), str(row["target_id"]))
-                else:
-                    neighbor = (str(row["source_kind"]), str(row["source_id"]))
                 if neighbor in visited:
                     cycles.append({"kind": neighbor[0], "id": neighbor[1], "cycle": True})
                     continue
