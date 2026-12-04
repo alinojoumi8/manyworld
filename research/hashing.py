@@ -25,6 +25,14 @@ FRONTIER_TABLES = {"frontier_sites", "frontier_settlements", "frontier_residence
 URBAN_CONTRACT_PATH = Path(__file__).with_name("hash-contract-v9.json")
 URBAN_TABLES = {"urban_parcels", "urban_construction_projects", "urban_construction_receipts", "urban_projection_history"}
 POPULATION_CONTRACT_PATH = Path(__file__).with_name("hash-contract-v8.json")
+FTS5_MEMORY_INDEX_TABLES = frozenset({
+    "memories_fts",
+    "memories_fts_config",
+    "memories_fts_data",
+    "memories_fts_docsize",
+    "memories_fts_idx",
+    "memories_fts_state",
+})
 
 
 class HashContractError(RuntimeError):
@@ -134,10 +142,13 @@ def _contract_inventory(connection: sqlite3.Connection, contract: dict) -> list[
 def _compatible_extensions(contract: dict) -> tuple[set[str], dict[str, set[str]]]:
     if contract.get("id") == "hash-contract-v10":
         tables, columns = _compatible_extensions(load_hash_contract(V2_CONTRACT_PATH))
-        return tables - FRONTIER_TABLES, {key: names - ({"created_tick"} if key == "regions" else set()) for key, names in columns.items()}
+        return (
+            (tables - FRONTIER_TABLES) | FTS5_MEMORY_INDEX_TABLES,
+            {key: names - ({"created_tick"} if key == "regions" else set()) for key, names in columns.items()},
+        )
     tables, columns = _legacy_compatible_extensions(contract)
     columns.setdefault("regions", set()).add("created_tick")
-    return tables | FRONTIER_TABLES, columns
+    return tables | FRONTIER_TABLES | FTS5_MEMORY_INDEX_TABLES, columns
 
 
 def _legacy_compatible_extensions(contract: dict) -> tuple[set[str], dict[str, set[str]]]:

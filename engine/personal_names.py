@@ -22,12 +22,16 @@ LAST_NAMES = (
 ).split()
 
 
+_ROLE_LABEL_RE = re.compile(
+    r"(?:House Member \d+|Senate Member \d+|Registered Lobbyist \d+|"
+    r"Officer \d+|(?:Editor|Reporter) (?:The Ledger|Commons Dispatch)|"
+    r"Director Northstar .+|Exchange Operator|VC Partner|Agent \d+)"
+)
+
+
 def is_role_label(name: str) -> bool:
     value = str(name or "").strip()
-    return not value or bool(re.fullmatch(
-        r"(?:House Member \d+|Senate Member \d+|Registered Lobbyist \d+|"
-        r"Officer \d+|(?:Editor|Reporter) (?:The Ledger|Commons Dispatch)|"
-        r"Director Northstar .+|Exchange Operator|VC Partner|Agent \d+)", value))
+    return not value or bool(_ROLE_LABEL_RE.fullmatch(value))
 
 
 def assign_personal_names(store, config: dict, tick: int) -> int:
@@ -36,13 +40,16 @@ def assign_personal_names(store, config: dict, tick: int) -> int:
             or settings.get("version") != 1
             or tick < int(settings.get("activation_tick", 0))):
         return 0
-    people = store.query("SELECT id,name FROM agents ORDER BY id")
-    used = {str(row["name"]).casefold() for row in people if not is_role_label(row["name"])}
+    if hasattr(store, "query_tuples"):
+        people = store.query_tuples("SELECT id,name FROM agents ORDER BY id")
+    else:
+        people = [(row["id"], row["name"]) for row in store.query("SELECT id,name FROM agents ORDER BY id")]
+    pending = [(int(aid), name) for aid, name in people if is_role_label(name)]
+    if not pending:
+        return 0
+    used = {str(name).casefold() for _, name in people if not is_role_label(name)}
     renamed = 0
-    for person in people:
-        if not is_role_label(person["name"]):
-            continue
-        identity = int(person["id"])
+    for identity, prev_name in pending:
         digest = hashlib.sha256(f"personal-name-v1:{config.get('seed', 42)}:{identity}".encode()).digest()
         start = int.from_bytes(digest[:8], "big")
         count = len(FIRST_NAMES) * len(LAST_NAMES)
@@ -61,7 +68,7 @@ def assign_personal_names(store, config: dict, tick: int) -> int:
             name = f"{FIRST_NAMES[identity % len(FIRST_NAMES)]} {middle}. {LAST_NAMES[identity % len(LAST_NAMES)]}"
         store.update("agents", identity, name=name)
         store.log_event(tick, "agent_personal_name_assigned", {
-            "agent_id": identity, "previous_name": person["name"], "name": name,
+            "agent_id": identity, "previous_name": prev_name, "name": name,
             "naming_version": 1,
         }, phase="NIGHT_CLOSE", subject_type="agent", subject_id=identity)
         used.add(name.casefold())

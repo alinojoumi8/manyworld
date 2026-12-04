@@ -214,6 +214,10 @@ class ContextBuilder:
         self.inventory_aware_shopping_reserve_bps = reserve_bps
         self._decision_cohort_tick: int | None = None
         self._decision_shoppers_by_region: dict[int | None, int] = {}
+        self._cadence_cache: dict[str, dict] = {}
+        self._diet_cache: dict[str, frozenset[int]] = {}
+        self._recovery_cache_tick: int | None = None
+        self._recovery_cache_value: dict | None = None
         self.communication_projection = AgentKnowledgeProjection(self.store, config)
         self.citizen_bank_visibility = str(
             config.get("information", {}).get(
@@ -226,14 +230,58 @@ class ContextBuilder:
 
     def _active_recovery_settings(self, tick: int) -> dict | None:
         """Return the opt-in supply profile only after its activation tick."""
+        t = int(tick)
+        if self._recovery_cache_tick == t:
+            return self._recovery_cache_value
         settings = recovery_settings(self.config)
-        if bool(settings["enabled"]) and int(tick) >= int(settings["activation_tick"]):
-            return settings
-        return None
+        value = settings if (bool(settings["enabled"]) and t >= int(settings["activation_tick"])) else None
+        self._recovery_cache_tick = t
+        self._recovery_cache_value = value
+        return value
+
+    def _parse_cadence(self, raw) -> dict:
+        if not raw:
+            return {}
+        if isinstance(raw, dict):
+            return raw
+        cached = self._cadence_cache.get(raw)
+        if cached is not None:
+            return cached
+        parsed = load_json(raw, {}) or {}
+        if len(self._cadence_cache) < 256:
+            self._cadence_cache[raw] = parsed
+        return parsed
+
+    def _parse_diet(self, raw) -> frozenset[int]:
+        if not raw or raw == "[]":
+            return frozenset()
+        if isinstance(raw, str):
+            cached = self._diet_cache.get(raw)
+            if cached is not None:
+                return cached
+            parsed = frozenset(int(x) for x in (load_json(raw, ()) or ()))
+            if len(self._diet_cache) < 256:
+                self._diet_cache[raw] = parsed
+            return parsed
+        return frozenset(int(x) for x in (load_json(raw, ()) or ()))
+
+    def _ws(self, tick: Optional[int] = None, *, agent_id: Optional[int] = None):
+        ws = getattr(self.e, "world_state", None)
+        if ws is None or not ws.valid:
+            return None
+        if tick is not None and ws.tick != int(tick):
+            return None
+        if (
+            agent_id is not None
+            and ws.cohort_agent_ids is not None
+            and int(agent_id) not in ws.cohort_agent_ids
+        ):
+            return None
+        return ws
 
     # ── public: assemble per-role context ────────────────────────────────────
     def prepare_decision_cohort(self, agents, tick: int) -> None:
-        """Cache the morning shopper cohort used for per-capita stock guidance."""
+        """Cache the morning shopper cohort and hydrate per-tick WorldState."""
         shoppers: dict[int | None, int] = {}
         for agent in agents:
             if (
@@ -251,6 +299,16 @@ class ContextBuilder:
             shoppers[region_id] = shoppers.get(region_id, 0) + 1
         self._decision_cohort_tick = int(tick)
         self._decision_shoppers_by_region = shoppers
+        ws = getattr(self.e, "world_state", None)
+        if ws is not None and ws.enabled:
+            ws.hydrate(
+                int(tick),
+                cohort_ids=(int(agent["id"]) for agent in agents),
+                business_control_table=self.e.business_control.table,
+                business_control_column=self.e.business_control.column,
+                semantics_version=self.engine_semantics_version,
+                include_memories=True,
+            )
 
     def _workforce_recovery_enabled(
             self, tick: int, sector: str | None = None) -> bool:
@@ -299,7 +357,10 @@ class ContextBuilder:
             ctx = self._citizen_context(
                 agent_row, tick, recovery_settings_at_tick=recovery,
                 retrieve_memories=retrieve_memories, read_only=read_only)
-            if firm_id is not None:
+            ws = self._ws(tick)
+            if ws is not None:
+                firm = ws.controller_firm(int(agent_row["id"]), firm_id)
+            elif firm_id is not None:
                 firm = self.store.query_one(
                     f"SELECT * FROM {self.e.business_control.table} WHERE id=? AND {self.e.business_control.column}=? "
                     "AND status<>'bankrupt'",
@@ -587,7 +648,11 @@ class ContextBuilder:
         role = agent_row["role"]
         if role in ("central_banker", "credit_officer", "vc_partner", "lawyer"):
             return role
-        if self.store.query_one(f"SELECT 1 FROM {self.e.business_control.table} WHERE {self.e.business_control.column}=? AND status<>'bankrupt'",
+        ws = self._ws()
+        if ws is not None:
+            if ws.controller_firm(int(agent_row["id"])) is not None:
+                return "founder"
+        elif self.store.query_one(f"SELECT 1 FROM {self.e.business_control.table} WHERE {self.e.business_control.column}=? AND status<>'bankrupt'",
                                 (agent_row["id"],)):
             return "founder"
         if role == "permit_clerk":
@@ -603,41 +668,64 @@ class ContextBuilder:
         if recovery_settings_at_tick is None:
             recovery_settings_at_tick = self._active_recovery_settings(tick)
         agent_id = int(a["id"])
-        if self.local_currency_action_surfaces:
-            checking = self.store.query_one(
-                "SELECT ac.* FROM agents ag JOIN accounts ac ON ac.id=ag.checking_account_id "
-                "WHERE ag.id=? AND ac.owner_type='agent' AND ac.owner_id=?",
-                (agent_id, agent_id))
-            if checking is None:
-                checking = self.store.query_one(
-                    "SELECT * FROM accounts WHERE owner_type='agent' AND owner_id=? "
-                    "AND kind='checking' ORDER BY id LIMIT 1", (agent_id,))
+        ws = self._ws(tick, agent_id=agent_id)
+        if ws is not None:
+            checking = ws.agent_checking_account(
+                a, local_currency_action_surfaces=self.local_currency_action_surfaces
+            )
+            cash = int(checking["balance_cents"]) if checking else 0
+            bank_id = int(checking["bank_id"]) if checking and checking["bank_id"] is not None else None
+            currency_code = str(checking["currency_code"] or "USD") if checking else "USD"
+            savings_balance = (
+                ws.agent_savings_balance(a) if self.engine_semantics_version >= 7 else 0
+            )
+            debt = ws.agent_debt.get(agent_id, 0)
+            emp = ws.active_employment_by_agent.get(agent_id)
+            shares = dict(ws.agent_shares.get(agent_id, {}))
+            insured = agent_id in ws.insured_agent_ids
+            net_worth = ws.agent_net_worth(agent_id)
+            policy_rate = ws.policy_rate_bps()
         else:
-            checking = self.store.query_one(
-                "SELECT * FROM accounts WHERE owner_type='agent' AND owner_id=? AND kind='checking' "
-                "ORDER BY balance_cents DESC LIMIT 1", (agent_id,))
-        cash = int(checking["balance_cents"]) if checking else 0
-        bank_id = int(checking["bank_id"]) if checking and checking["bank_id"] is not None else None
-        currency_code = str(checking["currency_code"] or "USD") if checking else "USD"
-        savings_balance = 0
-        if self.engine_semantics_version >= 7:
-            savings_balance = int(self.store.scalar(
-                "SELECT ac.balance_cents FROM agents ag JOIN accounts ac "
-                "ON ac.id=ag.savings_account_id WHERE ag.id=? "
-                "AND ac.owner_type='agent' AND ac.owner_id=ag.id AND ac.kind='savings'",
-                (agent_id,), default=0) or 0)
-        debt = int(self.store.scalar(
-            "SELECT COALESCE(SUM(outstanding_cents),0) FROM loans "
-            "WHERE borrower_type='agent' AND borrower_id=? AND status='active'", (agent_id,), default=0))
-        emp = self.store.query_one(
-            "SELECT * FROM employments WHERE agent_id=? AND status='active' LIMIT 1", (agent_id,))
-        shares = {str(r["firm_id"]): int(r["qty"]) for r in self.store.query(
-            "SELECT firm_id, qty FROM shares WHERE holder_type='agent' AND holder_id=?", (agent_id,))}
+            if self.local_currency_action_surfaces:
+                checking = self.store.query_one(
+                    "SELECT ac.* FROM agents ag JOIN accounts ac ON ac.id=ag.checking_account_id "
+                    "WHERE ag.id=? AND ac.owner_type='agent' AND ac.owner_id=?",
+                    (agent_id, agent_id))
+                if checking is None:
+                    checking = self.store.query_one(
+                        "SELECT * FROM accounts WHERE owner_type='agent' AND owner_id=? "
+                        "AND kind='checking' ORDER BY id LIMIT 1", (agent_id,))
+            else:
+                checking = self.store.query_one(
+                    "SELECT * FROM accounts WHERE owner_type='agent' AND owner_id=? AND kind='checking' "
+                    "ORDER BY balance_cents DESC LIMIT 1", (agent_id,))
+            cash = int(checking["balance_cents"]) if checking else 0
+            bank_id = int(checking["bank_id"]) if checking and checking["bank_id"] is not None else None
+            currency_code = str(checking["currency_code"] or "USD") if checking else "USD"
+            savings_balance = 0
+            if self.engine_semantics_version >= 7:
+                savings_balance = int(self.store.scalar(
+                    "SELECT ac.balance_cents FROM agents ag JOIN accounts ac "
+                    "ON ac.id=ag.savings_account_id WHERE ag.id=? "
+                    "AND ac.owner_type='agent' AND ac.owner_id=ag.id AND ac.kind='savings'",
+                    (agent_id,), default=0) or 0)
+            debt = int(self.store.scalar(
+                "SELECT COALESCE(SUM(outstanding_cents),0) FROM loans "
+                "WHERE borrower_type='agent' AND borrower_id=? AND status='active'", (agent_id,), default=0))
+            emp = self.store.query_one(
+                "SELECT * FROM employments WHERE agent_id=? AND status='active' LIMIT 1", (agent_id,))
+            shares = {str(r["firm_id"]): int(r["qty"]) for r in self.store.query(
+                "SELECT firm_id, qty FROM shares WHERE holder_type='agent' AND holder_id=?", (agent_id,))}
+            insured = self.store.query_one(
+                "SELECT 1 FROM insurance_policies WHERE agent_id=? AND status='active'",
+                (agent_id,)) is not None
+            net_worth = self.e.ledger.net_worth_agent(agent_id)
+            policy_rate = self.e.policy_rate_bps()
         listed_firms = self._listed_firms(
             tick, currency_code if self.local_currency_action_surfaces else None)
-        beliefs = self.mem.get_beliefs(agent_id)
+        beliefs = self.mem.get_beliefs(agent_id, tick=tick)
 
-        cadence = load_json(a["cadence_json"], {}) or {}
+        cadence = self._parse_cadence(a["cadence_json"])
         portfolio_every = int(cadence.get("portfolio", 7))
         portfolio_day = (tick % max(1, portfolio_every)) == (agent_id % max(1, portfolio_every))
         price_discovery_day = self.engine_semantics_version >= 7 and any(
@@ -653,16 +741,14 @@ class ContextBuilder:
         heard = self._heard(agent_id, tick)
         # Catalogs need action terms, not a simulated act of remembering.
         memories = (self.mem.retrieve(agent_id, tick, k=6,
-                    query_entities=self._query_entities(bank_id), mark_access=not read_only) if retrieve_memories else [])
+                    query_entities=self._query_entities(bank_id), mark_access=not read_only,
+                    texts_only=True) if retrieve_memories else [])
 
-        insured = self.store.query_one(
-            "SELECT 1 FROM insurance_policies WHERE agent_id=? AND status='active'",
-            (agent_id,)) is not None
         goods_offers = self._goods_offers(
             currency_code if self.local_currency_action_surfaces else None)
         state = {"checking_balance": cash, "bank_id": bank_id, "debt": debt,
                  "employed": emp is not None, "wage": int(emp["wage_cents"]) if emp else 0,
-                 "net_worth": self.e.ledger.net_worth_agent(agent_id), "shares": shares}
+                 "net_worth": net_worth, "shares": shares}
         if self.engine_semantics_version >= 7:
             state["savings_balance"] = savings_balance
         if self.local_currency_action_surfaces:
@@ -693,8 +779,8 @@ class ContextBuilder:
                 currency_code=currency_code if self.local_currency_action_surfaces else None),
             "news": self._news_for(a, tick),
             "heard": heard,
-            "memories": [m["text"] for m in memories],
-            "policy_rate_bps": self.e.policy_rate_bps(),
+            "memories": memories,
+            "policy_rate_bps": policy_rate,
             "metrics": self._metrics_snapshot(tick),
             "portfolio_day": portfolio_day,
             "career_day": career_day,
@@ -704,12 +790,21 @@ class ContextBuilder:
             # Own active applications only, bounded to the already visible jobs.
             # Historical policies keep their original observation hashes.
             visible_jobs = [job["job_id"] for job in context["jobs"]]
-            marks = ",".join("?" for _ in visible_jobs)
-            context["pending_job_ids"] = [int(row["job_id"]) for row in self.store.query(
-                "SELECT DISTINCT job_id FROM applications WHERE agent_id=? "
-                "AND state IN ('pending','negotiating') "
-                f"AND job_id IN ({marks}) ORDER BY job_id",
-                (agent_id, *visible_jobs))] if visible_jobs else []
+            if not visible_jobs:
+                context["pending_job_ids"] = []
+            elif ws is not None:
+                pending = ws.pending_applications_by_agent.get(agent_id)
+                context["pending_job_ids"] = (
+                    sorted(jid for jid in set(visible_jobs) if jid in pending)
+                    if pending else []
+                )
+            else:
+                marks = ",".join("?" for _ in visible_jobs)
+                context["pending_job_ids"] = [int(row["job_id"]) for row in self.store.query(
+                    "SELECT DISTINCT job_id FROM applications WHERE agent_id=? "
+                    "AND state IN ('pending','negotiating') "
+                    f"AND job_id IN ({marks}) ORDER BY job_id",
+                    (agent_id, *visible_jobs))]
         if recovery_settings_at_tick is not None:
             context["supply_recovery"] = {"active": True}
         if self.engine_semantics_version >= 7:
@@ -804,26 +899,30 @@ class ContextBuilder:
     def _legal_work(self, a, tick: int) -> dict:
         """Expose unresolved, actor-authorized legal work from durable events."""
         agent_id = int(a["id"])
-        wage_scope_filter = ""
-        if self.engine_semantics_version >= 20:
-            wage_scope_filter = (
-                "AND NOT EXISTS (SELECT 1 FROM legal_wage_scopes s JOIN legal_matters m ON m.id=s.matter_id "
-                "WHERE s.claim_id=CAST(json_extract(e.payload_json,'$.claim_id') AS INTEGER) "
-                "AND m.status NOT IN ('decided','dismissed','settled')) "
-                "AND (SELECT COALESCE(SUM(earned_cents),0) FROM wage_accruals wa "
-                "WHERE wa.claim_id=CAST(json_extract(e.payload_json,'$.claim_id') AS INTEGER) "
-                "AND wa.id<=CAST(json_extract(e.payload_json,'$.through_accrual_id') AS INTEGER)) > "
-                "(SELECT c.paid_cents+c.written_off_cents+COALESCE((SELECT SUM(n.removed_cents) "
-                "FROM wage_claim_novations n WHERE n.claim_id=c.id),0) FROM wage_claims c "
-                "WHERE c.id=CAST(json_extract(e.payload_json,'$.claim_id') AS INTEGER)) "
-            )
-        missed = self.store.query_one(
-            "SELECT e.id,e.payload_json FROM events e "
-            "WHERE e.kind='wage_missed' "
-            "AND CAST(json_extract(e.payload_json,'$.agent_id') AS INTEGER)=? "
-            "AND NOT EXISTS (SELECT 1 FROM legal_matters m "
-            "WHERE CAST(json_extract(m.metadata_json,'$.source_event_id') AS INTEGER)=e.id) "
-            f"{wage_scope_filter}ORDER BY e.id LIMIT 1", (agent_id,))
+        ws = self._ws(tick, agent_id=agent_id)
+        if ws is not None and ws.wage_missed_hydrated and self.engine_semantics_version < 20:
+            missed = ws.unfiled_wage_missed_by_agent.get(agent_id)
+        else:
+            wage_scope_filter = ""
+            if self.engine_semantics_version >= 20:
+                wage_scope_filter = (
+                    "AND NOT EXISTS (SELECT 1 FROM legal_wage_scopes s JOIN legal_matters m ON m.id=s.matter_id "
+                    "WHERE s.claim_id=CAST(json_extract(e.payload_json,'$.claim_id') AS INTEGER) "
+                    "AND m.status NOT IN ('decided','dismissed','settled')) "
+                    "AND (SELECT COALESCE(SUM(earned_cents),0) FROM wage_accruals wa "
+                    "WHERE wa.claim_id=CAST(json_extract(e.payload_json,'$.claim_id') AS INTEGER) "
+                    "AND wa.id<=CAST(json_extract(e.payload_json,'$.through_accrual_id') AS INTEGER)) > "
+                    "(SELECT c.paid_cents+c.written_off_cents+COALESCE((SELECT SUM(n.removed_cents) "
+                    "FROM wage_claim_novations n WHERE n.claim_id=c.id),0) FROM wage_claims c "
+                    "WHERE c.id=CAST(json_extract(e.payload_json,'$.claim_id') AS INTEGER)) "
+                )
+            missed = self.store.query_one(
+                "SELECT e.id,e.payload_json FROM events e "
+                "WHERE e.kind='wage_missed' "
+                "AND CAST(json_extract(e.payload_json,'$.agent_id') AS INTEGER)=? "
+                "AND NOT EXISTS (SELECT 1 FROM legal_matters m "
+                "WHERE CAST(json_extract(m.metadata_json,'$.source_event_id') AS INTEGER)=e.id) "
+                f"{wage_scope_filter}ORDER BY e.id LIMIT 1", (agent_id,))
         if not missed:
             return {"eligible_actions": [],
                     "rule": "copy at most one supplied action exactly"}
@@ -1117,6 +1216,9 @@ class ContextBuilder:
         }
 
     def _insurance_offer(self, currency_code: str | None = None) -> Optional[dict]:
+        ws = self._ws()
+        if ws is not None:
+            return ws.insurance_offer(self.e.lifecycle.h, currency_code)
         currency_clause = " AND currency_code=?" if currency_code is not None else ""
         params = (currency_code,) if currency_code is not None else ()
         insurer = self.store.query_one(
@@ -1136,6 +1238,9 @@ class ContextBuilder:
         return ents
 
     def _heard(self, agent_id: int, tick: int) -> list[dict]:
+        ws = self._ws(tick)
+        if ws is not None:
+            return list(ws.rumor_heard_by_agent.get(int(agent_id), ()))
         rows = self.store.query(
             "SELECT text, entities_json FROM memories WHERE agent_id=? AND tick>=? AND kind='observation'",
             (agent_id, tick - 1))
@@ -1151,6 +1256,9 @@ class ContextBuilder:
         return heard
 
     def _goods_offers(self, currency_code: str | None = None) -> list[dict]:
+        ws = self._ws()
+        if ws is not None:
+            return ws.goods_offers(self.engine_semantics_version, currency_code)
         inventory_clause = "inventory>0" if self.engine_semantics_version >= 2 else "inventory>=0"
         currency_clause = " AND currency_code=?" if currency_code is not None else ""
         params = (currency_code,) if currency_code is not None else ()
@@ -1171,6 +1279,9 @@ class ContextBuilder:
 
     def _open_jobs(self, currency_code: str | None = None, *,
                    applicant_agent_id: int | None = None) -> list[dict]:
+        ws = self._ws()
+        if ws is not None:
+            return ws.open_jobs_for(currency_code, applicant_agent_id=applicant_agent_id)
         currency_clause = " AND f.currency_code=?" if currency_code is not None else ""
         own_firm_clause = (
             " AND COALESCE(f.founder_agent_id,0)<>?"
@@ -1203,6 +1314,9 @@ class ContextBuilder:
         if (self.engine_semantics_version >= 21
                 and not self.e.population.is_available(agent_id)):
             return []
+        ws = self._ws()
+        if ws is not None:
+            return list(ws.pending_job_offers_by_agent.get(int(agent_id), ()))
         rows = self.store.query(
             "SELECT jo.id AS offer_id,jo.application_id,jo.wage_cents,"
             "jo.proposer_agent_id,ap.job_id,j.firm_id,j.title,j.wage_cents AS posted_wage,"
@@ -1224,6 +1338,9 @@ class ContextBuilder:
         } for row in rows]
 
     def _ipo_offerings(self, currency_code: str | None = None) -> list[dict]:
+        ws = self._ws()
+        if ws is not None:
+            return ws.ipo_offerings_for(currency_code)
         currency_clause = " AND f.currency_code=?" if currency_code is not None else ""
         params = (currency_code,) if currency_code is not None else ()
         rows = self.store.query(
@@ -1244,6 +1361,9 @@ class ContextBuilder:
         } for row in rows]
 
     def _listed_firms(self, tick: int, currency_code: str | None = None) -> list[dict]:
+        ws = self._ws(tick)
+        if ws is not None:
+            return ws.listed_firms(tick, currency_code)
         out = []
         currency_clause = " AND currency_code=?" if currency_code is not None else ""
         params = (currency_code,) if currency_code is not None else ()
@@ -1281,6 +1401,14 @@ class ContextBuilder:
         own_bank_id: Optional[int] = None,
         currency_code: str | None = None,
     ) -> list[dict]:
+        ws = self._ws()
+        if ws is not None:
+            return ws.bank_views(
+                visibility,
+                semantics_version=self.engine_semantics_version,
+                own_bank_id=own_bank_id,
+                currency_code=currency_code,
+            )
         out = []
         currency_clause = " WHERE currency_code=?" if currency_code is not None else ""
         params = (currency_code,) if currency_code is not None else ()
@@ -1552,20 +1680,27 @@ class ContextBuilder:
             })
 
     def _news_for(self, a, tick: int) -> list[dict]:
-        diet = set(load_json(a["media_diet_json"], []) or [])
+        diet = self._parse_diet(a["media_diet_json"])
+        ws = self._ws(tick)
         if self.engine_semantics_version >= 4:
-            # In v2 an article is visible only after a persisted exposure.  This
-            # is the information-asymmetry boundary: querying the newsroom is
-            # not equivalent to an agent having observed every publication.
-            rows = self.store.query(
-                "SELECT n.* FROM information_exposures e "
-                "JOIN information_items i ON i.id=e.item_id "
-                "JOIN news_articles n ON n.id=i.news_article_id "
-                "WHERE e.agent_id=? AND e.tick>=? ORDER BY e.tick DESC, e.id DESC LIMIT 12",
-                (int(a["id"]), tick - 1))
+            if ws is not None and ws.news_exposures_hydrated:
+                rows = ws.recent_news_exposures_by_agent.get(int(a["id"]), ())
+            else:
+                # In v2 an article is visible only after a persisted exposure.  This
+                # is the information-asymmetry boundary: querying the newsroom is
+                # not equivalent to an agent having observed every publication.
+                rows = self.store.query(
+                    "SELECT n.* FROM information_exposures e "
+                    "JOIN information_items i ON i.id=e.item_id "
+                    "JOIN news_articles n ON n.id=i.news_article_id "
+                    "WHERE e.agent_id=? AND e.tick>=? ORDER BY e.tick DESC, e.id DESC LIMIT 12",
+                    (int(a["id"]), tick - 1))
         else:
-            rows = self.store.query(
-                "SELECT * FROM news_articles WHERE tick>=? ORDER BY tick DESC LIMIT 12", (tick - 1,))
+            if ws is not None:
+                rows = ws.recent_news
+            else:
+                rows = self.store.query(
+                    "SELECT * FROM news_articles WHERE tick>=? ORDER BY tick DESC LIMIT 12", (tick - 1,))
         out = []
         for r in rows:
             if diet and int(r["outlet_id"]) not in diet:
@@ -1576,6 +1711,11 @@ class ContextBuilder:
         return out
 
     def _metrics_snapshot(self, tick: int) -> dict:
+        ws = self._ws(tick)
+        if ws is not None:
+            target = float(
+                self.config.get("central_bank", {}).get("target_inflation", 0.02))
+            return ws.metrics_snapshot(self.engine_semantics_version, target)
         names = [
             "cpi", "cpi_yoy", "inflation_30d", "unemployment", "index",
             "index_change_10", "gdp_proxy", "gdp_proxy_30d", "labor_income",
@@ -1595,6 +1735,9 @@ class ContextBuilder:
         """Bounded annual policy signal without pretending short runs are YoY."""
         target = float(
             self.config.get("central_bank", {}).get("target_inflation", 0.02))
+        ws = self._ws()
+        if ws is not None:
+            return ws.inflation_signal(self.engine_semantics_version, target)
         if self.engine_semantics_version < 3:
             return self.store.metric_latest("cpi_yoy", target)
         year_over_year = self.store.metric_latest("cpi_yoy", None)
@@ -2500,10 +2643,27 @@ class ContextBuilder:
                     context["scripted_communication_action"],
                     separators=(",", ":"), ensure_ascii=False,
                 ))
+        ws = getattr(self.e, "world_state", None)
+        if ws is not None and ws.valid:
+            pinned_ids = ws.numeric_claims_cache
+            rj_cache = ws.rendered_json_cache
+        else:
+            pinned_ids = None
+            rj_cache = None
+
+        def _compact_json(obj, limit: int | None = None) -> str:
+            if pinned_ids is not None and id(obj) in pinned_ids:
+                ckey = (id(obj), limit)
+                cached = rj_cache.get(ckey)
+                if cached is None:
+                    cached = json.dumps(obj[:limit] if limit is not None else obj, separators=(",", ":"))
+                    rj_cache[ckey] = cached
+                return cached
+            return json.dumps(obj[:limit] if limit is not None else obj, separators=(",", ":"))
+
         metrics = context.get("metrics", {})
         if metrics:
-            lines.append("[MACRO — MOST RECENT COMPLETED DAY] "
-                         + json.dumps(metrics, separators=(",", ":")))
+            lines.append("[MACRO — MOST RECENT COMPLETED DAY] " + _compact_json(metrics))
         if context.get("regional_state"):
             lines.append("[REGION - COPY ONLY SUPPLIED REGIONAL FACTS] "
                          + json.dumps(context["regional_state"], separators=(",", ":")))
@@ -2530,8 +2690,7 @@ class ContextBuilder:
                 + json.dumps(context["trade_opportunities"], separators=(",", ":"))[:5000])
         banks = context.get("banks", [])
         if banks:
-            lines.append("[BANKS — COPY id AS bank_id/to_bank_id] "
-                         + json.dumps(banks, separators=(",", ":")))
+            lines.append("[BANKS — COPY id AS bank_id/to_bank_id] " + _compact_json(banks))
         prices = context.get("prices", [])
         if prices:
             inventory_note = (
@@ -2544,24 +2703,23 @@ class ContextBuilder:
             )
             lines.append("[GOODS — " + inventory_note + "COPY firm_id; "
                          "NEVER REQUEST qty ABOVE inventory] "
-                         + json.dumps(prices[:16], separators=(",", ":")))
+                         + _compact_json(prices, 16))
         jobs = context.get("jobs", [])
         if jobs:
             lines.append("[JOBS — COPY job_id AS AN INTEGER] "
-                         + json.dumps(jobs[:6], separators=(",", ":")))
+                         + _compact_json(jobs, 6))
         if context.get("incoming_job_offers"):
             lines.append("[WAGE OFFERS TO YOU — COPY offer_id; ACCEPT, COUNTER, OR REJECT] "
                          + json.dumps(context["incoming_job_offers"][:8],
                                       separators=(",", ":")))
         if context.get("ipo_offerings"):
             lines.append("[OPEN IPO BOOKS — COPY offering_id; reserve_price IS ISSUER-SET] "
-                         + json.dumps(context["ipo_offerings"][:10],
-                                      separators=(",", ":")))
+                         + _compact_json(context["ipo_offerings"], 10))
         listed = context.get("listed_firms", [])
         if listed:
             lines.append("[LISTED FIRMS — COPY firm_id; last_price IS HISTORICAL; "
                          "VALUE YOUR limit_price FROM FUNDAMENTALS] "
-                         + json.dumps(listed[:12], separators=(",", ":")))
+                         + _compact_json(listed, 12))
         if context.get("portfolio_day"):
             lines.append("[PORTFOLIO REVIEW DUE] If you hold listed shares, consider a "
                          "sell limit; if you have cash, consider a buy limit. Choose your "

@@ -728,6 +728,8 @@ def open_run(config: dict, resume: str | None, replay: str | None, *,
         # configuration or historical economic semantics.
         if "storage_policy" in config:
             stored_cfg["storage_policy"] = config["storage_policy"]
+        if "world_state" in config:
+            stored_cfg["world_state"] = config["world_state"]
         tightened = _tighten_resume_operational_limits(stored_cfg, config)
         if tightened:
             operational_log(
@@ -773,6 +775,8 @@ def open_run(config: dict, resume: str | None, replay: str | None, *,
         replay_cfg.update({k: v for k, v in config.items() if k in ("speed_delay_s",)})
         if "storage_policy" in config:
             replay_cfg["storage_policy"] = config["storage_policy"]
+        if "world_state" in config:
+            replay_cfg["world_state"] = config["world_state"]
         replay_cfg.update({
             "seed": source_seed,
             "replay_source_path": str(source_db.resolve()),

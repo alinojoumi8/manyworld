@@ -59,7 +59,7 @@ def test_phase_lookup_rejects_unsupported_semantics(version: int) -> None:
 def test_fresh_store_applies_current_migration_history(tmp_path) -> None:
     store = Store(str(tmp_path / "fresh.db"))
     try:
-        assert SCHEMA_VERSION == 28
+        assert SCHEMA_VERSION == 29
         communication_tables = {
             row["name"] for row in store.query(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
@@ -91,6 +91,7 @@ def test_fresh_store_applies_current_migration_history(tmp_path) -> None:
             (25, "estate_assets_and_business_succession", "applied"),
             (27, "urban_development", "applied"),
             (28, "frontier_geography", "applied"),
+            (29, "memories_fts5", "applied"),
         ]
         news_columns = {
             row["name"] for row in store.query("PRAGMA table_info(news_articles)")
@@ -101,7 +102,7 @@ def test_fresh_store_applies_current_migration_history(tmp_path) -> None:
         assert history[1]["source_schema"] == 11
         assert history[1]["checksum_sha256"] == (
             migration_registry.registered_migrations()[0].checksum_sha256)
-        assert history[-1]["source_schema"] == 27
+        assert history[-1]["source_schema"] == 28
         assert history[-1]["checksum_sha256"] == (
             migration_registry.registered_migrations()[-1].checksum_sha256)
     finally:
