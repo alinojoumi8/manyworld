@@ -22,7 +22,6 @@ llm:
       - estates
       - construction
       - household_time
-      - frontier
     services: []
     max_candidates: 64
     # Seven ticks retain a separate direct/scripted strategic turn per actor.
