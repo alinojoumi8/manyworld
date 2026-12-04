@@ -10,7 +10,7 @@
   "application_screenshots": [
     {
       "asset": "manyworld-city.png",
-      "purpose": "Manyworld README application screenshot",
+      "purpose": "Manyworld README application screenshot (3D Living City)",
       "captured_on": "2026-10-04",
       "source": "Local production dashboard captured with Playwright Chromium",
       "profile": "runs/simcity.yaml",
@@ -21,6 +21,32 @@
       "sha256": "76320c77c29a7377b99daa2b2a8e54abd7afeb17348e0f9be30f8af57c775d8b",
       "representation": "Actual experimental 3D viewer and recorded activity; buildings, roads, housing scenery and marker offsets include illustrative geometry",
       "processing": "Unedited 1600 by 1000 browser screenshot"
+    },
+    {
+      "asset": "unsealing-vault.png",
+      "purpose": "Manyworld README application screenshot (The Unsealing Vault)",
+      "captured_on": "2026-12-04",
+      "source": "Local production dashboard captured with Playwright Chromium",
+      "profile": "runs/flagship-unsealing.yaml",
+      "run_id": "5a3de90b06",
+      "tick": 10,
+      "provider_calls": 0,
+      "sha256": "4275ae518c1a9f1f674a73a30ecb0dd801762e8885bc6f07a54e66051be56ad2",
+      "representation": "Actual observer-only Unsealing Vault view showing delayed-disclosure private backchannels and recorded causal receipts",
+      "processing": "Unedited browser screenshot"
+    },
+    {
+      "asset": "multiverse-diff.png",
+      "purpose": "Manyworld README application screenshot (Multiverse Fork & Split-Timeline Diff)",
+      "captured_on": "2026-12-04",
+      "source": "Local production dashboard captured with Playwright Chromium",
+      "profile": "runs/flagship-unsealing.yaml",
+      "run_id": "439140dbdf",
+      "tick": 6,
+      "provider_calls": 0,
+      "sha256": "dc27e7006c076d29d0ec5b0c148c4cbd28189c645e2fd62a12c927f35655b205",
+      "representation": "Actual Multiverse workspace showing non-destructive checkpoint branching and aligned split-timeline macro diff",
+      "processing": "Unedited browser screenshot"
     }
   ]
 }
