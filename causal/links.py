@@ -181,6 +181,7 @@ class CausalLinkService:
         root = self.references.resolve(kind, object_id)
         queue = deque([(root.kind, root.id, 0)])
         visited = {(root.kind, root.id)}
+        seen_edge_ids: set[int] = set()
         nodes = [root.as_dict()]
         edges = []
         truncated = False
@@ -196,9 +197,13 @@ class CausalLinkService:
                 (current_kind, current_id, current_kind, current_id),
             )
             for row in rows:
+                edge_id = int(row["id"])
+                if edge_id in seen_edge_ids:
+                    continue
                 if len(edges) >= max_edges:
                     truncated = True
                     break
+                seen_edge_ids.add(edge_id)
                 edge = dict(row)
                 edges.append(edge)
                 if row["source_kind"] == current_kind and row["source_id"] == current_id:

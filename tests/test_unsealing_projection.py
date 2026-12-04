@@ -256,10 +256,13 @@ def test_unsealing_enforces_lag_unlocks_receipts_and_keeps_view_key_consistent(e
             assert txn_step["currency_code"] == "USD"
             assert txn_step["authority"] == "engine"
 
-            # Direct causal projection enriches message, memory, belief, and ledger_transaction rows.
+            # Direct causal projection enriches message, memory, belief, and ledger_transaction rows,
+            # and deduplicates causal edges (never emitting the same edge ID twice across endpoints).
             causal_env = client.get(
                 f"/api/v2/causal/message/{ctx['private_id']}", params={"tick": 6, "depth": 4},
             ).json()
+            edge_ids = [int(e["id"]) for e in causal_env["data"]["edges"]]
+            assert len(edge_ids) == len(set(edge_ids)), f"Duplicate causal edge IDs: {edge_ids}"
             rows_by_kind = {row["kind"]: row for row in causal_env["data"]["semantic_rows"]}
             assert rows_by_kind["message"]["sender_name"] == "Alice"
             assert "Bank 1" in rows_by_kind["memory"]["excerpt"]
@@ -339,6 +342,25 @@ def test_unsealing_enforces_lag_unlocks_receipts_and_keeps_view_key_consistent(e
             # At tick 6, the tick-6 read_tick becomes visible.
             at_t6 = client.get("/api/v2/communications/unsealing", params={"tick": 6}).json()
             assert at_t6["data"]["items"][0]["recipients"][0]["read_tick"] == 6
+
+            # Cross-bank transfer: reserve-settlement legs must not double-count amount_cents in causal receipts.
+            bank2_id = make_bank(economy, name="Second Bank")
+            recip2_id, recip2_acct = make_agent(
+                economy, bank2_id, name="Dana", population_tier="core", cash=10_000,
+            )
+            cross_txn_id = economy.ledger.transfer(
+                4,
+                int(economy.store.scalar("SELECT checking_account_id FROM agents WHERE id=?", (ctx["recipient_id"],))),
+                recip2_acct,
+                7_500,
+                "cross_bank_transfer",
+                "two-bank transfer with reserve settlement",
+            )
+            economy.store.commit()
+            cross_causal = client.get(
+                f"/api/v2/causal/ledger_transaction/{cross_txn_id}", params={"tick": 6, "depth": 1},
+            ).json()
+            assert cross_causal["data"]["semantic_rows"][0]["amount_cents"] == 7_500
 
             # In-world agent projection NEVER leaks unsealed messages to outsiders, even if lag is passed.
             outside_inbox = AgentKnowledgeProjection(economy.store, economy.config).build(ctx["outside_id"], 6)
@@ -524,6 +546,25 @@ def test_hosted_proxy_allows_read_only_unsealing_and_blocks_truth_and_agent_quer
                 (recip_id, f"%{sealed_canary}%"),
             )
             assert raw_comm_mems, "Expected delivered sealed communication memory in SQLite"
+
+            # Legacy /world/events in hosted mode must filter typed_decision payloads via observer_event_payload.
+            handle.world.store.log_event(
+                4,
+                "typed_decision",
+                {
+                    "agent_id": recip_id,
+                    "domains": ["banking"],
+                    "evaluation": {
+                        "state": {"memories": [f"Private msg: {sealed_canary}"]},
+                    },
+                },
+                phase="EXECUTION",
+                importance=1.0,
+            )
+            handle.world.store.commit()
+            legacy_events = client.get(f"/api/v2/tenants/{TENANT_A}/runs/{run_id}/world/events")
+            assert legacy_events.status_code == 200, legacy_events.text
+            assert sealed_canary not in json.dumps(legacy_events.json())
 
             for target_agent_id in (recip_id, sender_id):
                 agent_detail = client.get(
