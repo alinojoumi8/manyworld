@@ -482,13 +482,29 @@ def test_offload_writer_cancellation_mid_execution_prevents_double_execution(
 
         async def _cancel_during_exec() -> None:
             task = asyncio.create_task(world.step())
-            while not entered.is_set():
-                await asyncio.sleep(0.005)
-            task.cancel()
-            await asyncio.sleep(0.01)
-            release.set()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+            deadline = asyncio.get_running_loop().time() + 10.0
+            try:
+                while not entered.is_set() and not task.done():
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise TimeoutError("timed out waiting for offloaded EXECUTION handshake")
+                    await asyncio.sleep(0.005)
+                if task.done():
+                    # Propagate any early failure instead of hanging.
+                    await task
+                    raise AssertionError("world.step() completed before entering slow_exec")
+                task.cancel()
+                await asyncio.sleep(0.01)
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                release.set()
+                if not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except BaseException:
+                        pass
 
         asyncio.run(_cancel_during_exec())
         meta = store.get_meta()

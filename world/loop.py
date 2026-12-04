@@ -275,9 +275,11 @@ class World:
                     break
             if fut.cancelled():
                 raise
-            if fut.exception() is not None:
-                # Worker rolled back / failed before committing; safe to unwind.
-                raise
+            exc = fut.exception()
+            if exc is not None:
+                # Worker failed before committing; propagate its error (e.g.
+                # ReconciliationError) rather than masking it with CancelledError.
+                raise exc
             # Worker committed its savepoint before cancellation could interrupt it.
             raise _CancelledAfterWriterCompleted(fut.result()) from None
 
@@ -290,24 +292,15 @@ class World:
         if self.gateway.replay:
             return True
         from llm.adapters import MockAdapter, ScriptedAdapter
-        llm_cfg = self.config.get("llm") or {}
-        routes = llm_cfg.get("routes") or {}
-        routed_providers: set[str] = set()
-        default_route = llm_cfg.get("default_route")
-        if isinstance(default_route, dict) and default_route.get("provider"):
-            routed_providers.add(str(default_route["provider"]))
-        elif isinstance(default_route, str) and default_route in routes:
-            spec = routes[default_route]
-            if isinstance(spec, dict) and spec.get("provider"):
-                routed_providers.add(str(spec["provider"]))
-        for spec in routes.values():
-            if isinstance(spec, dict) and spec.get("provider"):
-                routed_providers.add(str(spec["provider"]))
-        if not routed_providers:
-            routed_providers = set(self.gateway.adapters.keys())
+        adapters = self.gateway.adapters
+        if not adapters:
+            return False
+        # Require EVERY registered adapter (including any unlisted fallback) to
+        # be local/in-memory so a live network adapter can never be awaited
+        # while a write batch savepoint is open.
         return all(
-            isinstance(self.gateway.adapters.get(provider), (ScriptedAdapter, MockAdapter))
-            for provider in routed_providers
+            isinstance(adapter, (ScriptedAdapter, MockAdapter))
+            for adapter in adapters.values()
         )
 
     async def run(self, max_ticks: Optional[int] = None, *, pause_after_phase: str | None = None) -> None:
@@ -573,12 +566,26 @@ class World:
         def _flush_tick_commit_batch(*, persist_frontier: bool = False) -> None:
             nonlocal tick_commit_batch
             if tick_commit_batch is not None:
-                if persist_frontier:
-                    self._persist_phase(tick, phase, state)
                 name = tick_commit_batch
-                tick_commit_batch = None
-                self.store.end_write_batch(name, rollback=False)
-                self.store.commit()
+                try:
+                    if persist_frontier:
+                        self._persist_phase(tick, phase, state)
+                    self.store.end_write_batch(name, rollback=False)
+                    tick_commit_batch = None
+                    self.store.commit()
+                except BaseException:
+                    if tick_commit_batch is not None:
+                        tick_commit_batch = None
+                        try:
+                            self.store.end_write_batch(name, rollback=True)
+                        except BaseException:
+                            pass
+                    if self.store.conn.in_transaction:
+                        try:
+                            self.store.conn.execute("ROLLBACK")
+                        except BaseException:
+                            pass
+                    raise
 
         async def _persist_if_changed(t: int, p: str, st: dict) -> None:
             nonlocal persisted_key, persisted_state_json, state_dirty

@@ -140,10 +140,9 @@ class Ledger:
         """Post one balanced transaction atomically. Raises if legs don't sum to 0."""
         hook = getattr(self, "cash_receipt_hook", None)
         if hook is None:
-            if getattr(self.store, "_savepoint_depth", 0) > 0:
-                return self._post(tick, kind, legs, memo)
-            # Store uses isolation_level=None (autocommit), so every multi-leg
-            # write must be wrapped in a savepoint even outside tick phases.
+            # Always wrap multi-leg writes in an inner savepoint so even calls
+            # inside an outer savepoint roll back atomically if an entry insert
+            # fails and the caller catches the exception.
             with self.store.savepoint("ledger_post"):
                 return self._post(tick, kind, legs, memo)
         # Semantics 20: a payment and every consequent estate distribution are
@@ -246,7 +245,8 @@ class Ledger:
         if not entries:
             return []
         if getattr(self, "cash_receipt_hook", None) is not None:
-            return [self.post(tick, kind, legs, memo=memo) for kind, legs, memo in entries]
+            with self.store.savepoint("ledger_post_batch"):
+                return [self.post(tick, kind, legs, memo=memo) for kind, legs, memo in entries]
 
         with self.store.savepoint("ledger_post_batch"):
             needed_set = {
@@ -378,15 +378,16 @@ class Ledger:
         if not transfers:
             return []
         if getattr(self, "cash_receipt_hook", None) is not None:
-            return [
-                self.post(
-                    tick,
-                    kind,
-                    [Leg(to_id, amt, credit_memo), Leg(from_id, -amt, debit_memo)],
-                    memo=memo,
-                )
-                for to_id, from_id, amt in transfers
-            ]
+            with self.store.savepoint("ledger_post_batch"):
+                return [
+                    self.post(
+                        tick,
+                        kind,
+                        [Leg(to_id, amt, credit_memo), Leg(from_id, -amt, debit_memo)],
+                        memo=memo,
+                    )
+                    for to_id, from_id, amt in transfers
+                ]
 
         with self.store.savepoint("ledger_post_batch"):
             needed_set: set[int] = set()

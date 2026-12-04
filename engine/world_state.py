@@ -103,6 +103,7 @@ class WorldState:
         self._mem_content_sig: int = -1
         self._mem_rollback_gen: int = -1
         self._mem_write_gen: int = -1
+        self._mem_fts_dirty: int = -1
 
     def invalidate(self) -> None:
         """Mark the snapshot stale and drop derived caches."""
@@ -714,6 +715,15 @@ class WorldState:
         )
         rb_gen = int(getattr(s, "_rollback_generation", 0))
         write_gen = int(getattr(s, "_memories_write_gen", 0))
+        fts_dirty_row: list[tuple] = []
+        if getattr(self, "_has_fts_state", True):
+            try:
+                fts_dirty_row = s.query_tuples(
+                    "SELECT dirty FROM memories_fts_state WHERE id=1"
+                )
+            except Exception:
+                self._has_fts_state = False
+        fts_dirty = int(fts_dirty_row[0][0]) if fts_dirty_row else 0
         need_full = (
             self._mem_demoted_count != demoted_count
             or self._mem_demoted_sum_id != demoted_sum_id
@@ -722,6 +732,7 @@ class WorldState:
             or self._mem_total_count < 0
             or rb_gen != self._mem_rollback_gen
             or write_gen != self._mem_write_gen
+            or (fts_dirty == 1 and self._mem_fts_dirty == 0)
             or (
                 max_id == self._mem_max_id
                 and (
@@ -755,6 +766,7 @@ class WorldState:
             self._mem_content_sig = content_sig
             self._mem_rollback_gen = rb_gen
             self._mem_write_gen = write_gen
+            self._mem_fts_dirty = fts_dirty
             return
 
         if max_id == self._mem_max_id:
@@ -813,6 +825,7 @@ class WorldState:
         self._mem_content_sig = content_sig
         self._mem_rollback_gen = rb_gen
         self._mem_write_gen = write_gen
+        self._mem_fts_dirty = fts_dirty
 
     # ── O(1) read helpers ────────────────────────────────────────────────────
 
@@ -883,6 +896,15 @@ class WorldState:
 
     def agent_net_worth(self, agent_id: int) -> int:
         aid = int(agent_id)
+        if self.cohort_agent_ids is not None and aid not in self.cohort_agent_ids:
+            cash = int(self.store.scalar(
+                "SELECT COALESCE(SUM(balance_cents),0) FROM accounts "
+                "WHERE owner_type='agent' AND owner_id=?", (aid,), default=0))
+            debt = int(self.store.scalar(
+                "SELECT COALESCE(SUM(outstanding_cents),0) FROM loans "
+                "WHERE borrower_type='agent' AND borrower_id=? AND status='active'",
+                (aid,), default=0))
+            return cash - debt
         return self.agent_cash_total.get(aid, 0) - self.agent_debt.get(aid, 0)
 
     def agent_beliefs_copy(self, agent_id: int) -> dict[str, float]:
