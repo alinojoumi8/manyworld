@@ -266,9 +266,9 @@ def _scan_family(source_store: Store) -> tuple[dict[str, dict[str, Any]], str, s
     if source_path is not None and source_path.exists():
         data_dir = source_path.parent
         for candidate in sorted(data_dir.glob("*.db")):
-            if candidate.resolve() == source_path:
-                continue
             if not _is_unaliased_regular_db(candidate, data_dir):
+                continue
+            if candidate.resolve() == source_path:
                 continue
             summary = _read_run_summary_immutable(candidate, active_run_id=active_run_id)
             if summary is not None and summary["run_id"] != active_run_id:
@@ -736,23 +736,32 @@ def execute_prepared_fork(prepared: Mapping[str, Any]) -> dict[str, Any]:
                 child_world.store.commit()
 
         final_meta = dict(child_world.store.get_meta())
-        # Fold WAL cleanly into the staging DB before atomic publish so the published
-        # branch DB starts cleanly with zero dangling -wal/-shm sidecars.
-        try:
-            child_world.store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            child_world.store.conn.execute("PRAGMA journal_mode=DELETE")
-        except sqlite3.Error:
-            pass
+        # Verify WAL is completely checkpointed and switched to DELETE mode before
+        # publishing only the main DB file; fail closed if any frames remain unmerged.
+        cp_row = child_world.store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if cp_row is not None and (int(cp_row[0]) != 0 or int(cp_row[1]) != int(cp_row[2])):
+            raise RuntimeError("forked branch WAL checkpoint did not complete cleanly")
+        mode_row = child_world.store.conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+        if mode_row is not None and str(mode_row[0]).lower() != "delete":
+            raise RuntimeError("forked branch failed to switch to standalone DELETE journal mode")
         child_world.close()
         child_world = None
 
         # Publish atomically without overwriting any existing destination file.
+        # If staging unlink fails after linking, roll back dest_path so no orphan remains.
+        linked = False
         try:
             os.link(tmp_path, dest_path)
-        except FileExistsError as exc:
-            raise MultiverseError(f"branch {branch_id!r} already exists") from exc
-        finally:
+            linked = True
             _cleanup_sqlite_files(tmp_path)
+        except FileExistsError as exc:
+            _cleanup_sqlite_files(tmp_path)
+            raise MultiverseError(f"branch {branch_id!r} already exists") from exc
+        except BaseException:
+            if linked:
+                dest_path.unlink(missing_ok=True)
+            _cleanup_sqlite_files(tmp_path)
+            raise
 
         return {
             "run_id": branch_id,

@@ -238,10 +238,17 @@ def install_multiverse_routes(app, world, controller, *, csrf_token: str) -> Non
                     from world.multiverse import _cleanup_sqlite_files
                     _cleanup_sqlite_files(prepared_control["tmp_path"])
                 raise
-            branch_result.pop("db_path", None)
+            branch_db_path = branch_result.pop("db_path", None)
             control_result = None
             if prepared_control is not None:
-                control_result = await asyncio.to_thread(execute_prepared_fork, prepared_control)
+                try:
+                    control_result = await asyncio.to_thread(execute_prepared_fork, prepared_control)
+                except BaseException:
+                    if branch_db_path:
+                        from pathlib import Path as _Path
+                        from world.multiverse import _cleanup_sqlite_files
+                        _cleanup_sqlite_files(_Path(branch_db_path))
+                    raise
                 control_result.pop("db_path", None)
             family = await asyncio.to_thread(list_run_family, store)
             payload = {

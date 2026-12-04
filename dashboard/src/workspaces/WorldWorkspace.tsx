@@ -98,7 +98,7 @@ export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNo
   const diffTick=params.get('diffTick')||'live';
   const overlayRequested=params.get('deltaOverlay')==='1'&&Boolean(diffBase&&diffBranch&&diffBase!==diffBranch);
   const branchDiff=useQuery({
-    queryKey:['world-os',runId,observerState.fork,'city-delta-overlay',diffBase,diffBranch,diffTick],
+    queryKey:['world-os',runId,observerState.fork,'city-delta-overlay',diffBase,diffBranch,diffTick,diffTick==='live'?frame?.tick:null],
     queryFn:({signal})=>{
       const q=new URLSearchParams({base_run_id:diffBase,branch_run_id:diffBranch,tick:diffTick});
       if(observerState.fork)q.set('fork_id',observerState.fork);
@@ -117,7 +117,9 @@ export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNo
     [matchedDiffData],
   );
   const frameMatchesDelta=Boolean(
-    activeDelta&&frame&&matchedDiffData&&Number(frame.tick)===Number(matchedDiffData.compare_tick),
+    activeDelta&&frame&&matchedDiffData
+    &&Number(frame.tick)===Number(matchedDiffData.compare_tick)
+    &&(frame.run_id===matchedDiffData.base?.run_id||frame.run_id===matchedDiffData.branch?.run_id),
   );
   const clearDeltaOverlay=()=>{
     const next=new URLSearchParams(params);

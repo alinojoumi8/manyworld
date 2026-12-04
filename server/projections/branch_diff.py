@@ -226,13 +226,17 @@ def _liquid_balances_by_currency(
     *,
     kinds: tuple[str, ...],
 ) -> dict[int, dict[str, int]]:
-    """Exact historical liquid cash per owner separated by currency_code."""
+    """Exact historical liquid cash per owner separated by currency_code.
+
+    Uses INNER JOIN on ledger_entries <= max_tick so accounts opened/funded
+    after max_tick never inject a synthetic zero balance in an earlier day.
+    """
     marks = ",".join("?" for _ in kinds)
     rows = store.query(
         f"SELECT a.owner_id, COALESCE(a.currency_code, 'USD') AS currency_code, "
         "COALESCE(SUM(le.delta_cents), 0) AS total_cents "
         "FROM accounts a "
-        "LEFT JOIN ledger_entries le ON le.account_id=a.id AND le.tick<=? "
+        "INNER JOIN ledger_entries le ON le.account_id=a.id AND le.tick<=? "
         f"WHERE a.owner_type=? AND a.owner_id IS NOT NULL AND a.kind IN ({marks}) "
         "GROUP BY a.owner_id, COALESCE(a.currency_code, 'USD')",
         (int(max_tick), owner_type, *kinds),
@@ -245,19 +249,33 @@ def _liquid_balances_by_currency(
     return out
 
 
-def _primary_cash(
-    balances: dict[int, dict[str, int]],
+def _comparable_cash(
+    base_balances: dict[int, dict[str, int]],
+    branch_balances: dict[int, dict[str, int]],
     owner_id: int,
     preferred_currency: str = "USD",
-) -> tuple[int, str]:
-    by_cur = balances.get(owner_id) or {}
-    if not by_cur:
-        return 0, preferred_currency.upper()
+) -> tuple[int | None, int | None, str]:
+    """Compare liquid balances strictly in one shared currency; never subtract unlike currencies."""
+    b_map = base_balances.get(owner_id) or {}
+    f_map = branch_balances.get(owner_id) or {}
     pref = preferred_currency.upper()
-    if pref in by_cur:
-        return by_cur[pref], pref
-    first_cur = sorted(by_cur.keys())[0]
-    return by_cur[first_cur], first_cur
+    if pref in b_map and pref in f_map:
+        return b_map[pref], f_map[pref], pref
+    shared = sorted(set(b_map) & set(f_map))
+    if shared:
+        cur = shared[0]
+        return b_map[cur], f_map[cur], cur
+    if not b_map and not f_map:
+        return 0, 0, pref
+    if b_map and not f_map:
+        cur = pref if pref in b_map else sorted(b_map)[0]
+        return b_map[cur], 0, cur
+    if f_map and not b_map:
+        cur = pref if pref in f_map else sorted(f_map)[0]
+        return 0, f_map[cur], cur
+    # Both sides hold only disjoint currencies — never subtract unlike currencies.
+    cur = pref if pref in b_map else sorted(b_map)[0]
+    return b_map[cur], None, cur
 
 
 def _historical_firm_status(row: dict[str, Any] | None, compare_tick: int) -> str:
@@ -384,8 +402,16 @@ def _build_entity_fate_diff(
         f_status = _historical_firm_status(f, compare_tick)
         b_bankrupt = b_status == "bankrupt"
         f_bankrupt = f_status == "bankrupt"
-        b_cash, cur = _primary_cash(base_firm_cash, fid, pref_cur) if b is not None else (None, pref_cur)
-        f_cash, _ = _primary_cash(branch_firm_cash, fid, cur) if f is not None else (None, cur)
+        if b is not None and f is not None:
+            b_cash, f_cash, cur = _comparable_cash(base_firm_cash, branch_firm_cash, fid, pref_cur)
+        elif b is not None:
+            b_map = base_firm_cash.get(fid) or {}
+            cur = pref_cur.upper() if pref_cur.upper() in b_map else (sorted(b_map)[0] if b_map else pref_cur.upper())
+            b_cash, f_cash = b_map.get(cur, 0), None
+        else:
+            f_map = branch_firm_cash.get(fid) or {}
+            cur = pref_cur.upper() if pref_cur.upper() in f_map else (sorted(f_map)[0] if f_map else pref_cur.upper())
+            b_cash, f_cash = None, f_map.get(cur, 0)
         cash_delta = (f_cash - b_cash) if (b_cash is not None and f_cash is not None) else None
         pct = (cash_delta / max(1, abs(b_cash))) * 100.0 if (cash_delta is not None and b_cash is not None) else 0.0
 
@@ -441,7 +467,10 @@ def _build_entity_fate_diff(
         for fid, row in sorted(firms_dict.items()):
             if int(row["founded_tick"] or 0) <= fork_tick:
                 continue
-            cash_val, cur = _primary_cash(cash_dict, fid, str(row["currency_code"] or "USD"))
+            pref_cur = str(row["currency_code"] or "USD").upper()
+            c_map = cash_dict.get(fid) or {}
+            cur = pref_cur if pref_cur in c_map else (sorted(c_map)[0] if c_map else pref_cur)
+            cash_val = c_map.get(cur, 0)
             st = _historical_firm_status(row, compare_tick)
             counts[fate_tag] += 1
             items.append({
@@ -496,8 +525,16 @@ def _build_entity_fate_diff(
         name = str((f or b)["name"])
         b_dead = bool(b and b["died_tick"] is not None and int(b["died_tick"]) <= compare_tick)
         f_dead = bool(f and f["died_tick"] is not None and int(f["died_tick"]) <= compare_tick)
-        b_cash, cur = _primary_cash(base_agent_cash, aid) if b is not None else (None, "USD")
-        f_cash, _ = _primary_cash(branch_agent_cash, aid, cur) if f is not None else (None, cur)
+        if b is not None and f is not None:
+            b_cash, f_cash, cur = _comparable_cash(base_agent_cash, branch_agent_cash, aid, "USD")
+        elif b is not None:
+            b_map = base_agent_cash.get(aid) or {}
+            cur = "USD" if "USD" in b_map else (sorted(b_map)[0] if b_map else "USD")
+            b_cash, f_cash = b_map.get(cur, 0), None
+        else:
+            f_map = branch_agent_cash.get(aid) or {}
+            cur = "USD" if "USD" in f_map else (sorted(f_map)[0] if f_map else "USD")
+            b_cash, f_cash = None, f_map.get(cur, 0)
         cash_delta = (f_cash - b_cash) if (b_cash is not None and f_cash is not None) else None
         pct = (cash_delta / max(1, abs(b_cash))) * 100.0 if (cash_delta is not None and b_cash is not None) else 0.0
         b_tier = str((b or {}).get("model_tier") or "citizen")
@@ -549,6 +586,37 @@ def _build_entity_fate_diff(
             "currency_code": cur,
             "reason": reason,
         })
+
+    # Post-fork citizen arrivals (timeline-scoped rows, kept out of shared overlay_map)
+    for timeline, agents_dict, cash_dict, fate_tag, note in (
+        ("branch", branch_agents_all, branch_agent_cash, "improved", "Arrived post-fork in branch"),
+        ("base", base_agents_all, base_agent_cash, "distressed", "Arrived post-fork only in base"),
+    ):
+        for aid, row in sorted(agents_dict.items()):
+            if int(row["arrived_tick"] or 0) <= fork_tick:
+                continue
+            c_map = cash_dict.get(aid) or {}
+            cur = "USD" if "USD" in c_map else (sorted(c_map)[0] if c_map else "USD")
+            cash_val = c_map.get(cur, 0)
+            dead = bool(row["died_tick"] is not None and int(row["died_tick"]) <= compare_tick)
+            st = "deceased" if dead else "alive"
+            counts[fate_tag] += 1
+            items.append({
+                "key": f"{timeline}:agent:{aid}",
+                "entity_type": "agent",
+                "entity_id": aid,
+                "name": str(row["name"]),
+                "fate": fate_tag,
+                "severity": 35.0,
+                "base_status": st if timeline == "base" else "absent",
+                "branch_status": st if timeline == "branch" else "absent",
+                "base_metric": cash_val if timeline == "base" else None,
+                "branch_metric": cash_val if timeline == "branch" else None,
+                "delta_metric": None,
+                "metric_unit": "cents",
+                "currency_code": cur,
+                "reason": f"{note} (Day {row['arrived_tick']})",
+            })
 
     items.sort(key=lambda item: (
         0 if item["fate"] != "unchanged" else 1,

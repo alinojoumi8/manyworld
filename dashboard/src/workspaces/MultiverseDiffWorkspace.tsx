@@ -353,7 +353,11 @@ export function MultiverseDiffWorkspace() {
     navigate(`/runs/${encodeURIComponent(runId)}/world?${next}`, { flushSync: true });
   };
 
-  const entityCityUrl = (row: EntityFateRow) => {
+  const entityCityUrl = (row: EntityFateRow): string | null => {
+    const scopedBase = row.key.startsWith("base:");
+    const scopedBranch = row.key.startsWith("branch:");
+    if (scopedBase && baseRunId !== runId) return null;
+    if (scopedBranch && branchRunId !== runId) return null;
     const q = new URLSearchParams();
     q.set("view", "3d");
     if (row.entity_type === "agent") q.set("agent", String(row.entity_id));
@@ -966,11 +970,11 @@ export function MultiverseDiffWorkspace() {
                       {
                         key: "entity",
                         label: "Entity",
-                        render: row => (
-                          <Link to={entityCityUrl(row)}>
-                            {row.name} ({row.entity_type} #{row.entity_id})
-                          </Link>
-                        ),
+                        render: row => {
+                          const dest = entityCityUrl(row);
+                          const text = `${row.name} (${row.entity_type} #${row.entity_id})`;
+                          return dest ? <Link to={dest}>{text}</Link> : <span>{text}</span>;
+                        },
                       },
                       {
                         key: "fate",
