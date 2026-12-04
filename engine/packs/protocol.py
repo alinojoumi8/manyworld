@@ -66,10 +66,17 @@ class PackProjectionSpec:
 class DomainPack(Protocol):
     """Contract every built-in or third-party Domain Pack satisfies."""
 
-    name: str
-    version: str
-    depends_on: tuple[str, ...]
-    enabled_by_default: bool
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def version(self) -> str: ...
+
+    @property
+    def depends_on(self) -> Sequence[str]: ...
+
+    @property
+    def enabled_by_default(self) -> bool: ...
 
     def is_enabled(self, config: Mapping[str, Any], semantics_version: int) -> bool:
         """Return whether this pack is active for the given run config."""
