@@ -458,7 +458,9 @@ class ActionExecutor:
                             )
         except Exception as exc:  # never let a bad action crash the tick
             self._invalidate_agent_cache()
-            self.e.firms._invalidate_firm_cache()
+            firms = getattr(self.e, "firms", None)
+            if firms is not None:
+                firms._invalidate_firm_cache()
             operational_log(logger, logging.ERROR, "action.execution.failed",
                             tick=tick, actor_id=actor_id, action_type=atype,
                             phase=phase, error_type=type(exc).__name__, error=str(exc))
@@ -486,7 +488,9 @@ class ActionExecutor:
             "set_policy_rate", "withdraw_savings", "hire", "quit_job", "fire",
             "accept_job_offer", "move_deposits", "transfer",
         }:
-            self.e.firms._invalidate_firm_cache()
+            firms = getattr(self.e, "firms", None)
+            if firms is not None:
+                firms._invalidate_firm_cache()
         if not result.get("ok"):
             self._reject(tick, actor_id, action, result.get("reason", "rejected"), phase)
         self.store.update(

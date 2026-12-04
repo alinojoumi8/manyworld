@@ -829,6 +829,9 @@ def _table_digest(
             omitted.append("27")
         if not _frontier_enabled(conn):
             omitted.append("28")
+        # v029_memories_fts adds a derived FTS5 index; pre-v29 historical DBs
+        # remain exact without upgrading the recorded source database.
+        omitted.append("29")
         where = " WHERE version NOT IN (" + ",".join(omitted) + ")" if omitted else ""
     order = " ORDER BY id" if "id" in all_columns else ""
     selected = ",".join(f'"{column}"' for column in columns)
