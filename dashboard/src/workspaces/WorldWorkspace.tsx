@@ -13,8 +13,10 @@ import { UrbanDevelopment, type CityProposal } from '../city/UrbanDevelopment';
 import { CityControls } from '../city/CityControls';
 import { useWorkspaceProjection } from './workspaceShared';
 import { unsealingVaultSummary } from './unsealingVaultModel.js';
+import { normalizeDeltaOverlay } from './multiverseDiffModel.js';
 import '../city/city-workspace.css';
 import '../city/city-district.css';
+import './multiverse-diff.css';
 
 const CityViewport = lazy(() => import('../city/CityViewport'));
 const TERMINAL = new Set(['completed','failed','finished','halted','stopped']);
@@ -23,6 +25,7 @@ const PANELS = [
   ['people','People'],['organizations','Businesses & banks'],['markets','Markets'],
   ['politics-law','Law & civic life'],['news-communications','Conversations & news'],
   ['investigations','Evidence'],
+  ['multiverse','Multiverse'],
 ];
 
 function CityDetailPanel({title,children,onClose}:{title:string;children:ReactNode;onClose:()=>void}) {
@@ -90,6 +93,47 @@ export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNo
     enabled:Boolean(frame),retry:false,
   });
   const vaultSummary=unsealingVaultSummary(commSummary.data?.data);
+  const diffBase=params.get('diffBase')||'';
+  const diffBranch=params.get('diffBranch')||'';
+  const diffTick=params.get('diffTick')||'live';
+  const overlayRequested=params.get('deltaOverlay')==='1'&&Boolean(diffBase&&diffBranch&&diffBase!==diffBranch);
+  const branchDiff=useQuery({
+    queryKey:['world-os',runId,observerState.fork,'city-delta-overlay',diffBase,diffBranch,diffTick,diffTick==='live'?frame?.tick:null],
+    queryFn:({signal})=>{
+      const q=new URLSearchParams({base_run_id:diffBase,branch_run_id:diffBranch,tick:diffTick});
+      if(observerState.fork)q.set('fork_id',observerState.fork);
+      return projectionApi<any>(`/api/v2/branches/diff?${q}`,signal);
+    },
+    enabled:overlayRequested,retry:false,refetchOnWindowFocus:false,
+  });
+  const matchedDiffData=useMemo(()=>{
+    if(!overlayRequested||branchDiff.isFetching||branchDiff.isError)return null;
+    const d=branchDiff.data?.data;
+    if(!d||d.base?.run_id!==diffBase||d.branch?.run_id!==diffBranch)return null;
+    return d;
+  },[overlayRequested,branchDiff.isFetching,branchDiff.isError,branchDiff.data,diffBase,diffBranch]);
+  const activeDelta=useMemo(
+    ()=>matchedDiffData?normalizeDeltaOverlay(matchedDiffData):null,
+    [matchedDiffData],
+  );
+  const frameMatchesDelta=Boolean(
+    activeDelta&&frame&&matchedDiffData
+    &&Number(frame.tick)===Number(matchedDiffData.compare_tick)
+    &&(frame.run_id===matchedDiffData.base?.run_id||frame.run_id===matchedDiffData.branch?.run_id),
+  );
+  const clearDeltaOverlay=()=>{
+    const next=new URLSearchParams(params);
+    next.delete('deltaOverlay');next.delete('diffBase');next.delete('diffBranch');next.delete('diffTick');
+    setParams(next,{replace:true});
+  };
+  const multiverseOverlayHref=()=>{
+    const q=new URLSearchParams();
+    if(observerState.fork)q.set('fork',observerState.fork);
+    if(diffBase)q.set('diffBase',diffBase);
+    if(diffBranch)q.set('diffBranch',diffBranch);
+    if(diffTick&&diffTick!=='live')q.set('diffTick',diffTick);
+    return '/runs/'+encodeURIComponent(runId)+'/multiverse?'+q;
+  };
   const pollRuntime=!hosted&&tick==='live'&&cityState.view!=='recorded'&&Boolean(frame)&&!TERMINAL.has(String(summary?.status));
   const runtime=useQuery({
     queryKey:['llm-runtime',runId,observerState.fork],
@@ -113,6 +157,32 @@ export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNo
         Vault: {vaultSummary.sealedCount} sealed · {vaultSummary.unsealedCount} unsealed
       </Link>}
     </nav>
+    {overlayRequested&&branchDiff.isError&&<aside className="city-delta-banner" role="alert" aria-label="3D City Delta Overlay error">
+      <div>
+        <strong>3D City Delta Overlay unavailable</strong> · {branchDiff.error instanceof Error?branchDiff.error.message:'Branch diff request failed.'}
+      </div>
+      <div className="city-delta-banner__actions">
+        <button type="button" onClick={()=>branchDiff.refetch()}>Retry</button>
+        <Link to={multiverseOverlayHref()}>Back to Multiverse Diff</Link>
+        <button type="button" onClick={clearDeltaOverlay}>Clear overlay</button>
+      </div>
+    </aside>}
+    {activeDelta&&<aside className="city-delta-banner" role="status" aria-label="3D City Delta Overlay">
+      <div>
+        <strong>3D City Delta Overlay</strong> · {activeDelta.label}
+        {!frameMatchesDelta&&frame&&matchedDiffData&&<span> (City at Day {frame.tick}; aligning to Day {matchedDiffData.compare_tick})</span>}
+        <div className="city-delta-banner__counts">
+          <span className="improved">● {activeDelta.counts.improved} improved</span>
+          <span className="distressed">● {activeDelta.counts.distressed} distressed</span>
+          <span className="unchanged">● {activeDelta.counts.unchanged} unchanged</span>
+        </div>
+      </div>
+      <div className="city-delta-banner__actions">
+        {!frameMatchesDelta&&matchedDiffData&&<button type="button" onClick={()=>updateCity({tick:String(matchedDiffData.compare_tick)})}>Jump city to Day {matchedDiffData.compare_tick}</button>}
+        <Link to={multiverseOverlayHref()}>Back to Multiverse Diff</Link>
+        <button type="button" onClick={clearDeltaOverlay}>Clear overlay</button>
+      </div>
+    </aside>}
     <div className={'city-stage'+(cityState.view==='3d'?' city-stage--district':'')}>
       <CivicCity
         agents={frame?city.data?.agents:[]} firms={frame?city.data?.firms:[]} events={markers}
@@ -131,6 +201,7 @@ export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNo
             status={status||''} stale={stale} loading={city.isLoading}
             error={city.error instanceof Error?city.error.message:''} visibleAgentIds={visibleAgents.map((a:any)=>Number(a.id))}
             selectedAgentId={selected?.id??null} onSelect={updateCity} onOpenEvidence={onOpenEvidence} followId={cityState.follow} proposal={proposal} observerState={cityState}
+            deltaOverlay={frameMatchesDelta?activeDelta?.map||null:null}
             onFallback={()=>updateCity({view:'atlas'})}/>
         </Suspense>}
       />

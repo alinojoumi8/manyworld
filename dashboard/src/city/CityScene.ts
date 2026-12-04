@@ -42,6 +42,7 @@ export class CityScene {
   private selected:string|null=null;
   private filtered:CityInstance[]=[];
   private events:CityActivity[]=[];
+  private deltaOverlay:Record<string,'improved'|'distressed'|'unchanged'>|null=null;
   private alive=true;
   private failed=false;
   private effects=new Map<number,number>();
@@ -196,10 +197,12 @@ export class CityScene {
   }
   private probe=()=>({tick:this.projection?.envelope.tick,identity:this.projection?.identity,
     playing:this.clock.startedAt!==null,speed:this.clock.speed,elapsed:this.lastElapsed,
+    deltaOverlayActive:Boolean(this.deltaOverlay),
+    deltaOverlayKeys:this.deltaOverlay?Object.keys(this.deltaOverlay).length:0,
     frameTimes:[...this.frameTimes],drawTimes:[...this.drawTimes],
     roads:this.day?.navigation.scenery.roads,footprints:this.day?.navigation.footprints,
     citizens:this.citizens.evidence(this.camera,this.host.clientWidth,this.host.clientHeight)});
-  update(projection:CityProjection,instances:CityInstance[],selected:string|null,events:CityActivity[],running:boolean){
+  update(projection:CityProjection,instances:CityInstance[],selected:string|null,events:CityActivity[],running:boolean,deltaOverlay:Record<string,'improved'|'distressed'|'unchanged'>|null=null){
     if(this.failed)return;
     const scope=JSON.stringify([projection.envelope.run_id,projection.envelope.fork_id,projection.envelope.view_key]);
     if(scope!==this.effectScope){this.effects.clear();this.effectScope=scope;}
@@ -214,7 +217,7 @@ export class CityScene {
       this.hovered=null;this.frameTimes=[];this.drawTimes=[];this.lastFrameTime=0;
       window.clearTimeout(this.motionTimer);
     }
-    this.projection=projection;this.filtered=instances;this.selected=selected;this.events=events;this.running=running;
+    this.projection=projection;this.filtered=instances;this.selected=selected;this.events=events;this.running=running;this.deltaOverlay=deltaOverlay||null;
     if(!instances.some(item=>item.entityType==='agent'&&this.day?.byId.get(item.entityId)?.moves))this.playback(false);
     if(changed)this.rebuild();else this.updateMarkers();
     this.requestRender();
@@ -267,11 +270,18 @@ export class CityScene {
   private updateMarkers(){
     this.clearMarkers();
     const batches=new Map<MeshLambertMaterial,Array<{key:string;position:readonly number[];until:number}>>();
+    const overlayActive=this.deltaOverlay!==null;
     for(const item of this.filtered){
       const selected=item.key===this.selected||item.renderKey===this.projection?.instances.find(i=>i.key===this.selected)?.renderKey;
-      const activity=this.events.find(e=>e.targets.includes(item.key));
-      if(!selected&&!activity)continue;
-      const material=selected?this.selectionMaterial:activity?.state==='rejected'?this.rejectedMaterial:activity?.state==='pending'?this.pendingMaterial:activity?.state==='settled'?this.settledMaterial:this.recordedMaterial;
+      const overlayFate=overlayActive?this.deltaOverlay![`${item.entityType}:${item.entityId}`]:undefined;
+      const activity=overlayActive?undefined:this.events.find(e=>e.targets.includes(item.key));
+      if(!selected&&!overlayFate&&!activity)continue;
+      const material=selected?this.selectionMaterial
+        :overlayActive?(overlayFate==='improved'?this.settledMaterial:overlayFate==='distressed'?this.rejectedMaterial:this.recordedMaterial)
+        :activity?.state==='rejected'?this.rejectedMaterial
+        :activity?.state==='pending'?this.pendingMaterial
+        :activity?.state==='settled'?this.settledMaterial
+        :this.recordedMaterial;
       const items=batches.get(material)||[];items.push({key:item.key,position:item.position,until:activity?(this.effects.get(activity.id)||0):0});batches.set(material,items);
     }
     for(const [material,items] of batches){const mesh=new InstancedMesh(this.markerGeometry,material,items.length);mesh.userData.markerItems=items;mesh.frustumCulled=false;this.positionMarkers(mesh,performance.now());this.markers.add(mesh);}
@@ -301,7 +311,7 @@ export class CityScene {
   }
   clear(){
     this.playback(false);this.day=null;this.citizens.clear();this.followed=null;this.hovered=null;
-    this.running=false;this.projection=null;this.filtered=[];this.events=[];
+    this.running=false;this.projection=null;this.filtered=[];this.events=[];this.deltaOverlay=null;
     this.landmarks.clear();
     this.clearInstances();this.clearGround();this.clearMarkers();this.preview(null);this.requestRender();
   }
