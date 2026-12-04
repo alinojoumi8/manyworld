@@ -12,6 +12,7 @@ out — a bank run emerging from beliefs, not a hard-coded rule tying rumor→ou
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
 import json
@@ -261,7 +262,399 @@ def _public_estate_sale(context: dict) -> dict | None:
     return None
 
 
+@dataclass(frozen=True)
+class UtilityParams:
+    """Trait-calibrated periphery utility parameters for Kernel v2 citizens.
+
+    Every parameter is deterministically derived from R21 SCF / persona traits
+    (risk tolerance, age, dependents, cash/savings liquidity, skills) so
+    periphery citizens exhibit realistic heterogeneous bank-run cascades,
+    precautionary savings buffers, insurance demand, and career mobility
+    instead of uniform hardcoded thresholds.
+    """
+
+    risk_tolerance: float
+    liquidity_buffer_ratio: float
+    trust_decay_rate: float
+    career_ambition: float
+    consumption_propensity: float
+    bank_run_threshold: float
+
+
+def calibrate_utility_params(
+    agent: dict,
+    state: dict,
+    context: dict,
+) -> UtilityParams:
+    """Deterministically calibrate ``UtilityParams`` from agent SCF traits."""
+    risk_val = agent.get("risk_tolerance")
+    raw_risk = 0.5 if risk_val is None else float(risk_val)
+    risk = max(0.05, min(0.95, raw_risk))
+    age_val = agent.get("age")
+    age = max(18, min(90, 35 if age_val is None else int(age_val)))
+    dep_val = agent.get("dependents")
+    dependents = max(0, min(6, 0 if dep_val is None else int(dep_val)))
+    skills = context.get("skills")
+    if isinstance(skills, dict):
+        skill_items = skills.values()
+    elif isinstance(skills, (list, tuple)):
+        skill_items = skills
+    else:
+        skill_items = ()
+    skill_score = min(
+        1.0,
+        sum(
+            float((v.get("level") or 0) if isinstance(v, dict) else 0)
+            for v in skill_items
+        ) / 10.0,
+    )
+    # Cautious, older, or dependent-heavy households keep larger precautionary buffers.
+    liquidity_buffer_ratio = round(
+        max(0.10, min(0.65, 0.22 + 0.28 * (1.0 - risk) + 0.04 * dependents + 0.002 * max(0, age - 40))),
+        4,
+    )
+    # Risk-averse citizens revise bank trust downward faster on negative rumors.
+    trust_decay_rate = round(
+        max(0.12, min(0.42, 0.16 + 0.24 * (1.0 - risk))),
+        4,
+    )
+    # Younger, more risk-tolerant, higher-skill workers push harder for wage gains.
+    age_drive = max(0.0, (60 - age) / 42.0)
+    career_ambition = round(
+        max(0.10, min(0.95, 0.25 + 0.38 * risk + 0.22 * age_drive + 0.15 * skill_score)),
+        4,
+    )
+    # Marginal propensity to consume rises with dependents and falls with desired liquidity buffer.
+    consumption_propensity = round(
+        max(0.06, min(0.28, 0.14 + 0.025 * dependents - 0.10 * (liquidity_buffer_ratio - 0.25))),
+        4,
+    )
+    # Heterogeneous run threshold around context baseline: cautious agents run earlier.
+    run_val = context.get("run_threshold")
+    base_run = 0.35 if run_val is None else float(run_val)
+    bank_run_threshold = round(
+        max(0.20, min(0.58, base_run + 0.16 * (0.5 - risk) + 0.06 * (liquidity_buffer_ratio - 0.30))),
+        4,
+    )
+    return UtilityParams(
+        risk_tolerance=round(risk, 4),
+        liquidity_buffer_ratio=liquidity_buffer_ratio,
+        trust_decay_rate=trust_decay_rate,
+        career_ambition=career_ambition,
+        consumption_propensity=consumption_propensity,
+        bank_run_threshold=bank_run_threshold,
+    )
+
+
+def utility_citizen_decision(
+    context: dict,
+    *,
+    consumption_probe: dict | None = None,
+) -> dict:
+    """Heterogeneous utility-parameterized citizen periphery policy (Kernel v2)."""
+    adjudication = _adjudication_decision(context)
+    if adjudication is not None:
+        return adjudication
+    representation = _legal_representation_decision(context)
+    if representation is not None:
+        return representation
+    property_sale = _estate_asset_sale(context)
+    if property_sale is not None:
+        return property_sale
+    estate_sale = _public_estate_sale(context)
+    if estate_sale is not None:
+        return estate_sale
+    required_civic_action = context.get("civic_required_action")
+    if isinstance(required_civic_action, dict):
+        return _env(None, [dict(required_civic_action)], [], "attending my required civic appointment")
+    construction = context.get("construction_work", {})
+    construction_actions = (
+        construction.get("eligible_actions", [])
+        if isinstance(construction, dict) else []
+    )
+    if construction_actions and isinstance(construction_actions[0], dict):
+        return _env(None, [dict(construction_actions[0])], [], "advancing an agent-authored construction project")
+    if "supplier_warning_policy_input" in context:
+        return supplier_warning_decision(context["supplier_warning_policy_input"])
+    legal_action = _first_legal_action(context)
+    if legal_action:
+        return _env(None, [legal_action], [], "pursuing an unresolved recorded legal claim")
+    household_choice = _household_decision(context)
+    if household_choice is not None:
+        return household_choice
+    time_choice = _daily_plan_decision(context)
+    if time_choice is not None:
+        return time_choice
+
+    family = context.get("household_decisions") or {}
+    rng = _rng(context)
+    agent = context.get("agent", {})
+    state = context.get("state", {})
+    beliefs = dict(context.get("beliefs", {}))
+    params = calibrate_utility_params(agent, state, context)
+    actions: list[dict] = []
+    belief_updates: list[dict] = []
+    reasons: list[str] = []
+
+    health = agent.get("health") or "healthy"
+    cash_val = state.get("checking_balance")
+    cash = 0 if cash_val is None else int(cash_val)
+    raw_sav = context.get("savings_balance")
+    if raw_sav is None:
+        raw_sav = state.get("savings_balance")
+    savings = max(0, 0 if raw_sav is None else int(raw_sav))
+
+    confidence_targets = {
+        "failed": 0.05,
+        "critical": 0.20,
+        "strained": 0.40,
+        "stable": 0.60,
+        "strong": 0.72,
+    }
+    signal_speed = 0.06 + 0.08 * (1.0 - params.risk_tolerance)
+    for bank in context.get("banks", []):
+        signal = bank.get("confidence_signal")
+        bank_id = bank.get("id")
+        if signal not in confidence_targets or bank_id is None:
+            continue
+        key = f"trust:bank:{bank_id}"
+        previous = float(beliefs.get(key, 0.6))
+        updated = round(previous + signal_speed * (confidence_targets[signal] - previous), 3)
+        beliefs[key] = updated
+        if updated != previous:
+            belief_updates.append({"key": key, "value": updated})
+
+    sentiment = float(beliefs.get("sentiment", 0.0))
+    infl = float(beliefs.get("inflation_expectation", 0.02))
+    news_sensitivity = 0.04 + 0.05 * (1.0 - params.risk_tolerance)
+    for item in context.get("news", []):
+        tone = float(item.get("tone", 0.0))
+        sentiment += news_sensitivity * tone
+        if item.get("mentions_inflation"):
+            infl += 0.004
+    for heard in context.get("heard", []):
+        bank_id = heard.get("rumor_bank")
+        if bank_id is not None:
+            key = f"trust:bank:{bank_id}"
+            beliefs[key] = max(0.0, float(beliefs.get(key, 0.6)) - params.trust_decay_rate)
+            belief_updates.append({"key": key, "value": round(beliefs[key], 3)})
+            sentiment -= 0.05
+            reasons.append(f"revising trust in bank {bank_id} (decay {params.trust_decay_rate:.2f})")
+    sentiment = max(-1.0, min(1.0, sentiment))
+    belief_updates.append({"key": "sentiment", "value": round(sentiment, 3)})
+    belief_updates.append({"key": "inflation_expectation", "value": round(min(0.25, max(-0.05, infl)), 4)})
+
+    if agent.get("retired") and "retirement_drawdown_target_cents" in context:
+        target = max(0, int(context.get("retirement_drawdown_target_cents", 0)))
+        shortfall = max(0, target - cash)
+        draw = min(shortfall, savings)
+        if draw > 0:
+            actions.append({"type": "withdraw_savings", "amount": draw})
+            cash += draw
+            reasons.append(f"drawing {draw} from retirement savings for liquidity")
+
+    my_bank = state.get("bank_id")
+    ran = False
+    if my_bank is not None:
+        trust = float(beliefs.get(f"trust:bank:{my_bank}", 0.6))
+        if trust <= params.bank_run_threshold and cash > 0:
+            safe = _safest_other_bank(context, my_bank)
+            if safe is not None:
+                actions.append({"type": "move_deposits", "to_bank_id": safe})
+                reasons.append(
+                    f"pulling deposits from bank {my_bank} "
+                    f"(trust {trust:.2f} <= threshold {params.bank_run_threshold:.2f})"
+                )
+                ran = True
+
+    opportunity = context.get("entrepreneurship_opportunity")
+    founding_action = opportunity.get("action") if isinstance(opportunity, dict) else None
+    if (
+        not ran
+        and isinstance(founding_action, dict)
+        and founding_action.get("type") in {"apply_business_permit", "found_company"}
+        and params.career_ambition >= 0.45
+    ):
+        reasons.append(f"pursuing {founding_action.get('sector', 'new')} venture (ambition {params.career_ambition:.2f})")
+        return _env(None, [dict(founding_action)], belief_updates, "; ".join(reasons))
+
+    # Precautionary liquidity buffer protects liquid cash before discretionary spend.
+    liquid_wealth = cash + savings
+    reserve_floor = int(liquid_wealth * params.liquidity_buffer_ratio * 0.5)
+    discretionary_cash = max(0, cash - reserve_floor)
+
+    if health != "critical" and not ran:
+        firm = _select_stocked_firm(context, rng)
+        budget = int(discretionary_cash * params.consumption_propensity)
+        if consumption_probe is not None:
+            affordable = (
+                min(8, budget // max(1, firm["price"]))
+                if firm and discretionary_cash >= firm["price"] and budget >= firm["price"] else 0
+            )
+            consumption_probe.update(
+                eligibility="eligible", desired_units=8, affordable_units=affordable,
+                unpriced_units=0 if firm else 8,
+                affordability_limited_units=8 - affordable if firm else 0,
+                budget_cents=budget, liquid_cash_cents=cash,
+                reference_firm_id=firm["firm_id"] if firm else None,
+                reference_price_cents=firm["price"] if firm else None,
+            )
+        if firm and discretionary_cash >= firm["price"] and budget >= firm["price"]:
+            qty_cap = (
+                max(1, int(context.get("shopping_qty_cap", 8)))
+                if context.get("inventory_aware_shopping_enabled")
+                else 8
+            )
+            qty = max(1, min(budget // max(1, firm["price"]), firm["inventory"], qty_cap))
+            if qty > 0:
+                actions.append({"type": "buy_goods", "firm_id": firm["firm_id"], "qty": qty})
+                reasons.append(f"buying {qty} {firm['product']} within utility budget")
+
+    if not ran and health == "healthy" and not context.get("insured"):
+        offer = context.get("insurance_offer")
+        if offer:
+            premium = int(offer.get("premium", 3000))
+            age = int(agent.get("age", 30))
+            dependents = int(agent.get("dependents", 0))
+            # Utility demand for coverage rises with risk aversion, age, and dependents.
+            insure_utility = (1.0 - params.risk_tolerance) + 0.015 * max(0, age - 35) + 0.12 * dependents
+            if insure_utility >= 0.55 and discretionary_cash > premium * 4:
+                actions.append({"type": "buy_insurance"})
+                reasons.append("buying health insurance (risk-adjusted utility)")
+
+    migration_requested = False
+    if (
+        context.get("regional_actions_enabled")
+        and context.get("career_day")
+        and not state.get("employed")
+        and not agent.get("retired")
+        and health == "healthy"
+    ):
+        base_threshold = int(context.get("migration_wage_gain_bps", 1_000))
+        # High-ambition workers accept smaller migration gains to chase opportunity.
+        personal_threshold = max(250, int(round(base_threshold * (1.35 - 0.70 * params.career_ambition))))
+        options = [
+            option for option in context.get("migration_options", [])
+            if int(option.get("wage_gain_bps", -1)) >= personal_threshold
+            and isinstance(option.get("action"), dict)
+            and option["action"].get("type") == "request_migration"
+        ]
+        if options:
+            destination = min(
+                options,
+                key=lambda option: (-int(option["wage_gain_bps"]), int(option["destination_region_id"])),
+            )
+            move = dict(destination["action"])
+            if family and (family.get("member_count", 1) > 1 or family.get("pending")):
+                move = next(
+                    (
+                        dict(action) for action in family.get("eligible_actions", [])
+                        if action["type"] == "propose_household_move"
+                        and action["destination_region_id"] == destination["destination_region_id"]
+                    ),
+                    None,
+                )
+            if move:
+                actions.append(move)
+                reasons.append(f"relocating for {int(destination['wage_gain_bps'])}bps wage gain")
+                migration_requested = True
+
+    if (
+        not migration_requested
+        and not state.get("employed")
+        and not agent.get("retired")
+        and health == "healthy"
+    ):
+        offers = sorted(
+            context.get("incoming_job_offers", []),
+            key=lambda offer: (-int(offer.get("offered_wage", 0)), int(offer.get("offer_id", 0))),
+        )
+        if offers:
+            offer = offers[0]
+            posted = int(offer["posted_wage"])
+            offered = int(offer["offered_wage"])
+            # Reservation ratio scales with career ambition and liquidity cushion.
+            reservation_ratio = 0.88 + 0.16 * params.career_ambition
+            target_wage = max(posted, int(round(posted * reservation_ratio)))
+            if offered >= int(round(posted * min(1.0, reservation_ratio))):
+                actions.append({"type": "accept_job_offer", "offer_id": offer["offer_id"]})
+                reasons.append("accepting wage offer meeting reservation utility")
+            else:
+                actions.append({"type": "counter_job_offer", "offer_id": offer["offer_id"], "wage": target_wage})
+                reasons.append(f"countering toward utility target wage {target_wage}")
+        else:
+            selected_job = _select_open_job(context, rng)
+            if selected_job:
+                actions.append({"type": "apply_job", "job_id": selected_job["job_id"]})
+                reasons.append("applying for work")
+
+    if context.get("portfolio_day") and health == "healthy" and not ran:
+        investable = max(0, int(discretionary_cash * (0.15 + 0.35 * params.risk_tolerance)))
+        offerings = context.get("ipo_offerings", [])
+        affordable_offerings = [
+            offering for offering in offerings
+            if investable >= int(offering.get("reserve_price") or 0) > 0
+        ]
+        if affordable_offerings:
+            offering = rng.choice(affordable_offerings)
+            reserve = int(offering["reserve_price"])
+            qty = max(1, min(5, investable // max(1, reserve * 4)))
+            actions.append({
+                "type": "place_ipo_bid",
+                "offering_id": offering["offering_id"],
+                "qty": qty,
+                "max_price": reserve,
+            })
+            reasons.append("submitting a utility-sized IPO bid")
+        listed = context.get("listed_firms", [])
+        if listed:
+            pick = rng.choice(listed)
+            last_price = pick.get("last_price")
+            fundamental_price = max(
+                1,
+                int(pick.get("book_value_per_share") or 0),
+                int(pick.get("goods_price") or 0),
+            )
+            price = int(last_price or fundamental_price)
+            held = int((state.get("shares") or {}).get(str(pick["firm_id"]), 0))
+            opinion_bps = max(
+                -500,
+                min(
+                    500,
+                    int(round(sentiment * 550.0))
+                    + int(round((params.risk_tolerance - 0.5) * 320.0))
+                    + rng.randint(-35, 35),
+                ),
+            )
+            limit_price = max(1, (price * (10_000 + opinion_bps)) // 10_000)
+            if opinion_bps > 0 and investable >= limit_price:
+                qty = max(1, min(5, investable // max(1, limit_price)))
+                actions.append({
+                    "type": "place_order",
+                    "firm_id": pick["firm_id"],
+                    "side": "buy",
+                    "qty": qty,
+                    "limit_price": limit_price,
+                })
+                reasons.append("allocating risk capital to equities")
+            elif opinion_bps <= 0 and held > 0:
+                actions.append({
+                    "type": "place_order",
+                    "firm_id": pick["firm_id"],
+                    "side": "sell",
+                    "qty": min(held, 5),
+                    "limit_price": limit_price,
+                })
+                reasons.append("rebalancing equity exposure downward")
+
+    if not actions:
+        actions.append({"type": "do_nothing"})
+    return _env(None, actions, belief_updates, "; ".join(reasons) or "quiet day")
+
+
 def citizen_decision(context: dict, *, consumption_probe: dict | None = None) -> dict:
+    if context.get("periphery_policy_mode") == "utility_v2":
+        return utility_citizen_decision(context, consumption_probe=consumption_probe)
     adjudication = _adjudication_decision(context)
     if adjudication is not None:
         return adjudication

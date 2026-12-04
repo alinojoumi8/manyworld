@@ -38,8 +38,6 @@ class EstateAdministration:
     def _eligible(self, actor_id, region_id):
         if actor_id is None or region_id is None:
             return None
-        if self.e.engine_semantics_version >= 21 and not self.e.population.is_available(actor_id):
-            return None
         return self.store.query_one("SELECT a.* FROM agents a WHERE a.id=? AND a.region_id=? "
             "AND a.alive=1 AND a.age>=18 AND a.role='gov_official' AND NOT EXISTS "
             "(SELECT 1 FROM estate_cases c WHERE c.deceased_agent_id=a.id)", (actor_id, region_id))
@@ -51,11 +49,6 @@ class EstateAdministration:
                 return incumbent
         if region_id is None:
             return None
-        if self.e.engine_semantics_version >= 21:
-            return next((row for row in self.store.query("SELECT a.* FROM agents a WHERE a.region_id=? AND a.alive=1 "
-                "AND a.age>=18 AND a.role='gov_official' AND NOT EXISTS "
-                "(SELECT 1 FROM estate_cases c WHERE c.deceased_agent_id=a.id) ORDER BY a.id", (region_id,))
-                if self.e.population.is_available(row["id"])), None)
         return self.store.query_one("SELECT a.* FROM agents a WHERE a.region_id=? AND a.alive=1 "
             "AND a.age>=18 AND a.role='gov_official' AND NOT EXISTS "
             "(SELECT 1 FROM estate_cases c WHERE c.deceased_agent_id=a.id) ORDER BY a.id LIMIT 1", (region_id,))

@@ -33,9 +33,6 @@ class LegalRepresentation:
         if side not in {"claimant", "respondent"} or self._adult(actor_id) is None:
             return None
         kind, party_id = self.party(matter, side)
-        if (self.e.engine_semantics_version >= 21 and not self.e.population.is_available(actor_id)
-                and not (allow_outside_self and kind == "agent" and party_id == actor_id)):
-            return None
         if kind == "agent":
             case = self.store.query_one("SELECT * FROM estate_cases WHERE deceased_agent_id=?", (party_id,))
             if case is not None:
@@ -62,8 +59,6 @@ class LegalRepresentation:
         if side is not None and side not in {"claimant", "respondent"}:
             return None
         if self._adult(actor_id) is None:
-            return None
-        if self.e.engine_semantics_version >= 21 and not self.e.population.is_available(actor_id):
             return None
         if self.store.scalar("SELECT id FROM estate_cases WHERE completed_event_id IS NULL LIMIT 1"):
             return None
@@ -137,9 +132,7 @@ class LegalRepresentation:
         response = self._response(request["id"])
         if response is None and tick >= request["expires_tick"]:
             return "expired"
-        retain_client = (self.e.engine_semantics_version >= 21 and response is not None
-                         and response["decision"] == "accepted")
-        current = self.direct(request["requester_id"], matter, request["side"], allow_outside_self=retain_client)
+        current = self.direct(request["requester_id"], matter, request["side"], allow_outside_self=False)
         event = self.store.query_one("SELECT payload_json FROM events WHERE id=?", (request["authority_event_id"],))
         if current is None or event is None or self._anchor(current) != self._anchor(json.loads(event["payload_json"])):
             return "client_authority_lost"
@@ -382,9 +375,6 @@ class LegalRepresentation:
         actor = self.store.query_one("SELECT * FROM agents WHERE id=?", (row["actor_id"],))
         if actor is None or proof["actor_age"] < 18 or actor["age"] < proof["actor_age"]:
             raise EstateError("legal party authority has invalid actor age")
-        if self.e.engine_semantics_version >= 21 and not self.e.population.history.is_living_resident(
-                row["actor_id"], row["tick"], event_frontier=row["event_id"]-1):
-            raise EstateError("legal party authority was not locally available at its event")
         for field, table, event_field in (("estate_frontier", "estate_cases", "completed_event_id"),
                 ("administration_end_frontier", "estate_administration_ends", "event_id"),
                 ("counsel_end_frontier", "legal_counsel_ends", "event_id")):
@@ -550,9 +540,6 @@ class LegalRepresentation:
                 response_payload = {key: response[key] for key in ("request_id", "tick", "actor_age", "decision")}
                 if actor is None or actor["age"] < response["actor_age"] or not request["requested_tick"] <= response["tick"] < request["expires_tick"]:
                     raise EstateError("counsel response has invalid identity, age or time")
-                if self.e.engine_semantics_version >= 21 and not self.e.population.history.is_living_resident(
-                        request["counsel_id"], response["tick"], event_frontier=response["event_id"]-1):
-                    raise EstateError("counsel responded while not locally available")
                 if reply is None or reply["kind"] != "legal_counsel_responded" or reply["tick"] != response["tick"] or (
                         reply["id"] <= request["event_id"] or reply["subject_type"] != "legal_matter" or reply["subject_id"] != request["matter_id"]
                         or json.loads(reply["payload_json"]) != response_payload):

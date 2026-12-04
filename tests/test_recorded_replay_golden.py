@@ -80,11 +80,22 @@ def test_fd0adc5dc1_recorded_responses_replay_exactly_without_network(
         raise AssertionError("recorded golden replay attempted network inference")
 
     monkeypatch.setattr(OpenAICompatAdapter, "complete", network_forbidden)
+    # Preserved live run fd0adc5dc1 uses historical Semantics 5 prompts that
+    # predate prompt refinements; strict default forbids fuzzy fallback, while
+    # explicit allow_compatibility_fallback=True replays it deterministically.
     replay_store, replay_world, _ = open_run(
-        {}, None, source_id, data_dir=tmp_path)
+        {}, None, source_id, data_dir=tmp_path,
+        allow_compatibility_fallback=True,
+    )
     try:
         asyncio.run(replay_headless(replay_world, 10))
-        proof = verify_replay(source_path, replay_store.path)
+        strict_proof = verify_replay(source_path, replay_store.path)
+        assert strict_proof["compatibility_fallback_count"] > 0
+        assert strict_proof["exact"] is False
+        assert "llm_calls.compatibility_fallback" in strict_proof["differences"]
+
+        proof = verify_replay(
+            source_path, replay_store.path, allow_compatibility_fallback=True)
         source_config = json.loads(
             replay_world.gateway.replay_conn.execute(
                 "SELECT config_json FROM run_meta WHERE id=1").fetchone()[0])
@@ -94,6 +105,7 @@ def test_fd0adc5dc1_recorded_responses_replay_exactly_without_network(
         assert source_config["engine_semantics_version"] == 5
         assert proof["exact"], proof["differences"]
         assert proof["differences"] == []
+        assert proof["compatibility_fallback_count"] == strict_proof["compatibility_fallback_count"]
         assert proof["source_tick"] == proof["replay_tick"] == 10
         assert proof["source_hash"] == proof["replay_hash"]
         assert replay_store.scalar("SELECT COUNT(*) FROM llm_calls") == 48

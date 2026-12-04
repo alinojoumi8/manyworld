@@ -254,7 +254,7 @@ def test_fork_cannot_relabel_historical_origins_as_keyed_streams(tmp_path, monke
     source = world.store.path
     world.close()
     before = file_sha256(source)
-    monkeypatch.setattr("run.new_run_id", lambda: "unsupported-upgrade")
+    monkeypatch.setattr("world.bootstrap.new_run_id", lambda: "unsupported-upgrade")
     with pytest.raises(SystemExit, match="requires fresh genesis"):
         fork_run(source, data_dir=tmp_path, upgrade_semantics=16)
     assert file_sha256(source) == before

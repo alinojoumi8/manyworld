@@ -165,7 +165,7 @@ def test_resealed_phase_database_refuses_changed_frontier_before_writable_open(t
     def forbidden_open(*args, **kwargs):
         pytest.fail("incompatible phase reached writable reopen")
 
-    monkeypatch.setattr("run.open_run", forbidden_open)
+    monkeypatch.setattr("world.bootstrap.open_run", forbidden_open)
     with pytest.raises(ValueError):
         execute_working_attempt(**options, resume=True)
     assert _bytes(tmp_path) == before
@@ -219,7 +219,7 @@ def test_later_resealed_frontier_cannot_rewrite_earlier_accepted_responses(tmp_p
     def forbidden_open(*args, **kwargs):
         pytest.fail("changed recorded inputs reached writable reopen")
 
-    monkeypatch.setattr("run.open_run", forbidden_open)
+    monkeypatch.setattr("world.bootstrap.open_run", forbidden_open)
     with pytest.raises(ValueError, match="recorded input history changed"):
         execute_working_attempt(**options, resume=True)
     assert _bytes(tmp_path) == before

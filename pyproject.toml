@@ -49,4 +49,22 @@ line-length = 120
 exclude = ["dashboard", "server/static", "reports/out", ".venv"]
 
 [tool.ruff.lint]
-select = ["E9", "F63", "F7", "F82"]
+select = [
+    "E9", "F63", "F7", "F82",
+    "F601", "F602", "F701", "F702", "F704", "F706", "F707",
+    "B006", "B011", "B012", "B015", "B018", "B020", "B033",
+]
+
+[tool.pyright]
+pythonVersion = "3.11"
+typeCheckingMode = "basic"
+include = [
+    "engine/packs",
+    "engine/semantics.py",
+    "engine/legacy_replay.py",
+    "llm/budget.py",
+    "llm/router.py",
+    "llm/transport.py",
+    "llm/replay_store.py",
+]
+exclude = ["dashboard", "server/static", "reports/out", ".venv"]
