@@ -685,19 +685,23 @@ def execute_prepared_fork(prepared: Mapping[str, Any]) -> dict[str, Any]:
         validate_checkpoint_interventions(origin, normalized_interventions)
 
         child_config = load_json(child_meta["config_json"], {}) or {}
-        if "llm" in clean_overrides and "default_route" in clean_overrides["llm"]:
-            req_route = str(clean_overrides["llm"]["default_route"])
+        effective_overrides = json.loads(json.dumps(clean_overrides)) if clean_overrides else {}
+        if "llm" in effective_overrides and "default_route" in effective_overrides["llm"]:
+            req_route = str(effective_overrides["llm"]["default_route"])
             configured_routes = (
                 child_config.get("llm", {}).get("routes")
                 if isinstance(child_config.get("llm"), dict) else None
             )
-            if not isinstance(configured_routes, dict) or req_route not in configured_routes:
+            route_spec = configured_routes.get(req_route) if isinstance(configured_routes, dict) else None
+            if not isinstance(route_spec, Mapping):
                 avail = sorted(configured_routes.keys()) if isinstance(configured_routes, dict) else []
                 raise MultiverseError(
-                    f"llm.default_route {req_route!r} is not defined in this run's configured routes ({avail})"
+                    f"llm.default_route {req_route!r} is not defined as a route mapping in this run's configured routes ({avail})"
                 )
-        if clean_overrides:
-            child_config = _deep_merge(child_config, clean_overrides)
+            # LLMGateway / validate_llm_config requires llm.default_route to be a provider/model mapping.
+            effective_overrides["llm"]["default_route"] = json.loads(json.dumps(dict(route_spec)))
+        if effective_overrides:
+            child_config = _deep_merge(child_config, effective_overrides)
         child_config["seed"] = origin["seed"]
         child_config["checkpoint_every"] = 0
         child_config["speed_delay_s"] = 0.0
@@ -720,10 +724,44 @@ def execute_prepared_fork(prepared: Mapping[str, Any]) -> dict[str, Any]:
         )
         child_store = None  # owned by child_world
 
+        # Apply auditable child-only transitions for persisted fiscal & bank reserve overrides
+        # (Government reads tax/benefit metrics and banks read banks.reserve_requirement_bps).
+        applied_state_overrides: dict[str, Any] = {}
+        gov_ov = clean_overrides.get("government") or {}
+        if "tax_rate_bps" in gov_ov:
+            child_world.store.record_metric(resolved_fork_tick, "tax_rate_bps", int(gov_ov["tax_rate_bps"]))
+            applied_state_overrides["tax_rate_bps"] = int(gov_ov["tax_rate_bps"])
+        if "unemployment_benefit_cents" in gov_ov:
+            child_world.store.record_metric(
+                resolved_fork_tick,
+                "unemployment_benefit_cents",
+                int(gov_ov["unemployment_benefit_cents"]),
+            )
+            applied_state_overrides["unemployment_benefit_cents"] = int(gov_ov["unemployment_benefit_cents"])
+        banks_ov = clean_overrides.get("banks") or {}
+        if "reserve_requirement_bps" in banks_ov:
+            req_bps = int(banks_ov["reserve_requirement_bps"])
+            child_world.store.execute("UPDATE banks SET reserve_requirement_bps=?", (req_bps,))
+            applied_state_overrides["reserve_requirement_bps"] = req_bps
+        if applied_state_overrides:
+            child_world.store.log_event(
+                resolved_fork_tick,
+                "policy_rule_change",
+                {"source": "multiverse_fork_override", "changes": applied_state_overrides},
+                phase="NIGHT_CLOSE",
+                importance=2.0,
+            )
+            child_world.store.commit()
+
+        paused_reason: str | None = None
         if advance_ticks > 0:
             async def _step_many() -> None:
+                nonlocal paused_reason
                 for _ in range(advance_ticks):
-                    await child_world.step()
+                    summary = await child_world.step()
+                    if isinstance(summary, dict) and summary.get("paused"):
+                        paused_reason = str(summary.get("reason") or summary.get("paused") or "paused")
+                        break
                     if child_world.status in {"finished", "halted"}:
                         break
             asyncio.run(_step_many())
@@ -773,6 +811,7 @@ def execute_prepared_fork(prepared: Mapping[str, Any]) -> dict[str, Any]:
             "label": child_config["multiverse"]["label"],
             "interventions": normalized_interventions,
             "policy_overrides": clean_overrides,
+            "paused_reason": paused_reason,
             "origin_sha256": origin_sha,
             "db_path": str(dest_path),
         }

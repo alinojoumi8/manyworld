@@ -887,7 +887,10 @@ def build_branch_diff(
     base_mv = base_cfg.get("multiverse") if isinstance(base_cfg.get("multiverse"), dict) else {}
     branch_mv = branch_cfg.get("multiverse") if isinstance(branch_cfg.get("multiverse"), dict) else {}
 
-    macro = _build_macro_diff(base_store, branch_store, compare_tick, branch_tick)
+    # Cap historical macro series strictly at compare_tick when an explicit as_of_tick
+    # was requested; retain branch-only continuation points only for live views.
+    macro_branch_cap = branch_tick if as_of_tick is None else compare_tick
+    macro = _build_macro_diff(base_store, branch_store, compare_tick, macro_branch_cap)
     entity_fates, overlay_map = _build_entity_fate_diff(
         base_store, branch_store, fork_tick=resolved_fork_tick, compare_tick=compare_tick
     )

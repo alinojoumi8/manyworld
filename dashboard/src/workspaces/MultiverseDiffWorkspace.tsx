@@ -380,6 +380,9 @@ export function MultiverseDiffWorkspace() {
   const causalEvidenceUrl = activeEvidenceId !== null
     ? `/runs/${encodeURIComponent(runId)}/investigations?event=${encodeURIComponent(String(activeEvidenceId))}`
     : null;
+  const overlayCompatible = canDiff && Boolean(
+    activeBranch && (baseRunId === activeBranch.run_id || branchRunId === activeBranch.run_id),
+  );
 
   return (
     <section className="multiverse-workspace" aria-label="Multiverse fork and timeline diff">
@@ -409,6 +412,10 @@ export function MultiverseDiffWorkspace() {
               <button
                 type="button"
                 className="multiverse-btn multiverse-btn--overlay"
+                disabled={!overlayCompatible}
+                title={overlayCompatible
+                  ? "Overlay entity fates onto the 3D City viewport"
+                  : "3D City Delta Overlay requires comparing against the currently active city run."}
                 onClick={open3dDeltaOverlay}
               >
                 Show 3D City Delta Overlay
@@ -734,6 +741,10 @@ export function MultiverseDiffWorkspace() {
                     <button
                       type="button"
                       className="multiverse-btn multiverse-btn--overlay"
+                      disabled={!overlayCompatible}
+                      title={overlayCompatible
+                        ? "Overlay entity fates onto the 3D City viewport"
+                        : "3D City Delta Overlay requires comparing against the currently active city run."}
                       onClick={open3dDeltaOverlay}
                     >
                       Open 3D City Delta Overlay ↗

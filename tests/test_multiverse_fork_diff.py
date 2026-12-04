@@ -476,18 +476,57 @@ def test_fork_from_running_checkpoint_saved_by_world_run(tmp_path: Path) -> None
         finally:
             cp_store.close()
 
-        # Forking from tick 2 must succeed cleanly and preserve the checkpoint.
+        # Forking from tick 2 must succeed cleanly and preserve the checkpoint, applying fiscal & reserve overrides.
         res = fork_branch(
             store,
             fork_tick=2,
             label="Fork from World.run checkpoint",
             advance_ticks=2,
             interventions=[{"kind": "policy_rate", "tick": 3, "params": {"rate_bps": 875}}],
-            policy_overrides={"central_bank": {"neutral_rate_bps": 625}},
+            policy_overrides={
+                "central_bank": {"neutral_rate_bps": 625},
+                "government": {"tax_rate_bps": 2100},
+                "banks": {"reserve_requirement_bps": 1500},
+            },
         )
         assert res["fork_tick"] == 2
         assert res["tick"] == 4
-        assert res["policy_overrides"] == {"central_bank": {"neutral_rate_bps": 625}}
+        assert res["paused_reason"] is None
+        child_check = Store(res["db_path"], read_only=True)
+        try:
+            assert int(child_check.metric_latest("tax_rate_bps")) == 2100
+            bank_reqs = [int(r["reserve_requirement_bps"]) for r in child_check.query("SELECT reserve_requirement_bps FROM banks")]
+            assert bank_reqs and all(r == 1500 for r in bank_reqs)
+        finally:
+            child_check.close()
+
+        # Explicit historical compare_tick must not leak later branch-only ticks in macro.series.
+        from communications.policy import Principal
+        from server.projections.branch_diff import build_branch_diff
+        child_ro = Store(res["db_path"], read_only=True)
+        try:
+            hist = build_branch_diff(store, child_ro, Principal("ordinary-dashboard"), as_of_tick=2, fork_tick=2)
+            assert all(int(pt["tick"]) <= 2 for pt in hist["macro"]["series"])
+        finally:
+            child_ro.close()
+
+        # llm.default_route must resolve configured route mapping (not string) without ProviderConfigurationError.
+        cfg_routes = json.loads(store.get_meta()["config_json"])
+        cfg_routes.setdefault("llm", {})["routes"] = {"fast_scripted": {"provider": "scripted", "model": "scripted"}}
+        store.set_meta(config_json=json.dumps(cfg_routes, sort_keys=True))
+        store.commit()
+        route_res = fork_branch(
+            store,
+            fork_tick=4,
+            advance_ticks=0,
+            policy_overrides={"llm": {"default_route": "fast_scripted"}},
+        )
+        route_store = Store(route_res["db_path"], read_only=True)
+        try:
+            saved_cfg = json.loads(route_store.get_meta()["config_json"])
+            assert saved_cfg["llm"]["default_route"] == {"provider": "scripted", "model": "scripted"}
+        finally:
+            route_store.close()
 
         # An unknown llm.default_route must fail cleanly with MultiverseError (422) and leave no temp files.
         import pytest
