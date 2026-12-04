@@ -64,6 +64,7 @@ class RegionalEconomy:
         self.engine_semantics_version = int(
             stored_config.get("engine_semantics_version", 2)
             if engine_semantics_version is None else engine_semantics_version)
+        self.world_state: Any = None
 
     def initialize(self, tick: int = 0) -> None:
         if not self.enabled or self.store.query_one("SELECT 1 FROM regions LIMIT 1"):
@@ -212,8 +213,30 @@ class RegionalEconomy:
             trades.append({"trade_id": trade_id, "event_id": event_id, "rate_ppm": rate})
         return trades
 
+    def _ws(self, tick: int | None = None, actor_id: int | None = None):
+        ws = self.world_state
+        if ws is None or not ws.valid or not getattr(ws, "regions_hydrated", False):
+            return None
+        if tick is not None and ws.tick != int(tick):
+            return None
+        if (
+            actor_id is not None
+            and ws.cohort_agent_ids is not None
+            and int(actor_id) not in ws.cohort_agent_ids
+        ):
+            return None
+        return ws
+
     def current_rate(self, base: str, quote: str) -> int:
         pair = f"{base}/{quote}"
+        ws = self._ws()
+        if ws is not None:
+            metric = ws.latest_metrics.get(f"fx:{pair}")
+            if metric is not None:
+                return int(metric)
+            base_rate = ws.currency_rates_ppm.get(base, 1_000_000)
+            quote_rate = ws.currency_rates_ppm.get(quote, 1_000_000)
+            return max(1, round(base_rate * 1_000_000 / max(1, quote_rate)))
         metric = self.store.metric_latest(f"fx:{pair}", None)
         if metric is not None:
             return int(metric)
@@ -254,6 +277,95 @@ class RegionalEconomy:
         """
         if not self.enabled or self.engine_semantics_version < 7:
             return {}
+        ws = self._ws(tick, actor_id)
+        if ws is not None:
+            agent = ws.agent_region_info.get(int(actor_id))
+            if not agent or not agent["alive"] or agent["region_id"] is None:
+                return {}
+            if not is_local(self, actor_id) or not is_local(self, actor_id, tick=tick):
+                return {}
+            primary_currency = str(agent["currency_code"] or "USD")
+            primary_acct_id = int(agent["primary_account_id"] or 0)
+            raw_accts = ws.agent_accounts.get(int(actor_id), ())
+            # Order identically to: ORDER BY CASE kind WHEN 'checking' THEN 0 WHEN 'savings' THEN 1 ELSE 2 END, id LIMIT 8
+            if len(raw_accts) > 1:
+                ordered_accts = sorted(
+                    raw_accts,
+                    key=lambda r: (0 if r["kind"] == "checking" else (1 if r["kind"] == "savings" else 2), r["id"]),
+                )[:8]
+            else:
+                ordered_accts = raw_accts
+            wallets = [{
+                "account_id": int(row["id"]),
+                "kind": str(row["kind"]),
+                "currency_code": str(row["currency_code"] or "USD"),
+                "balance_cents": int(row["balance_cents"]),
+                "primary": int(row["id"]) == primary_acct_id,
+            } for row in ordered_accts]
+            settlement_wallets: dict[str, dict[str, Any]] = {}
+            for wallet in wallets:
+                settlement_wallets.setdefault(str(wallet["currency_code"]), wallet)
+
+            quote_wallet = settlement_wallets.get(primary_currency)
+            quote_balance = int(quote_wallet["balance_cents"]) if quote_wallet else 0
+            fx_quotes = []
+            seen_currencies = 0
+            for base, _cname, base_rate_ppm in ws.currencies_ordered:
+                if base == primary_currency:
+                    continue
+                seen_currencies += 1
+                if seen_currencies > 5:
+                    break
+                pair = f"{base}/{primary_currency}"
+                metric = ws.latest_metrics.get(f"fx:{pair}")
+                if metric is not None:
+                    rate = int(metric)
+                else:
+                    quote_rate_ppm = ws.currency_rates_ppm.get(primary_currency, 1_000_000)
+                    rate = max(1, round(base_rate_ppm * 1_000_000 / max(1, quote_rate_ppm)))
+                max_buy = max(0, (quote_balance * 1_000_000) // max(1, rate))
+                base_wallet = settlement_wallets.get(base)
+                max_sell = int(base_wallet["balance_cents"]) if base_wallet else 0
+                quote: dict[str, Any] = {
+                    "pair": pair,
+                    "base_currency": base,
+                    "quote_currency": primary_currency,
+                    "rate_ppm": rate,
+                    "max_buy_qty": max_buy,
+                    "max_sell_qty": max_sell,
+                }
+                if max_buy > 0:
+                    qty = min(1_000, max_buy)
+                    quote["buy_action"] = {
+                        "type": "place_fx_order", "pair": pair, "side": "buy",
+                        "qty": qty, "limit_rate_ppm": rate,
+                    }
+                if max_sell > 0:
+                    qty = min(1_000, max_sell)
+                    quote["sell_action"] = {
+                        "type": "place_fx_order", "pair": pair, "side": "sell",
+                        "qty": qty, "limit_rate_ppm": rate,
+                    }
+                fx_quotes.append(quote)
+
+            cached_orders = ws.open_fx_orders_by_actor.get(int(actor_id))
+            open_fx_orders = [dict(o) for o in cached_orders] if cached_orders else []
+            return {
+                "regional_actions_enabled": True,
+                "regional_state": {
+                    "region_id": int(agent["region_id"]),
+                    "region_name": str(agent["region_name"]),
+                    "currency_code": primary_currency,
+                },
+                "regional_wallets": wallets,
+                "fx_quotes": fx_quotes,
+                "open_fx_orders": open_fx_orders,
+                "migration_wage_gain_bps": self.migration_wage_gain_bps,
+                "migration_options": self._migration_options(
+                    agent, actor_id=actor_id, career_day=career_day),
+                "trade_opportunities": self._trade_opportunities(
+                    tick, actor_id=actor_id, exporter_firm_id=exporter_firm_id),
+            }
         agent = self.store.query_one(
             "SELECT a.id,a.kind,a.alive,a.retired,a.health,a.region_id,"
             "r.name AS region_name,r.currency_code,ac.id AS primary_account_id "

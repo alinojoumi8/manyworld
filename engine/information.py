@@ -160,39 +160,132 @@ class InformationEconomy:
             "JOIN claims c ON c.id=i.claim_id WHERE i.status='published' "
             "AND i.tick<? AND i.tick>=? ORDER BY i.id",
             (tick, max(0, tick - self.diffusion_window_ticks)))
-        agents = [
-            (int(row["id"]), set(json.loads(row["media_diet_json"] or "[]")))
-            for row in self.store.query(
-                "SELECT id,media_diet_json FROM agents WHERE alive=1 ORDER BY id")
-            if is_local(self, int(row["id"]), tick=tick)
-        ]
+        if not items:
+            return
+        diet_cache: dict[str, frozenset[int]] = {"": frozenset(), "[]": frozenset()}
+        agents = []
+        check_local = self.engine_semantics_version >= 21
+        for aid, raw_diet in self.store.query_tuples(
+            "SELECT id,media_diet_json FROM agents WHERE alive=1 ORDER BY id"
+        ):
+            aid_int = int(aid)
+            if check_local and not is_local(self, aid_int, tick=tick):
+                continue
+            key_diet = raw_diet or ""
+            diet = diet_cache.get(key_diet)
+            if diet is None:
+                diet = frozenset(json.loads(key_diet))
+                diet_cache[key_diet] = diet
+            agents.append((aid_int, diet))
+        if not agents:
+            return
+        item_ids = [int(item["id"]) for item in items]
+        exposed_by_item: dict[int, set[int]] = {iid: set() for iid in item_ids}
+        for start in range(0, len(item_ids), 500):
+            chunk = item_ids[start:start + 500]
+            marks = ",".join("?" for _ in chunk)
+            for iid, aid in self.store.query_tuples(
+                f"SELECT item_id, agent_id FROM information_exposures WHERE item_id IN ({marks})",
+                chunk,
+            ):
+                exposed_by_item[int(iid)].add(int(aid))
+
+        sentiment_by_agent: dict[int, float] = {
+            int(aid): float(val)
+            for aid, val in self.store.query_tuples(
+                "SELECT agent_id, value FROM beliefs WHERE key='sentiment'"
+            )
+        }
+        next_exposure_id = int(self.store.scalar(
+            "SELECT COALESCE(MAX(id), 0) FROM information_exposures", default=0
+        ))
+        truth_weights = {
+            "verified": 1.0, "corrected": 1.0, "unverified": 0.55, "false": 0.15
+        }
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat()
+        override = getattr(self.store, "_event_phase_override", None)
+        effective_phase = override if override is not None else "NIGHT_CLOSE"
+
+        exposure_rows: list[tuple] = []
+        claim_belief_rows: list[tuple] = []
+        sentiment_updates: dict[int, float] = {}
+        event_rows: list[tuple] = []
+
         for item in items:
             item_id = int(item["id"])
-            exposed = {int(row["agent_id"]) for row in self.store.query(
-                "SELECT agent_id FROM information_exposures WHERE item_id=?", (item_id,))}
+            claim_id = int(item["claim_id"])
+            exposed = exposed_by_item[item_id]
             reach = int(max(0.0, min(1.0, float(item["virality"]))) * 1000)
             outlet_id = int(item["outlet_id"]) if item["outlet_id"] is not None else None
-            perceived = {"claim_id": int(item["claim_id"]),
-                         "value": json.loads(item["value_json"] or "null"),
-                         "truth_status": item["truth_status"],
-                         "confidence": round(max(0.0, 1.0 - float(item["distortion"])), 4)}
+            distortion = float(item["distortion"])
+            tone = float(item["tone"])
+            perceived_conf = round(max(0.0, 1.0 - distortion), 4)
+            perceived = {
+                "claim_id": claim_id,
+                "value": json.loads(item["value_json"] or "null"),
+                "truth_status": item["truth_status"],
+                "confidence": perceived_conf,
+            }
             perceived_json = json.dumps(perceived, sort_keys=True)
             channel = "social" if item["item_type"] in {"social_post", "repost"} else "news"
+            truth_weight = truth_weights[perceived["truth_status"]]
+            confidence = max(0.0, min(1.0, float(perceived_conf) * truth_weight))
+            claim_key = f"claim:{claim_id}"
+
             for agent_id, diet in agents:
                 if agent_id in exposed:
                     continue
-                if item["outlet_id"] is not None:
-                    if diet and outlet_id not in diet:
-                        continue
+                if outlet_id is not None and diet and outlet_id not in diet:
+                    continue
                 draw = (item_id * 1103515245 + agent_id * 2654435761 + tick * 97) % 1000
                 if draw >= reach:
                     continue
-                exposure_id = self.store.insert(
-                    "information_exposures", item_id=item_id, agent_id=agent_id,
-                    tick=tick, channel=channel,
-                    version=1, perceived_claim_json=perceived_json,
-                    distortion=float(item["distortion"]))
-                self._update_beliefs(tick, agent_id, item, perceived, exposure_id)
+                next_exposure_id += 1
+                exposure_id = next_exposure_id
+                exposed.add(agent_id)
+                exposure_rows.append((
+                    exposure_id, item_id, agent_id, tick, channel, 1,
+                    perceived_json, distortion,
+                ))
+                claim_belief_rows.append((agent_id, claim_key, confidence, tick))
+                previous = sentiment_by_agent.get(agent_id, 0.0)
+                sentiment = max(-1.0, min(1.0, previous * 0.85 + tone * confidence * 0.15))
+                sentiment_by_agent[agent_id] = sentiment
+                sentiment_updates[agent_id] = sentiment
+                event_rows.append((
+                    tick, effective_phase, "information_exposed", "agent", agent_id,
+                    0.4,
+                    json.dumps({
+                        "exposure_id": exposure_id,
+                        "item_id": item_id,
+                        "claim_id": claim_id,
+                        "agent_id": agent_id,
+                        "confidence": confidence,
+                        "sentiment_before": previous,
+                        "sentiment_after": sentiment,
+                    }),
+                    now,
+                ))
+
+        if exposure_rows:
+            self.store.executemany(
+                "INSERT INTO information_exposures "
+                "(id, item_id, agent_id, tick, channel, version, perceived_claim_json, distortion) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                exposure_rows,
+            )
+            self.store.executemany(
+                "INSERT INTO beliefs (agent_id,key,value,updated_tick) VALUES (?,?,?,?) "
+                "ON CONFLICT(agent_id,key) DO UPDATE SET value=excluded.value, updated_tick=excluded.updated_tick",
+                claim_belief_rows,
+            )
+            self.store.executemany(
+                "INSERT INTO beliefs (agent_id,key,value,updated_tick) VALUES (?,'sentiment',?,?) "
+                "ON CONFLICT(agent_id,key) DO UPDATE SET value=excluded.value, updated_tick=excluded.updated_tick",
+                [(aid, val, tick) for aid, val in sentiment_updates.items()],
+            )
+            self.store.log_events_many(event_rows)
 
     def expose_item(self, tick: int, agent_id: int, item_id: int,
                     *, channel: str = "commons") -> dict[str, Any]:

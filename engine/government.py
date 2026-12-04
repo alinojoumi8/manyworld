@@ -17,6 +17,8 @@ targetable by conditional shocks.
 """
 from __future__ import annotations
 
+import json
+
 from .ledger import Ledger, Leg, SYS_GOV
 from .store import Store
 from .business_control import operating_surface
@@ -98,29 +100,70 @@ class Government:
         amount = self.benefit_cents()
         if amount <= 0:
             return
-        paid = 0
-        total = 0
-        for agent_id in self._eligible_unemployed(tick):
-            acct = self.ledger.agent_checking_id(agent_id)
-            if acct is None:
+        eligible = self._eligible_unemployed(tick)
+        if not eligible:
+            return
+        # Bulk-load checking account + currency for all eligible unemployed agents.
+        acct_by_agent: dict[int, tuple[int, str]] = {}
+        for start in range(0, len(eligible), 500):
+            chunk = eligible[start:start + 500]
+            marks = ",".join("?" for _ in chunk)
+            for aid, chk_id, currency in self.store.query_tuples(
+                "SELECT a.id, a.checking_account_id, COALESCE(ac.currency_code, 'USD') "
+                "FROM agents a LEFT JOIN accounts ac ON ac.id=a.checking_account_id "
+                f"WHERE a.id IN ({marks})",
+                chunk,
+            ):
+                if chk_id is not None:
+                    acct_by_agent[int(aid)] = (int(chk_id), str(currency or "USD"))
+        gov_by_currency: dict[str, int] = {}
+        transfers: list[tuple[int, int, int]] = []
+        paid_agents: list[int] = []
+        for agent_id in eligible:
+            info = acct_by_agent.get(agent_id)
+            if info is None:
                 continue
-            currency = str(self.store.scalar(
-                "SELECT currency_code FROM accounts WHERE id=?", (acct,), default="USD") or "USD")
-            gov = self.ledger.system_account(SYS_GOV, currency_code=currency)
+            acct, currency = info
+            gov = gov_by_currency.get(currency)
+            if gov is None:
+                gov = self.ledger.system_account(SYS_GOV, currency_code=currency)
+                gov_by_currency[currency] = gov
             # Deficit spending is allowed: sys:gov is external and may go negative.
-            self.ledger.post(tick, "unemployment_benefit", [
-                Leg(acct, amount, "unemployment benefit"),
-                Leg(gov, -amount, "benefit outlay")])
-            self.store.log_event(tick, "benefit_paid", {
-                "agent_id": agent_id, "amount_cents": amount}, phase="NIGHT_CLOSE",
-                subject_type="agent", subject_id=agent_id, importance=0.8)
-            paid += 1
-            total += amount
-        if paid:
-            self.store.log_event(tick, "benefits_paid", {
-                "recipients": paid, "total_cents": total,
-                "treasury_cents": self.treasury_balance()}, phase="NIGHT_CLOSE",
-                importance=1.5)
+            transfers.append((acct, gov, amount))
+            paid_agents.append(agent_id)
+        if not transfers:
+            return
+        self.ledger.post_pair_transfers_batch(
+            tick,
+            "unemployment_benefit",
+            transfers,
+            credit_memo="unemployment benefit",
+            debit_memo="benefit outlay",
+        )
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat()
+        override = getattr(self.store, "_event_phase_override", None)
+        phase = override if override is not None else "NIGHT_CLOSE"
+        event_rows = [
+            (
+                tick,
+                phase,
+                "benefit_paid",
+                "agent",
+                agent_id,
+                0.8,
+                json.dumps({"agent_id": agent_id, "amount_cents": amount}),
+                now,
+            )
+            for agent_id in paid_agents
+        ]
+        self.store.log_events_many(event_rows)
+        paid = len(paid_agents)
+        total = paid * amount
+        self.store.log_event(tick, "benefits_paid", {
+            "recipients": paid, "total_cents": total,
+            "treasury_cents": self.treasury_balance()}, phase="NIGHT_CLOSE",
+            importance=1.5)
 
     # ── elections ────────────────────────────────────────────────────────────
     def hold_election(self, tick: int) -> dict:

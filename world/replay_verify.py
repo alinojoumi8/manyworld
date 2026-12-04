@@ -31,6 +31,11 @@ EXCLUDED_TABLES = {
     # operational evidence. Exact replay consumes llm_calls and intentionally
     # does not recreate live attempt telemetry.
     "llm_attempts", "runtime_tick_stats",
+    # External-content SQLite FTS5 virtual table and shadow tables are pure
+    # derived full-text search indexes over `memories.text`; canonical `memories`
+    # rows themselves remain strictly compared.
+    "memories_fts", "memories_fts_config", "memories_fts_data",
+    "memories_fts_docsize", "memories_fts_idx", "memories_fts_state",
 }
 IGNORED_COLUMNS = {"created_at", "updated_at", "applied_at"}
 TABLE_IGNORED_COLUMNS = {

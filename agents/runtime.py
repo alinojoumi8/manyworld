@@ -11,7 +11,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from typing import NamedTuple, Optional
+from typing import Any, NamedTuple, Optional
 
 from engine.actions import ActionExecutor
 from engine.core import Economy
@@ -213,14 +213,16 @@ class AgentRuntime:
         config: dict,
         *,
         commons_factory=None,
+        writer_executor=None,
     ):
         self.e = economy
         self.store = economy.store
         self.gw = gateway
         self.config = config
+        self._writer_executor = writer_executor
         self.inventory_audit = InventoryAudit.from_config(self.store, config)
         self.e.firms.inventory_audit = self.inventory_audit
-        self.mem = Memory(self.store, config)
+        self.mem = Memory(self.store, config, world_state=getattr(economy, "world_state", None))
         self.ctx = ContextBuilder(economy, self.mem, config)
         self.participant = ParticipantService(self.store, self.ctx, config)
         self.external = ExternalAgentService(
@@ -348,26 +350,44 @@ class AgentRuntime:
                     importance=1.0,
                 )
 
+    async def _run_sync_writer(self, fn, *args, **kwargs):
+        executor = getattr(self, "_writer_executor", None)
+        if executor is None:
+            res = fn(*args, **kwargs)
+            await asyncio.sleep(0)
+            return res
+        loop = asyncio.get_running_loop()
+        if kwargs:
+            return await loop.run_in_executor(executor, lambda: fn(*args, **kwargs))
+        return await loop.run_in_executor(executor, fn, *args)
+
     # ── MORNING: decide (concurrent) ─────────────────────────────────────────
     async def decide_all(self, tick: int) -> list[dict]:
         gov = self.gw.governor
         cadence = max(1, gov.cadence_multiplier())
         citizens_enabled = gov.citizens_enabled()
-        agents = self.scheduler.scheduled_agents(
-            tick, cadence_multiplier=cadence, citizens_enabled=citizens_enabled)
-        if self.e.ballots.active(tick) and citizens_enabled:
-            by_id = {int(a["id"]): a for a in agents}
-            for aid in self.e.ballots.pending_actors(tick):
-                # Ballot wakes cannot undo governor throttling. Stable phases
-                # preserve replay and leave undispatched voters as nonvotes.
-                if aid not in by_id and aid % cadence == tick % cadence:
-                    by_id[aid] = self.store.query_one("SELECT * FROM agents WHERE id=?", (aid,))
-            agents = [by_id[aid] for aid in sorted(by_id)]
-        self.ctx.prepare_decision_cohort(agents, tick)
-        if self.inventory_audit is not None:
-            self.inventory_audit.record_cohort(tick, agents)
-        participant_decision = self.participant.decision_for_tick(tick)
-        external_agent_ids, external_decisions = self.external.decisions_for_tick(tick)
+
+        def _prepare_cohort_sync():
+            scheduled = self.scheduler.scheduled_agents(
+                tick, cadence_multiplier=cadence, citizens_enabled=citizens_enabled)
+            if self.e.ballots.active(tick) and citizens_enabled:
+                by_id = {int(a["id"]): a for a in scheduled}
+                for aid in self.e.ballots.pending_actors(tick):
+                    # Ballot wakes cannot undo governor throttling. Stable phases
+                    # preserve replay and leave undispatched voters as nonvotes.
+                    if aid not in by_id and aid % cadence == tick % cadence:
+                        by_id[aid] = self.store.query_one("SELECT * FROM agents WHERE id=?", (aid,))
+                scheduled = [by_id[aid] for aid in sorted(by_id)]
+            self.ctx.prepare_decision_cohort(scheduled, tick)
+            if self.inventory_audit is not None:
+                self.inventory_audit.record_cohort(tick, scheduled)
+            part_decision = self.participant.decision_for_tick(tick)
+            ext_ids, ext_decisions = self.external.decisions_for_tick(tick)
+            return scheduled, part_decision, ext_ids, ext_decisions
+
+        agents, participant_decision, external_agent_ids, external_decisions = (
+            await self._run_sync_writer(_prepare_cohort_sync)
+        )
         participant_agent_id = (
             int(participant_decision["agent_id"]) if participant_decision is not None else None)
         if participant_agent_id is not None:
@@ -382,17 +402,78 @@ class AgentRuntime:
         dispatch_gate = asyncio.Semaphore(max(
             1, int(getattr(self.gw, "max_in_flight", 8))))
         pipeline_gate = asyncio.Semaphore(self.decision_pipeline_width)
-        tasks = [
-            self._decide_pipelined_guarded(
-                tick,
-                agent,
-                preparation_gate=preparation_gate,
-                dispatch_gate=dispatch_gate,
-                pipeline_gate=pipeline_gate,
+        with self.mem.batch_access_updates():
+            semantics = int(self.config.get("engine_semantics_version", 1))
+            can_fast_periphery = (
+                7 <= semantics < 11
+                and getattr(self._decide_one, "__func__", None) is AgentRuntime._decide_one
             )
-            for agent in agents
-        ]
-        results = await _gather_fail_fast(tasks)
+            if can_fast_periphery:
+                indexed_results: list[Any] = [None] * len(agents)
+                core_entries = []
+                periphery_entries = []
+                for idx, agent in enumerate(agents):
+                    if agent["population_tier"] != "core":
+                        periphery_entries.append((idx, agent))
+                    else:
+                        core_entries.append((idx, agent))
+
+                def _run_periphery_chunk(chunk):
+                    chunk_out = []
+                    for idx, ag in chunk:
+                        try:
+                            prepared = self._prepare_decision(tick, ag)
+                            env = prepared.scripted_envelope
+                            res = {
+                                "agent_id": prepared.agent_id,
+                                "purpose": prepared.purpose,
+                                "envelope": env,
+                                "reasoning": env.get("reasoning", ""),
+                                "llm_call_id": None,
+                                "communication_sources": prepared.context.get("communication_sources", []),
+                                "communication_read_context_key": prepared.context.get(
+                                    "communication_read_context_key"),
+                                "attention_context_key": prepared.attention_context_key or None,
+                                "attention_source_event_ids": prepared.attention_source_event_ids,
+                            }
+                        except Exception as exc:
+                            res = exc
+                        chunk_out.append((idx, res))
+                    return chunk_out
+
+                for start in range(0, len(periphery_entries), 64):
+                    chunk = periphery_entries[start:start + 64]
+                    chunk_results = await self._run_sync_writer(_run_periphery_chunk, chunk)
+                    for idx, res in chunk_results:
+                        indexed_results[idx] = res
+
+                if core_entries:
+                    core_tasks = [
+                        self._decide_pipelined_guarded(
+                            tick,
+                            agent,
+                            preparation_gate=preparation_gate,
+                            dispatch_gate=dispatch_gate,
+                            pipeline_gate=pipeline_gate,
+                        )
+                        for _, agent in core_entries
+                    ]
+                    core_results = await _gather_fail_fast(core_tasks)
+                    for (idx, _), res in zip(core_entries, core_results):
+                        indexed_results[idx] = res
+                results = indexed_results
+            else:
+                tasks = [
+                    self._decide_pipelined_guarded(
+                        tick,
+                        agent,
+                        preparation_gate=preparation_gate,
+                        dispatch_gate=dispatch_gate,
+                        pipeline_gate=pipeline_gate,
+                    )
+                    for agent in agents
+                ]
+                results = await _gather_fail_fast(tasks)
         decisions = []
         errors = 0
         for a, res in zip(agents, results):
@@ -1139,6 +1220,12 @@ class AgentRuntime:
         resp = typed.response if typed is not None else await self.gw.complete(prepared.request)
         env = typed.envelope if typed is not None else (dict(resp.parsed) if isinstance(resp.parsed, dict) else {})
         raw_reasoning = str(env.get("reasoning", "")).strip()
+        ws = getattr(self.e, "world_state", None)
+        claims_cache = (
+            ws.numeric_claims_cache
+            if ws is not None and ws.is_ready(prepared.request.tick)
+            else None
+        )
         public_reasoning = sanitize_model_numeric_narrative(
             raw_reasoning,
             grounding_enabled=model_grounding_active(
@@ -1147,6 +1234,7 @@ class AgentRuntime:
                 "I used the current structured engine facts to choose this action."
             ),
             sources=_decision_numeric_sources(context),
+            claims_cache=claims_cache,
         )
         if typed is not None and typed.suppress_reasoning:
             public_reasoning = ""
@@ -1431,6 +1519,12 @@ class AgentRuntime:
     # ── EXECUTION: apply (deterministic order) ───────────────────────────────
     def execute_decisions(self, tick: int, decisions: list[dict]) -> None:
         self._reset_recovery_hire_count(tick)
+        agent_ids = [int(d["agent_id"]) for d in decisions]
+        with self.executor.batch_cache(agent_ids), self.mem.cache_beliefs(agent_ids):
+            self._execute_decisions_inner(tick, decisions)
+
+    def _execute_decisions_inner(self, tick: int, decisions: list[dict]) -> None:
+        decision_memories: list[tuple[int, int, str, str, float, str, int, int]] = []
         for d in decisions:
             agent_id = d["agent_id"]
             if d.get("numeric_claims_redacted"):
@@ -1551,18 +1645,30 @@ class AgentRuntime:
                 if rationale and not attributed.get("rationale_summary"):
                     attributed["rationale_summary"] = rationale
                 attributed_actions.append(attributed)
-            last_proposal_id = int(self.store.scalar(
-                "SELECT COALESCE(MAX(id),0) FROM action_proposals", default=0))
-            last_event_id = int(self.store.scalar(
-                "SELECT COALESCE(MAX(id),0) FROM events", default=0))
+            ext_sub_id = d.get("external_submission_id")
+            need_proposals = decision_id is not None and not supplier_warning_protocol or supplier_warning_protocol
+            need_events = ext_sub_id is not None
+            last_proposal_id = (
+                int(self.store.scalar(
+                    "SELECT COALESCE(MAX(id),0) FROM action_proposals", default=0))
+                if need_proposals else 0
+            )
+            last_event_id = (
+                int(self.store.scalar(
+                    "SELECT COALESCE(MAX(id),0) FROM events", default=0))
+                if need_events else 0
+            )
             results = self.executor.execute_actions(
                 tick, agent_id, attributed_actions, phase="EXECUTION")
             record_execution_receipt(self.store, tick, d, results)
-            proposals = self.store.query(
+            proposals = (
+                self.store.query(
                     "SELECT id,payload_json FROM action_proposals WHERE id>? AND tick=? AND actor_id=? "
                     "ORDER BY id",
                     (last_proposal_id, tick, agent_id),
                 )
+                if need_proposals else []
+            )
             if decision_id is not None and not supplier_warning_protocol:
                 for proposal in proposals:
                     self.causal.create(
@@ -1572,21 +1678,26 @@ class AgentRuntime:
                         created_tick=tick,
                         provenance={"execution_order": "agent_id_action_sequence"},
                     )
-            self.participant.complete(d.get("participant_action_id"), results, tick)
-            external_event_ids = [int(row["id"]) for row in self.store.query(
-                "SELECT id FROM events WHERE id>? ORDER BY id", (last_event_id,))]
+            if d.get("participant_action_id") is not None:
+                self.participant.complete(d.get("participant_action_id"), results, tick)
             external = getattr(self, "external", None)
-            if external is not None:
+            if external is not None and ext_sub_id is not None:
+                self.mem.flush_belief_updates()
+                external_event_ids = [int(row["id"]) for row in self.store.query(
+                    "SELECT id FROM events WHERE id>? ORDER BY id", (last_event_id,))]
                 external.complete(
-                    d.get("external_submission_id"), results, tick,
+                    ext_sub_id, results, tick,
                     event_ids=external_event_ids,
                     resulting_state_hash=external.state_hash(agent_id))
+            belief_updates = env.get("belief_updates", [])
             self.mem.apply_belief_updates(
-                agent_id, env.get("belief_updates", []), tick,
+                agent_id, belief_updates, tick,
                 source=str(d.get("purpose") or "decision"),
                 source_llm_call_id=d.get("llm_call_id"))
             if decision_id is not None:
-                for update in env.get("belief_updates", []) or []:
+                if belief_updates:
+                    self.mem.flush_belief_updates()
+                for update in belief_updates or []:
                     if not isinstance(update, dict) or update.get("key") is None:
                         continue
                     belief = self.store.query_one(
@@ -1631,8 +1742,12 @@ class AgentRuntime:
                             )
             reasoning = (d.get("reasoning") or "").strip()
             if reasoning:
-                self.mem.observe(agent_id, tick, f"I decided: {reasoning}", importance=1.0,
-                                 entities=["self"])
+                decision_memories.append((
+                    agent_id, tick, "observation", f"I decided: {reasoning}",
+                    1.0, '["self"]', tick, 0,
+                ))
+        if decision_memories:
+            self.mem.observe_many(decision_memories)
 
     def _record_decision(self, tick: int, decision: dict) -> tuple[int, str]:
         agent_id = int(decision["agent_id"])
@@ -1679,64 +1794,104 @@ class AgentRuntime:
         return int(row["id"]), method
 
     # ── observation capture from engine events ───────────────────────────────
+    _STATIC_OBSERVATION_TEXT = {
+        "hired": "I got a job.",
+        "fired": "I was let go from my job.",
+        "loan_default": "I defaulted on a loan.",
+        "loan_arrears": "I missed a loan payment.",
+        "illness_onset": "I fell ill.",
+        "recovery": "I recovered.",
+        "goods_sale": "I bought goods.",
+        "retirement": "I retired.",
+        "benefit_paid": "I received an unemployment benefit payment.",
+        "policy_bought": "I took out health insurance.",
+        "policy_lapsed": "My health insurance lapsed - I couldn't pay the premium.",
+        "insurance_claim": "My insurance covered part of my medical bill.",
+        "pitch_made": "I pitched my company to the venture fund.",
+        "vc_funded": "My company raised a venture round.",
+    }
+    _PAYLOAD_OBSERVATION_KINDS = frozenset({
+        "wage_paid", "loan_originated", "deposit_move", "birth",
+        "parenthood", "household_child_support", "bank_failure", "death",
+    })
+
     def capture_event_observations(self, tick: int) -> None:
-        events = self.store.query(
-            "SELECT * FROM events WHERE tick=? AND kind NOT IN "
+        events = self.store.query_tuples(
+            "SELECT kind, subject_type, subject_id, importance, payload_json "
+            "FROM events WHERE tick=? AND kind NOT IN "
             "('action_rejected','metrics_snapshot','arrival_scheduled',"
             "'belief_updated','belief_update_normalized','belief_update_rejected',"
             "'model_numeric_narrative_redacted') "
             "ORDER BY id", (tick,))
-        for ev in events:
-            payload = load_json(ev["payload_json"], {}) or {}
-            kind = ev["kind"]
-            if int(self.config.get("engine_semantics_version", 1)) >= 21 and kind in {
+        semantics = int(self.config.get("engine_semantics_version", 1))
+        static_desc = self._STATIC_OBSERVATION_TEXT
+        payload_kinds = self._PAYLOAD_OBSERVATION_KINDS
+        obs_rows: list[tuple[int, int, str, str, float, str, int, int]] = []
+        for kind, subject_type, subject_id, importance_raw, payload_raw in events:
+            if semantics >= 21 and kind in {
                 "participant_control_acquired", "participant_control_released",
                 "participant_action_queued", "participant_action_replaced", "participant_idle",
             }:
                 # Controller leases are operational input, never lived memories.
                 continue
-            importance = float(ev["importance"])
+            needs_payload = (
+                kind in payload_kinds
+                or (
+                    isinstance(payload_raw, str)
+                    and ("bank_id" in payload_raw or "to_bank" in payload_raw or "firm_id" in payload_raw)
+                )
+            )
+            payload = (load_json(payload_raw, {}) or {}) if needs_payload else None
+            importance = float(importance_raw)
             # Direct-subject observation.
-            if ev["subject_type"] == "agent" and ev["subject_id"]:
-                self.mem.observe(int(ev["subject_id"]), tick, self._describe(kind, payload),
-                                 importance=importance, entities=self._entities(kind, payload))
+            if subject_type == "agent" and subject_id:
+                if payload is None:
+                    desc = static_desc.get(kind) or f"Something happened: {kind}."
+                    ents_json = '["self"]'
+                else:
+                    desc = self._describe(kind, payload)
+                    ents = self._entities(kind, payload)
+                    ents_json = '["self"]' if len(ents) == 1 else json.dumps(ents)
+                obs_rows.append((
+                    int(subject_id), tick, "observation",
+                    desc, importance, ents_json, tick, 0,
+                ))
             # Bank failure / rumor concern depositors of that bank.
             if kind == "bank_failure":
-                bank_id = payload.get("bank_id")
+                bank_id = payload.get("bank_id") if payload else None
+                ents_json = json.dumps([f"bank:{bank_id}", f"rumor_bank:{bank_id}"])
+                text = f"My bank (bank {bank_id}) failed."
                 for dep in self._depositors(bank_id):
-                    self.mem.observe(dep, tick, f"My bank (bank {bank_id}) failed.",
-                                     importance=5.0, entities=[f"bank:{bank_id}", f"rumor_bank:{bank_id}"])
+                    obs_rows.append((dep, tick, "observation", text, 5.0, ents_json, tick, 0))
             if kind == "death":
-                for tie in self._ties(payload.get("agent_id")):
-                    self.mem.observe(tie, tick, f"{payload.get('name','Someone')} has died.",
-                                     importance=3.0, entities=["death"])
+                text = f"{(payload or {}).get('name','Someone')} has died."
+                for tie in self._ties((payload or {}).get("agent_id")):
+                    obs_rows.append((tie, tick, "observation", text, 3.0, '["death"]', tick, 0))
+        if obs_rows:
+            self.mem.observe_many(obs_rows)
 
     def _describe(self, kind: str, payload: dict) -> str:
-        return {
-            "wage_paid": f"I was paid {payload.get('wage_cents',0)}c.",
-            "hired": "I got a job.",
-            "fired": "I was let go from my job.",
-            "loan_originated": f"My loan of {payload.get('amount_cents',0)}c was approved.",
-            "loan_default": "I defaulted on a loan.",
-            "loan_arrears": "I missed a loan payment.",
-            "illness_onset": "I fell ill.",
-            "recovery": "I recovered.",
-            "goods_sale": "I bought goods.",
-            "deposit_move": f"I moved my deposits to bank {payload.get('to_bank')}.",
-            "retirement": "I retired.",
-            "birth": ("I was born." if int(self.config.get("engine_semantics_version", 1)) >= 15
-                      and "birth_key" in payload else "A new dependent joined my household."),
-            "parenthood": f"I became responsible for child {payload.get('child_agent_id')}'s household needs.",
-            "household_child_support": f"Child {payload.get('child_agent_id')} received {payload.get('purchased_units', 0)} food units "
+        static = self._STATIC_OBSERVATION_TEXT.get(kind)
+        if static is not None:
+            return static
+        if kind == "wage_paid":
+            return f"I was paid {payload.get('wage_cents',0)}c."
+        if kind == "loan_originated":
+            return f"My loan of {payload.get('amount_cents',0)}c was approved."
+        if kind == "deposit_move":
+            return f"I moved my deposits to bank {payload.get('to_bank')}."
+        if kind == "birth":
+            return ("I was born." if int(self.config.get("engine_semantics_version", 1)) >= 15
+                    and "birth_key" in payload else "A new dependent joined my household.")
+        if kind == "parenthood":
+            return f"I became responsible for child {payload.get('child_agent_id')}'s household needs."
+        if kind == "household_child_support":
+            return (
+                f"Child {payload.get('child_agent_id')} received {payload.get('purchased_units', 0)} food units "
                 f"from my budget for {payload.get('spent_cents', 0)} {payload.get('currency_code', '')} minor units; "
-                f"{payload.get('unmet_units', 0)} units remain unmet.",
-            "benefit_paid": "I received an unemployment benefit payment.",
-            "policy_bought": "I took out health insurance.",
-            "policy_lapsed": "My health insurance lapsed - I couldn't pay the premium.",
-            "insurance_claim": "My insurance covered part of my medical bill.",
-            "pitch_made": "I pitched my company to the venture fund.",
-            "vc_funded": "My company raised a venture round.",
-        }.get(kind, f"Something happened: {kind}.")
+                f"{payload.get('unmet_units', 0)} units remain unmet."
+            )
+        return f"Something happened: {kind}."
 
     def _entities(self, kind: str, payload: dict) -> list[str]:
         ents = ["self"]
@@ -1797,20 +1952,32 @@ class AgentRuntime:
         # model-capable weekly reflection for the core below. Older semantics
         # retain their daily model path unchanged.
         agent_ids = [] if living_world else [int(r["agent_id"]) for r in rows]
-        for row in rows:
-            if not living_world:
-                continue
-            aid = int(row["agent_id"])
-            observations = self.mem.todays_observations(aid, tick)
-            if not observations:
-                continue
-            summary = " | ".join(
-                str(item.get("text", item)) for item in observations)[:1800]
-            importance = max(
-                (float(item.get("importance", 1.0)) for item in observations),
-                default=1.0,
-            )
-            self.mem.write_summary(aid, tick, summary, importance)
+        if living_world and rows:
+            obs_by_agent: dict[int, list[tuple[str, float]]] = {}
+            for obs_row in self.store.query(
+                "SELECT agent_id, text, importance FROM memories "
+                "WHERE tick=? AND kind='observation' ORDER BY id",
+                (tick,),
+            ):
+                obs_by_agent.setdefault(int(obs_row["agent_id"]), []).append(
+                    (str(obs_row["text"]), float(obs_row["importance"]))
+                )
+            summary_rows: list[tuple[int, int, str, str, float, str, int, int]] = []
+            for row in rows:
+                aid = int(row["agent_id"])
+                observations = obs_by_agent.get(aid)
+                if not observations:
+                    continue
+                summary = " | ".join(text for text, _ in observations)[:1800]
+                if not summary:
+                    continue
+                importance = max((imp for _, imp in observations), default=1.0)
+                summary_rows.append(
+                    (aid, tick, "summary", summary, float(importance), "[]", tick, 0)
+                )
+            if summary_rows:
+                with self.store.savepoint(f"tick_{tick}_compress_daily"):
+                    self.mem.observe_many(summary_rows)
         sem_tasks = [self._compress_one(tick, aid) for aid in agent_ids]
         results = await _gather_fail_fast(sem_tasks)
         for aid, res in zip(agent_ids, results):
@@ -1849,30 +2016,92 @@ class AgentRuntime:
                 int(r["agent_id"]) for r in weekly_rows
                 if not living_world or r["population_tier"] == "core"
             ]
-            for row in weekly_rows:
-                if not living_world or row["population_tier"] == "core":
-                    continue
-                aid = int(row["agent_id"])
-                daily = self.store.query(
-                    "SELECT text,importance FROM memories WHERE agent_id=? "
-                    "AND kind='summary' AND demoted=0 AND tick BETWEEN ? AND ? "
-                    "ORDER BY tick,id", (aid, rollup_start, tick))
-                if daily:
-                    summary = "Week summary: " + " | ".join(
-                        str(item["text"]) for item in daily)[:1800]
-                    importance = max(float(item["importance"]) for item in daily)
-                    self.mem.weekly_rollup(aid, tick, summary, importance,
-                                           window_start=rollup_start)
+            periphery_weekly = [
+                int(r["agent_id"]) for r in weekly_rows
+                if living_world and r["population_tier"] != "core"
+            ]
+            if periphery_weekly:
+                daily_by_agent: dict[int, list[tuple[str, float]]] = {}
+                for d_aid, d_text, d_imp in self.store.query_tuples(
+                    "SELECT agent_id, text, importance FROM memories "
+                    "WHERE kind='summary' AND demoted=0 AND tick BETWEEN ? AND ? "
+                    "ORDER BY tick, id",
+                    (rollup_start, tick),
+                ):
+                    daily_by_agent.setdefault(int(d_aid), []).append(
+                        (str(d_text), float(d_imp))
+                    )
+                periphery_rollups: list[tuple[int, str, float]] = []
+                for aid in periphery_weekly:
+                    daily = daily_by_agent.get(aid)
+                    if daily:
+                        summary = "Week summary: " + " | ".join(
+                            text for text, _ in daily)[:1800]
+                        importance = max(imp for _, imp in daily)
+                        periphery_rollups.append((aid, summary, importance))
+                if periphery_rollups:
+                    with self.store.savepoint(f"tick_{tick}_compress_weekly"):
+                        self.mem.weekly_rollup_many(
+                            tick, periphery_rollups, window_start=rollup_start
+                        )
+            weekly_daily_by_agent: Optional[dict[int, list[dict]]] = None
+            weekly_obs_by_agent: Optional[dict[int, list[dict]]] = None
+            if weekly_ids:
+                weekly_daily_by_agent = {}
+                marks = ",".join("?" for _ in weekly_ids)
+                for w_aid, w_tick, w_text, w_imp in self.store.query_tuples(
+                    f"SELECT agent_id, tick, text, importance FROM memories "
+                    f"WHERE agent_id IN ({marks}) AND kind='summary' AND demoted=0 "
+                    f"AND tick BETWEEN ? AND ? ORDER BY tick, id",
+                    (*weekly_ids, rollup_start, tick),
+                ):
+                    weekly_daily_by_agent.setdefault(int(w_aid), []).append({
+                        "tick": int(w_tick),
+                        "text": w_text,
+                        "importance": float(w_imp),
+                    })
+                if model_grounding_active(self.config, tick):
+                    weekly_obs_by_agent = {}
+                    for o_aid, o_tick, o_text in self.store.query_tuples(
+                        f"SELECT agent_id, tick, text FROM memories "
+                        f"WHERE agent_id IN ({marks}) AND kind='observation' "
+                        f"AND tick BETWEEN ? AND ? ORDER BY tick, id",
+                        (*weekly_ids, rollup_start, tick),
+                    ):
+                        weekly_obs_by_agent.setdefault(int(o_aid), []).append({
+                            "tick": int(o_tick),
+                            "text": o_text,
+                        })
+                else:
+                    weekly_obs_by_agent = {}
             weekly_results = await _gather_fail_fast(
-                self._rollup_week(tick, aid, rollup_start) for aid in weekly_ids)
+                self._rollup_week(
+                    tick,
+                    aid,
+                    rollup_start,
+                    prefetched_daily=(
+                        weekly_daily_by_agent.get(aid, [])
+                        if weekly_daily_by_agent is not None else None
+                    ),
+                    prefetched_obs=(
+                        weekly_obs_by_agent.get(aid, [])
+                        if weekly_obs_by_agent is not None else None
+                    ),
+                )
+                for aid in weekly_ids
+            )
+            weekly_batch: list[tuple[int, str, float]] = []
             for aid, res in zip(weekly_ids, weekly_results, strict=True):
                 if isinstance(res, Exception):
                     raise res
                 if res is None:
                     continue
                 summary, importance = res
-                self.mem.weekly_rollup(aid, tick, summary, importance,
-                                       window_start=rollup_start)
+                weekly_batch.append((aid, summary, importance))
+            if weekly_batch:
+                self.mem.weekly_rollup_many(
+                    tick, weekly_batch, window_start=rollup_start
+                )
 
     async def _compress_one(
         self, tick: int, agent_id: int,
@@ -1921,27 +2150,45 @@ class AgentRuntime:
                 getattr(resp, "call_id", None))
 
     async def _rollup_week(
-        self, tick: int, agent_id: int, rollup_start: Optional[int] = None,
+        self,
+        tick: int,
+        agent_id: int,
+        rollup_start: Optional[int] = None,
+        *,
+        prefetched_daily: Optional[list[dict]] = None,
+        prefetched_obs: Optional[list[dict]] = None,
     ) -> Optional[tuple[str, float]]:
         if not is_local(self.e, agent_id, tick=tick):
             return None
         start = tick - 6 if rollup_start is None else int(rollup_start)
-        rows = self.store.query(
-            "SELECT tick, text, importance FROM memories WHERE agent_id=? "
-            "AND kind='summary' AND demoted=0 AND tick BETWEEN ? AND ? ORDER BY tick, id",
-            (agent_id, start, tick))
-        if not rows:
-            return None
-        daily = [{"tick": int(r["tick"]), "text": r["text"],
-                  "importance": float(r["importance"])} for r in rows]
-        observations = [
-            {"tick": int(row["tick"]), "text": row["text"]}
-            for row in self.store.query(
-                "SELECT tick,text FROM memories WHERE agent_id=? "
-                "AND kind='observation' AND tick BETWEEN ? AND ? ORDER BY tick,id",
-                (agent_id, start, tick),
+        if prefetched_daily is not None:
+            daily = prefetched_daily
+            if not daily:
+                return None
+        else:
+            rows = self.store.query(
+                "SELECT tick, text, importance FROM memories WHERE agent_id=? "
+                "AND kind='summary' AND demoted=0 AND tick BETWEEN ? AND ? ORDER BY tick, id",
+                (agent_id, start, tick))
+            if not rows:
+                return None
+            daily = [{"tick": int(r["tick"]), "text": r["text"],
+                      "importance": float(r["importance"])} for r in rows]
+        grounding = model_grounding_active(self.config, tick)
+        if prefetched_obs is not None:
+            observations = prefetched_obs
+        else:
+            observations = (
+                [
+                    {"tick": int(row["tick"]), "text": row["text"]}
+                    for row in self.store.query(
+                        "SELECT tick,text FROM memories WHERE agent_id=? "
+                        "AND kind='observation' AND tick BETWEEN ? AND ? ORDER BY tick,id",
+                        (agent_id, start, tick),
+                    )
+                ]
+                if grounding else []
             )
-        ]
         context = {"weekly_summaries": daily, "tick": tick,
                    "rng_seed": agent_id * 701 + tick}
         context["rng_seed"] = policy_seed(self.e, "policy.weekly_memory", tick, agent_id, context["rng_seed"])

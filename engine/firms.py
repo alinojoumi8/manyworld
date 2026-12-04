@@ -173,14 +173,101 @@ class Firms:
         old = prod["unit_price_cents"]
         prod["unit_price_cents"] = max(1, int(price_cents))
         self.store.update("firms", firm_id, product_json=json.dumps(prod))
+        self._invalidate_firm_cache(firm_id)
         self.store.log_event(tick, "price_set", {
             "firm_id": firm_id, "product": prod["product"],
             "old_cents": old, "new_cents": prod["unit_price_cents"]}, phase="EXECUTION")
 
     # ── production (NIGHT_CLOSE) ──────────────────────────────────────────────
     def produce(self, tick: int) -> None:
-        for firm in self.store.query("SELECT * FROM firms WHERE status IN ('private','listed')"):
-            self._produce_one(tick, firm)
+        if self.engine_semantics_version >= 18 or self.city_enabled:
+            for firm in self.store.query("SELECT * FROM firms WHERE status IN ('private','listed')"):
+                self._produce_one(tick, firm)
+            return
+        firms = self.store.query_tuples(
+            "SELECT f.id, f.founder_agent_id, f.product_json, f.account_id, "
+            "f.inventory, f.currency_code, COALESCE(a.balance_cents, 0) "
+            "FROM firms f LEFT JOIN accounts a ON a.id=f.account_id "
+            "WHERE f.status IN ('private','listed')"
+        )
+        if not firms:
+            return
+        worker_counts = {
+            int(fid): int(cnt)
+            for fid, cnt in self.store.query_tuples(
+                "SELECT e.firm_id, COUNT(*) FROM employments e "
+                "JOIN agents a ON a.id=e.agent_id "
+                "WHERE e.status='active' AND a.alive=1 AND a.health<>'critical' "
+                "GROUP BY e.firm_id"
+            )
+        }
+        founder_ids = sorted({int(row[1]) for row in firms if row[1] is not None and worker_counts.get(int(row[0]), 0) == 0})
+        founder_ok: set[int] = set()
+        if founder_ids:
+            marks = ",".join("?" for _ in founder_ids)
+            founder_ok = {
+                int(aid)
+                for (aid,) in self.store.query_tuples(
+                    f"SELECT id FROM agents WHERE id IN ({marks}) AND alive=1 AND health<>'critical'",
+                    founder_ids,
+                )
+            }
+        comm_idx = self.commodity_index()
+        comm_acct_by_cur: dict[str, int] = {}
+        ledger_batch: list[tuple[str, list[Leg], str]] = []
+        inv_updates: list[tuple[int, int]] = []
+        event_payloads: list[tuple[int, int, int]] = []
+        for fid_r, founder_r, prod_json, acct_r, inv_r, cur_r, cash_r in firms:
+            firm_id = int(fid_r)
+            raw_prod = load_json(prod_json, {}) or {}
+            prod = {**DEFAULT_PRODUCT, **raw_prod}
+            workers = worker_counts.get(firm_id, 0)
+            if workers == 0 and founder_r is not None and int(founder_r) in founder_ok:
+                workers = 1
+            if workers == 0:
+                continue
+            unit_cost = max(1, int(prod["base_input_cost_cents"] * comm_idx))
+            desired = workers * int(prod["output_per_worker"])
+            acct = int(acct_r)
+            cash = int(cash_r)
+            affordable = cash // unit_cost if unit_cost > 0 else desired
+            produced = max(0, min(desired, affordable))
+            if produced <= 0:
+                continue
+            currency = str(cur_r or "USD")
+            comm_acct = comm_acct_by_cur.get(currency)
+            if comm_acct is None:
+                comm_acct = self.ledger.system_account(SYS_COMMODITY, currency_code=currency)
+                comm_acct_by_cur[currency] = comm_acct
+            ledger_batch.append((
+                "production_input",
+                [
+                    Leg(acct, -produced * unit_cost, "input cost"),
+                    Leg(comm_acct, produced * unit_cost, "commodity purchase"),
+                ],
+                f"firm {firm_id} produce {produced}",
+            ))
+            inv_updates.append((int(inv_r) + produced, firm_id))
+            event_payloads.append((firm_id, produced, unit_cost))
+        if not ledger_batch:
+            return
+        self.ledger.post_batch(tick, ledger_batch)
+        self.store.executemany(
+            "UPDATE firms SET inventory=? WHERE id=?",
+            inv_updates,
+        )
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat()
+        override = getattr(self.store, "_event_phase_override", None)
+        phase = override if override is not None else "NIGHT_CLOSE"
+        self.store.log_events_many([
+            (
+                tick, phase, "production", None, None, 1.0,
+                json.dumps({"firm_id": fid, "units": produced, "unit_cost_cents": unit_cost}),
+                now,
+            )
+            for fid, produced, unit_cost in event_payloads
+        ])
 
     def _produce_one(self, tick: int, firm) -> None:
         if self.engine_semantics_version >= 18:
@@ -215,12 +302,50 @@ class Firms:
         self.store.log_event(tick, "production", {
             "firm_id": firm_id, "units": produced, "unit_cost_cents": unit_cost}, phase="NIGHT_CLOSE")
 
+    def firm_batch_cache(self):
+        """Cache firm rows and parsed products across one EXECUTION batch."""
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _ctx():
+            cache: dict[int, tuple[dict, dict]] = {}
+            for row in self.store.query("SELECT * FROM firms"):
+                fdict = dict(row)
+                cache[int(fdict["id"])] = (fdict, load_json(fdict["product_json"], {}) or {})
+            prev = getattr(self, "_firm_batch_cache", None)
+            self._firm_batch_cache = cache
+            try:
+                yield
+            finally:
+                self._firm_batch_cache = prev
+
+        return _ctx()
+
+    def _invalidate_firm_cache(self, firm_id: Optional[int] = None) -> None:
+        cache = getattr(self, "_firm_batch_cache", None)
+        if cache is None:
+            return
+        if firm_id is None:
+            cache.clear()
+        else:
+            cache.pop(int(firm_id), None)
+
     # ── goods purchase (settles instantly) ───────────────────────────────────
     def buy_goods(self, tick: int, buyer_agent_id: int, firm_id: int, qty: int) -> dict:
-        firm = self.get(firm_id)
+        cache = getattr(self, "_firm_batch_cache", None)
+        cached_entry = cache.get(int(firm_id)) if cache is not None else None
+        if cached_entry is not None:
+            firm, prod = cached_entry
+        else:
+            firm_row = self.get(firm_id)
+            if not firm_row:
+                return {"ok": False, "reason": "firm unavailable"}
+            firm = dict(firm_row)
+            prod = self.product(firm)
+            if cache is not None:
+                cache[int(firm_id)] = (firm, prod)
         if not firm or firm["status"] == "bankrupt":
             return {"ok": False, "reason": "firm unavailable"}
-        prod = self.product(firm)
         price = int(prod["unit_price_cents"])
         stock = int(firm["inventory"])
         qty = min(qty, stock)
@@ -229,18 +354,26 @@ class Firms:
         buyer_acct = self.ledger.agent_checking_id(buyer_agent_id)
         if buyer_acct is None:
             return {"ok": False, "reason": "no account"}
-        buyer_currency = self.store.scalar(
-            "SELECT currency_code FROM accounts WHERE id=?", (buyer_acct,), default="USD")
+        acct_row = self.store.query_one(
+            "SELECT balance_cents, currency_code FROM accounts WHERE id=?",
+            (buyer_acct,),
+        )
+        if acct_row is None:
+            return {"ok": False, "reason": "no account"}
+        buyer_currency = acct_row["currency_code"]
         if str(buyer_currency or "USD") != str(firm["currency_code"] or "USD"):
             return {"ok": False, "reason": "cross-border purchases require a trade shipment and FX"}
-        affordable = self.ledger.balance(buyer_acct) // price if price > 0 else qty
+        affordable = int(acct_row["balance_cents"]) // price if price > 0 else qty
         qty = min(qty, affordable)
         if qty <= 0:
             return {"ok": False, "reason": "insufficient funds"}
         total = qty * price
         self.ledger.transfer(tick, buyer_acct, int(firm["account_id"]), total,
                              kind="goods_purchase", memo=f"buy {qty} {prod['product']}")
-        self.store.update("firms", firm_id, inventory=stock - qty)
+        new_stock = stock - qty
+        self.store.update("firms", firm_id, inventory=new_stock)
+        if cache is not None and int(firm_id) in cache:
+            cache[int(firm_id)][0]["inventory"] = new_stock
         self.store.log_event(tick, "goods_sale", {
             "firm_id": firm_id, "buyer_id": buyer_agent_id, "qty": qty,
             "unit_price_cents": price, "total_cents": total}, phase="MARKET")
@@ -250,56 +383,121 @@ class Firms:
     def process_payroll(self, tick: int) -> None:
         if self.engine_semantics_version >= 18:
             return self.earned_wages.process_due(tick)
-        due = self.store.query(
-            "SELECT * FROM employments WHERE status='active' AND next_pay_tick <= ?", (tick,))
+        due = self.store.query_tuples(
+            "SELECT id, firm_id, agent_id, wage_cents, pay_interval_ticks "
+            "FROM employments WHERE status='active' AND next_pay_tick <= ?",
+            (tick,),
+        )
+        if not due:
+            return
+        firm_ids = sorted({int(row[1]) for row in due})
+        agent_ids = sorted({int(row[2]) for row in due})
+        firms_by_id: dict[int, tuple[str, int, str, int]] = {}
+        for start in range(0, len(firm_ids), 500):
+            chunk = firm_ids[start:start + 500]
+            marks = ",".join("?" for _ in chunk)
+            for fid, status, acct_id, currency, bal in self.store.query_tuples(
+                "SELECT f.id, f.status, f.account_id, f.currency_code, COALESCE(a.balance_cents, 0) "
+                f"FROM firms f LEFT JOIN accounts a ON a.id=f.account_id WHERE f.id IN ({marks})",
+                chunk,
+            ):
+                firms_by_id[int(fid)] = (str(status), int(acct_id), str(currency or "USD"), int(bal))
+        agents_by_id: dict[int, tuple[int, str, Optional[int]]] = {}
+        for start in range(0, len(agent_ids), 500):
+            chunk = agent_ids[start:start + 500]
+            marks = ",".join("?" for _ in chunk)
+            for aid, alive, health, chk_id in self.store.query_tuples(
+                f"SELECT id, alive, health, checking_account_id FROM agents WHERE id IN ({marks})",
+                chunk,
+            ):
+                agents_by_id[int(aid)] = (int(alive), str(health), int(chk_id) if chk_id is not None else None)
+
+        firm_cash: dict[int, int] = {fid: info[3] for fid, info in firms_by_id.items()}
+        tax_bps = int(self.store.metric_latest("tax_rate_bps", 0.0))
+        gov_by_currency: dict[str, int] = {}
         distressed: set[int] = set()
-        for emp in due:
-            firm = self.get(int(emp["firm_id"]))
-            if not firm or firm["status"] == "bankrupt":
+        ledger_batch: list[tuple[str, list[Leg], str]] = []
+        end_emp_updates: list[tuple[int, int]] = []
+        next_pay_updates: list[tuple[int, int]] = []
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat()
+        override = getattr(self.store, "_event_phase_override", None)
+        phase = override if override is not None else "NIGHT_CLOSE"
+        event_rows: list[tuple] = []
+
+        for emp_id_r, firm_id_r, agent_id_r, wage_r, interval_r in due:
+            emp_id = int(emp_id_r)
+            firm_id = int(firm_id_r)
+            agent_id = int(agent_id_r)
+            firm_info = firms_by_id.get(firm_id)
+            if firm_info is None or firm_info[0] == "bankrupt":
                 continue
-            agent = self.store.query_one("SELECT alive, health FROM agents WHERE id=?", (emp["agent_id"],))
-            interval = int(emp["pay_interval_ticks"])
-            if not agent or not agent["alive"]:
-                self.store.update("employments", int(emp["id"]), status="ended", end_tick=tick)
+            ag = agents_by_id.get(agent_id)
+            interval = int(interval_r)
+            if ag is None or not ag[0]:
+                end_emp_updates.append((tick, emp_id))
                 continue
-            if agent["health"] == "sick":
+            if ag[1] == "sick":
                 # Sick agents skip labour that period → lost wages (PRD R11).
-                self.store.update("employments", int(emp["id"]), next_pay_tick=tick + interval)
-                self.store.log_event(tick, "wage_skipped_illness", {
-                    "agent_id": int(emp["agent_id"]), "firm_id": int(emp["firm_id"])},
-                    phase="NIGHT_CLOSE")
+                next_pay_updates.append((tick + interval, emp_id))
+                event_rows.append((
+                    tick, phase, "wage_skipped_illness", None, None, 1.0,
+                    json.dumps({"agent_id": agent_id, "firm_id": firm_id}), now,
+                ))
                 continue
-            wage = int(emp["wage_cents"])
-            firm_acct = int(firm["account_id"])
-            emp_acct = self.ledger.agent_checking_id(int(emp["agent_id"]))
+            wage = int(wage_r)
+            firm_acct = firm_info[1]
+            emp_acct = ag[2]
             if emp_acct is None:
                 continue
-            if self.ledger.balance(firm_acct) >= wage:
-                # Flat income tax withheld at source (PRD R12); 0 when no government.
-                tax_bps = int(self.store.metric_latest("tax_rate_bps", 0.0))
+            if firm_cash.get(firm_id, 0) >= wage:
+                firm_cash[firm_id] -= wage
                 tax = (wage * tax_bps) // 10000 if tax_bps > 0 else 0
                 legs = [Leg(firm_acct, -wage, "gross wages"),
                         Leg(emp_acct, wage - tax, "net wages")]
                 if tax > 0:
-                    currency = str(firm["currency_code"] or "USD")
-                    legs.append(Leg(self.ledger.system_account(
-                        SYS_GOV, currency_code=currency), tax, "income tax"))
-                self.ledger.post(tick, "wage", legs, memo=f"wages firm {firm['id']}")
-                self.store.update("employments", int(emp["id"]), next_pay_tick=tick + interval)
-                self.store.log_event(tick, "wage_paid", {
-                    "firm_id": int(emp["firm_id"]), "agent_id": int(emp["agent_id"]),
-                    "wage_cents": wage, "tax_cents": tax, "net_cents": wage - tax},
-                    phase="NIGHT_CLOSE")
+                    currency = firm_info[2]
+                    gov = gov_by_currency.get(currency)
+                    if gov is None:
+                        gov = self.ledger.system_account(SYS_GOV, currency_code=currency)
+                        gov_by_currency[currency] = gov
+                    legs.append(Leg(gov, tax, "income tax"))
+                ledger_batch.append(("wage", legs, f"wages firm {firm_id}"))
+                next_pay_updates.append((tick + interval, emp_id))
+                event_rows.append((
+                    tick, phase, "wage_paid", None, None, 1.0,
+                    json.dumps({
+                        "firm_id": firm_id, "agent_id": agent_id,
+                        "wage_cents": wage, "tax_cents": tax, "net_cents": wage - tax,
+                    }),
+                    now,
+                ))
             else:
-                distressed.add(int(emp["firm_id"]))
-                self.store.update("employments", int(emp["id"]), next_pay_tick=tick + interval)
-                self.store.log_event(tick, "wage_missed", {
-                    "firm_id": int(emp["firm_id"]),
-                    "agent_id": int(emp["agent_id"]),
-                    "employment_id": int(emp["id"]),
-                    "wage_cents": wage,
-                },
-                    phase="NIGHT_CLOSE", importance=1.5)
+                distressed.add(firm_id)
+                next_pay_updates.append((tick + interval, emp_id))
+                event_rows.append((
+                    tick, phase, "wage_missed", None, None, 1.5,
+                    json.dumps({
+                        "firm_id": firm_id, "agent_id": agent_id,
+                        "employment_id": emp_id, "wage_cents": wage,
+                    }),
+                    now,
+                ))
+
+        if ledger_batch:
+            self.ledger.post_batch(tick, ledger_batch)
+        if end_emp_updates:
+            self.store.executemany(
+                "UPDATE employments SET status='ended', end_tick=? WHERE id=?",
+                end_emp_updates,
+            )
+        if next_pay_updates:
+            self.store.executemany(
+                "UPDATE employments SET next_pay_tick=? WHERE id=?",
+                next_pay_updates,
+            )
+        if event_rows:
+            self.store.log_events_many(event_rows)
         for firm_id in distressed:
             self._maybe_bankrupt(tick, firm_id)
 

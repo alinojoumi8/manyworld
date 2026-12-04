@@ -14,9 +14,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import chain
 from typing import Optional
 
 from .store import Store
+
+_POST_BATCH_CHUNK = 120
+_POST_BATCH_VALS = ",".join("(?,?,?,?,?,?)" for _ in range(_POST_BATCH_CHUNK))
+_POST_BATCH_TXN_SQL = (
+    "INSERT INTO transactions (id, tick, kind, memo, created_at, currency_code) "
+    f"VALUES {_POST_BATCH_VALS}"
+)
+_POST_BATCH_ENTRY_SQL = (
+    "INSERT INTO ledger_entries "
+    "(tick, txn_id, account_id, delta_cents, counter_account_id, memo) "
+    f"VALUES {_POST_BATCH_VALS}"
+)
 
 
 class LedgerError(Exception):
@@ -50,6 +63,9 @@ SYS_CONSTRUCTION = "sys:construction_materials"  # construction procurement
 class Ledger:
     def __init__(self, store: Store):
         self.store = store
+        self._bank_reserve_cache: dict[int, int] = {}
+        self._account_currency_cache: dict[int, str] = {}
+        self._currency_cache_gen: int = -1
 
     # ── account management ───────────────────────────────────────────────────
     def create_account(self, owner_type: str, owner_id: Optional[int], kind: str, *,
@@ -123,6 +139,8 @@ class Ledger:
         """Post one balanced transaction atomically. Raises if legs don't sum to 0."""
         hook = getattr(self, "cash_receipt_hook", None)
         if hook is None:
+            if getattr(self.store, "_savepoint_depth", 0) > 0:
+                return self._post(tick, kind, legs, memo)
             # Store uses isolation_level=None (autocommit), so every multi-leg
             # write must be wrapped in a savepoint even outside tick phases.
             with self.store.savepoint("ledger_post"):
@@ -138,15 +156,21 @@ class Ledger:
         if not legs:
             raise LedgerError(f"empty transaction '{kind}'")
 
-        accounts = {}
+        unique_ids = list(dict.fromkeys(int(leg.account_id) for leg in legs))
+        marks = ",".join("?" for _ in unique_ids)
+        currencies: dict[int, str] = {}
+        for aid, currency in self.store.query_tuples(
+            f"SELECT id, currency_code FROM accounts WHERE id IN ({marks})",
+            unique_ids,
+        ):
+            currencies[int(aid)] = str(currency or "USD")
+
         totals: dict[str, int] = {}
         for leg in legs:
-            account = self.store.query_one(
-                "SELECT balance_cents, currency_code FROM accounts WHERE id=?", (leg.account_id,))
-            if account is None:
-                raise LedgerError(f"account {leg.account_id} does not exist (txn '{kind}')")
-            accounts[leg.account_id] = account
-            currency = str(account["currency_code"] or "USD")
+            aid = int(leg.account_id)
+            currency = currencies.get(aid)
+            if currency is None:
+                raise LedgerError(f"account {aid} does not exist (txn '{kind}')")
             totals[currency] = totals.get(currency, 0) + int(leg.delta_cents)
         unbalanced = {currency: total for currency, total in totals.items() if total != 0}
         if unbalanced:
@@ -165,18 +189,282 @@ class Ledger:
             counter = {legs[0].account_id: legs[1].account_id,
                        legs[1].account_id: legs[0].account_id}
 
-        for leg in legs:
-            self.store.execute(
-                "UPDATE accounts SET balance_cents = balance_cents + ? WHERE id=?",
-                (leg.delta_cents, leg.account_id),
+        upd_rows = [(int(leg.delta_cents), int(leg.account_id)) for leg in legs]
+        entry_rows = [
+            (
+                tick, txn_id, int(leg.account_id), int(leg.delta_cents),
+                counter.get(leg.account_id) if counter else None,
+                leg.memo or memo,
             )
-            self.store.insert(
-                "ledger_entries", tick=tick, txn_id=txn_id, account_id=leg.account_id,
-                delta_cents=leg.delta_cents,
-                counter_account_id=(counter.get(leg.account_id) if counter else None),
-                memo=leg.memo or memo,
-            )
+            for leg in legs
+        ]
+        self.store.executemany(
+            "UPDATE accounts SET balance_cents = balance_cents + ? WHERE id=?",
+            upd_rows,
+        )
+        self.store.executemany(
+            "INSERT INTO ledger_entries "
+            "(tick, txn_id, account_id, delta_cents, counter_account_id, memo) "
+            "VALUES (?,?,?,?,?,?)",
+            entry_rows,
+        )
         return txn_id
+
+    def _resolve_currencies(self, account_ids: set[int]) -> dict[int, str]:
+        """Return account_id -> currency_code using a rollback-safe cache."""
+        gen = getattr(self.store, "_rollback_generation", 0)
+        if self._currency_cache_gen != gen:
+            self._account_currency_cache.clear()
+            self._currency_cache_gen = gen
+        cache = self._account_currency_cache
+        missing = [aid for aid in account_ids if aid not in cache]
+        if missing:
+            missing.sort()
+            for start in range(0, len(missing), 500):
+                chunk = missing[start:start + 500]
+                marks = ",".join("?" for _ in chunk)
+                for acct_id, currency_code in self.store.query_tuples(
+                    f"SELECT id, currency_code FROM accounts WHERE id IN ({marks})",
+                    chunk,
+                ):
+                    cache[int(acct_id)] = str(currency_code or "USD")
+        return cache
+
+    def post_batch(
+        self,
+        tick: int,
+        entries: list[tuple[str, list[Leg], str]],
+    ) -> list[int]:
+        """Post multiple balanced transactions in one batched SQLite write.
+
+        Preserves exact per-transaction validation, sequential ``txn_id`` assignment,
+        ``counter_account_id`` annotation, and trigger-maintained ledger totals.
+        Falls back to per-transaction ``post()`` when a Semantics-20 cash receipt
+        hook is attached so receipt hooks observe each individual transaction.
+        """
+        if not entries:
+            return []
+        if getattr(self, "cash_receipt_hook", None) is not None:
+            return [self.post(tick, kind, legs, memo=memo) for kind, legs, memo in entries]
+
+        with self.store.savepoint("ledger_post_batch"):
+            needed_set = {
+                int(leg.account_id)
+                for _, legs, _ in entries
+                for leg in legs
+            }
+            currencies_by_acct = self._resolve_currencies(needed_set)
+
+            now = datetime.now(timezone.utc).isoformat()
+            base_txn_id = int(self.store.scalar(
+                "SELECT COALESCE(MAX(id), 0) FROM transactions", default=0))
+            txn_rows: list[tuple] = []
+            entry_rows: list[tuple] = []
+            acct_deltas: dict[int, int] = {}
+            txn_ids: list[int] = []
+            cget = currencies_by_acct.get
+            dget = acct_deltas.get
+            txn_append = txn_rows.append
+            entry_append = entry_rows.append
+            id_append = txn_ids.append
+
+            for offset, (kind, legs, memo) in enumerate(entries, start=1):
+                n_legs = len(legs)
+                if n_legs == 2:
+                    l0, l1 = legs[0], legs[1]
+                    a0 = int(l0.account_id)
+                    a1 = int(l1.account_id)
+                    d0 = int(l0.delta_cents)
+                    d1 = int(l1.delta_cents)
+                    c0 = cget(a0)
+                    c1 = cget(a1)
+                    if c0 is not None and c0 == c1 and d0 + d1 == 0:
+                        txn_id = base_txn_id + offset
+                        id_append(txn_id)
+                        txn_append((txn_id, tick, kind, memo, now, c0))
+                        acct_deltas[a0] = dget(a0, 0) + d0
+                        acct_deltas[a1] = dget(a1, 0) + d1
+                        entry_append((tick, txn_id, a0, d0, a1, l0.memo or memo))
+                        entry_append((tick, txn_id, a1, d1, a0, l1.memo or memo))
+                        continue
+                if not n_legs:
+                    raise LedgerError(f"empty transaction '{kind}'")
+                totals: dict[str, int] = {}
+                for leg in legs:
+                    aid = int(leg.account_id)
+                    currency = cget(aid)
+                    if currency is None:
+                        raise LedgerError(f"account {aid} does not exist (txn '{kind}')")
+                    totals[currency] = totals.get(currency, 0) + int(leg.delta_cents)
+                unbalanced = {c: t for c, t in totals.items() if t != 0}
+                if unbalanced:
+                    raise LedgerError(
+                        f"unbalanced transaction '{kind}' by currency: {unbalanced}; legs={legs}"
+                    )
+                txn_id = base_txn_id + offset
+                id_append(txn_id)
+                txn_currency = next(iter(totals)) if len(totals) == 1 else "MULTI"
+                txn_append((txn_id, tick, kind, memo, now, txn_currency))
+                counter = None
+                if n_legs == 2:
+                    counter = {
+                        int(legs[0].account_id): int(legs[1].account_id),
+                        int(legs[1].account_id): int(legs[0].account_id),
+                    }
+                for leg in legs:
+                    aid = int(leg.account_id)
+                    delta = int(leg.delta_cents)
+                    acct_deltas[aid] = dget(aid, 0) + delta
+                    entry_append((
+                        tick, txn_id, aid, delta,
+                        counter.get(aid) if counter else None,
+                        leg.memo or memo,
+                    ))
+
+            # Multi-row INSERTs (<=120 rows = 720 bind params < SQLite's 999 legacy cap)
+            # cut CPython-to-SQLite per-row binding overhead roughly in half vs executemany.
+            conn = self.store.conn
+            with self.store._op_lock():
+                n_txns = len(txn_rows)
+                for start in range(0, n_txns, _POST_BATCH_CHUNK):
+                    part = txn_rows[start:start + _POST_BATCH_CHUNK]
+                    if len(part) == _POST_BATCH_CHUNK:
+                        conn.execute(_POST_BATCH_TXN_SQL, tuple(chain.from_iterable(part)))
+                    else:
+                        vals = ",".join("(?,?,?,?,?,?)" for _ in part)
+                        conn.execute(
+                            "INSERT INTO transactions (id, tick, kind, memo, created_at, currency_code) "
+                            f"VALUES {vals}",
+                            tuple(chain.from_iterable(part)),
+                        )
+                upd_rows = [(delta, aid) for aid, delta in acct_deltas.items() if delta != 0]
+                if upd_rows:
+                    conn.executemany(
+                        "UPDATE accounts SET balance_cents = balance_cents + ? WHERE id=?",
+                        upd_rows,
+                    )
+                n_entries = len(entry_rows)
+                for start in range(0, n_entries, _POST_BATCH_CHUNK):
+                    part = entry_rows[start:start + _POST_BATCH_CHUNK]
+                    if len(part) == _POST_BATCH_CHUNK:
+                        conn.execute(_POST_BATCH_ENTRY_SQL, tuple(chain.from_iterable(part)))
+                    else:
+                        vals = ",".join("(?,?,?,?,?,?)" for _ in part)
+                        conn.execute(
+                            "INSERT INTO ledger_entries "
+                            "(tick, txn_id, account_id, delta_cents, counter_account_id, memo) "
+                            f"VALUES {vals}",
+                            tuple(chain.from_iterable(part)),
+                        )
+            return txn_ids
+
+    def post_pair_transfers_batch(
+        self,
+        tick: int,
+        kind: str,
+        transfers: list[tuple[int, int, int]],
+        *,
+        memo: str = "",
+        credit_memo: str = "",
+        debit_memo: str = "",
+    ) -> list[int]:
+        """Fast-path batched posting for homogeneous 2-leg same-currency transfers.
+
+        Each tuple in ``transfers`` is ``(credit_account_id, debit_account_id, amount_cents)``.
+        Performs full account existence and currency-conservation checks identically
+        to ``post_batch``, while avoiding thousands of intermediate ``Leg`` objects.
+        """
+        if not transfers:
+            return []
+        if getattr(self, "cash_receipt_hook", None) is not None:
+            return [
+                self.post(
+                    tick,
+                    kind,
+                    [Leg(to_id, amt, credit_memo), Leg(from_id, -amt, debit_memo)],
+                    memo=memo,
+                )
+                for to_id, from_id, amt in transfers
+            ]
+
+        with self.store.savepoint("ledger_post_batch"):
+            needed_set: set[int] = set()
+            for to_id, from_id, _ in transfers:
+                needed_set.add(to_id)
+                needed_set.add(from_id)
+            currencies_by_acct = self._resolve_currencies(needed_set)
+
+            now = datetime.now(timezone.utc).isoformat()
+            base_txn_id = int(self.store.scalar(
+                "SELECT COALESCE(MAX(id), 0) FROM transactions", default=0))
+            txn_params: list = []
+            entry_params: list = []
+            acct_deltas: dict[int, int] = {}
+            txn_ids: list[int] = []
+            cget = currencies_by_acct.get
+            dget = acct_deltas.get
+            txn_extend = txn_params.extend
+            entry_extend = entry_params.extend
+            id_append = txn_ids.append
+            cmemo = credit_memo or memo
+            dmemo = debit_memo or memo
+
+            for offset, (to_id, from_id, amt) in enumerate(transfers, start=1):
+                c0 = cget(to_id)
+                if c0 is None:
+                    raise LedgerError(f"account {to_id} does not exist (txn '{kind}')")
+                c1 = cget(from_id)
+                if c1 is None:
+                    raise LedgerError(f"account {from_id} does not exist (txn '{kind}')")
+                if c0 != c1:
+                    raise LedgerError(
+                        f"unbalanced transaction '{kind}' by currency: {{{c0!r}: {amt}, {c1!r}: {-amt}}}"
+                    )
+                txn_id = base_txn_id + offset
+                id_append(txn_id)
+                txn_extend((txn_id, tick, kind, memo, now, c0))
+                acct_deltas[to_id] = dget(to_id, 0) + amt
+                acct_deltas[from_id] = dget(from_id, 0) - amt
+                entry_extend((
+                    tick, txn_id, to_id, amt, from_id, cmemo,
+                    tick, txn_id, from_id, -amt, to_id, dmemo,
+                ))
+
+            conn = self.store.conn
+            step = _POST_BATCH_CHUNK * 6
+            with self.store._op_lock():
+                n_txn_p = len(txn_params)
+                for start in range(0, n_txn_p, step):
+                    part = txn_params[start:start + step]
+                    if len(part) == step:
+                        conn.execute(_POST_BATCH_TXN_SQL, part)
+                    else:
+                        vals = ",".join("(?,?,?,?,?,?)" for _ in range(len(part) // 6))
+                        conn.execute(
+                            "INSERT INTO transactions (id, tick, kind, memo, created_at, currency_code) "
+                            f"VALUES {vals}",
+                            part,
+                        )
+                upd_rows = [(delta, aid) for aid, delta in acct_deltas.items() if delta != 0]
+                if upd_rows:
+                    conn.executemany(
+                        "UPDATE accounts SET balance_cents = balance_cents + ? WHERE id=?",
+                        upd_rows,
+                    )
+                n_entry_p = len(entry_params)
+                for start in range(0, n_entry_p, step):
+                    part = entry_params[start:start + step]
+                    if len(part) == step:
+                        conn.execute(_POST_BATCH_ENTRY_SQL, part)
+                    else:
+                        vals = ",".join("(?,?,?,?,?,?)" for _ in range(len(part) // 6))
+                        conn.execute(
+                            "INSERT INTO ledger_entries "
+                            "(tick, txn_id, account_id, delta_cents, counter_account_id, memo) "
+                            f"VALUES {vals}",
+                            part,
+                        )
+            return txn_ids
 
     def transfer(self, tick: int, from_acct: int, to_acct: int, amount_cents: int,
                  kind: str = "transfer", memo: str = "") -> int:
@@ -188,24 +476,36 @@ class Ledger:
             raise LedgerError(f"transfer amount must be positive, got {amount_cents}")
         legs = [Leg(from_acct, -amount_cents, memo), Leg(to_acct, amount_cents, memo)]
 
-        f = self.store.query_one("SELECT bank_id, kind FROM accounts WHERE id=?", (from_acct,))
-        t = self.store.query_one("SELECT bank_id, kind FROM accounts WHERE id=?", (to_acct,))
-        currencies = self.store.query(
-            "SELECT id, currency_code FROM accounts WHERE id IN (?,?)", (from_acct, to_acct))
-        if len(currencies) != 2 or len({str(row["currency_code"] or "USD") for row in currencies}) != 1:
+        rows = {
+            int(aid): (bid, k, str(cur or "USD"))
+            for aid, bid, k, cur in self.store.query_tuples(
+                "SELECT id, bank_id, kind, currency_code FROM accounts WHERE id IN (?,?)",
+                (from_acct, to_acct),
+            )
+        }
+        f = rows.get(int(from_acct))
+        t = rows.get(int(to_acct))
+        if f is None or t is None or f[2] != t[2]:
             raise LedgerError("direct transfer requires accounts in the same currency; use the FX market")
-        if f and t and f["bank_id"] and t["bank_id"] and f["bank_id"] != t["bank_id"] \
-                and f["kind"] in ("checking", "savings") and t["kind"] in ("checking", "savings"):
-            from_reserve = self._bank_reserve(int(f["bank_id"]))
-            to_reserve = self._bank_reserve(int(t["bank_id"]))
+        if f[0] and t[0] and f[0] != t[0] \
+                and f[1] in ("checking", "savings") and t[1] in ("checking", "savings"):
+            from_reserve = self._bank_reserve(int(f[0]))
+            to_reserve = self._bank_reserve(int(t[0]))
             if from_reserve and to_reserve:
                 legs += [Leg(from_reserve, -amount_cents, "reserve settlement"),
                          Leg(to_reserve, amount_cents, "reserve settlement")]
         return self.post(tick, kind, legs, memo=memo)
 
     def _bank_reserve(self, bank_id: int) -> Optional[int]:
+        cached = self._bank_reserve_cache.get(bank_id)
+        if cached is not None:
+            return cached
         v = self.store.scalar("SELECT reserve_account_id FROM banks WHERE id=?", (bank_id,))
-        return int(v) if v is not None else None
+        if v is not None:
+            res = int(v)
+            self._bank_reserve_cache[bank_id] = res
+            return res
+        return None
 
     # ── reconciliation (PRD R1) ──────────────────────────────────────────────
     def reconcile(self) -> tuple[bool, dict]:
@@ -213,14 +513,16 @@ class Ledger:
           1. grand sum of all balances == 0 (double-entry conservation);
           2. each account's materialised balance == sum of its ledger deltas.
         """
-        grand = int(self.store.scalar("SELECT COALESCE(SUM(balance_cents),0) FROM accounts", default=0))
-        currency_sums = {str(row["currency_code"] or "USD"): int(row["total"] or 0)
-                         for row in self.store.query(
-                             "SELECT currency_code, COALESCE(SUM(balance_cents),0) AS total "
-                             "FROM accounts GROUP BY currency_code")}
-        mismatches = self.store.query(
-            "SELECT a.id AS id, a.label AS label, a.balance_cents AS bal, "
-            "       COALESCE(le.total_cents,0) AS recomputed "
+        currency_sums = {
+            str(cur or "USD"): int(total or 0)
+            for cur, total in self.store.query_tuples(
+                "SELECT currency_code, COALESCE(SUM(balance_cents),0) AS total "
+                "FROM accounts GROUP BY currency_code"
+            )
+        }
+        grand = sum(currency_sums.values())
+        mismatches = self.store.query_tuples(
+            "SELECT a.id, a.label, a.balance_cents, COALESCE(le.total_cents,0) "
             "FROM accounts a "
             "LEFT JOIN account_ledger_totals le ON le.account_id = a.id "
             "WHERE a.balance_cents <> COALESCE(le.total_cents,0)"
@@ -232,9 +534,9 @@ class Ledger:
             "conserved": currencies_conserved,
             "currency_sums": currency_sums,
             "account_mismatches": [
-                {"account_id": int(m["id"]), "label": m["label"],
-                 "stored": int(m["bal"]), "recomputed": int(m["recomputed"])}
-                for m in mismatches
+                {"account_id": int(mid), "label": label,
+                 "stored": int(bal), "recomputed": int(recomputed)}
+                for mid, label, bal, recomputed in mismatches
             ],
         }
         return ok, diag

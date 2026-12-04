@@ -257,8 +257,14 @@ class ActionExecutor:
             if atype in COMMUNICATION_TYPES else envelope.payload)
         proposal_id = self.store.insert(
             "action_proposals", tick=tick, actor_id=actor_id, action_type=atype,
-            payload_json=json.dumps(proposal_payload, sort_keys=True, default=str),
-            evidence_event_ids_json=json.dumps(list(envelope.evidence_event_ids)),
+            payload_json=(
+                "{}" if not proposal_payload
+                else json.dumps(proposal_payload, sort_keys=True, default=str)
+            ),
+            evidence_event_ids_json=(
+                json.dumps(list(envelope.evidence_event_ids))
+                if envelope.evidence_event_ids else "[]"
+            ),
             model_call_id=envelope.model_call_id,
             rationale_summary=envelope.rationale_summary,
             validation_status="pending")
@@ -352,12 +358,25 @@ class ActionExecutor:
         try:
             # A handler may perform several writes before an unexpected error.
             # Keep the tick alive, but never retain a partially-applied action.
-            with self.store.savepoint(
-                    f"action_{tick}_{actor_id}_{phase}_{seq}"):
-                last_event_id = int(self.store.scalar(
-                    "SELECT COALESCE(MAX(id),0) FROM events", default=0))
-                last_transaction_id = int(self.store.scalar(
-                    "SELECT COALESCE(MAX(id),0) FROM transactions", default=0))
+            # Pure no-op `do_nothing` in semantics < 8 performs zero DB writes.
+            need_sp = not (
+                atype == "do_nothing"
+                and self.engine_semantics_version < 8
+                and handler == self._do_do_nothing
+            )
+            sp_ctx = (
+                self.store.savepoint(f"action_{tick}_{actor_id}_{phase}_{seq}")
+                if need_sp else nullcontext()
+            )
+            with sp_ctx:
+                if self.engine_semantics_version >= 8:
+                    last_event_id = int(self.store.scalar(
+                        "SELECT COALESCE(MAX(id),0) FROM events", default=0))
+                    last_transaction_id = int(self.store.scalar(
+                        "SELECT COALESCE(MAX(id),0) FROM transactions", default=0))
+                else:
+                    last_event_id = 0
+                    last_transaction_id = 0
                 if atype == "study_skill":
                     action = {**action, "_proposal_id": proposal_id}
                 purchase_audit = self.e.firms.inventory_audit if atype == "buy_goods" else None
@@ -438,6 +457,8 @@ class ActionExecutor:
                                 },
                             )
         except Exception as exc:  # never let a bad action crash the tick
+            self._invalidate_agent_cache()
+            self.e.firms._invalidate_firm_cache()
             operational_log(logger, logging.ERROR, "action.execution.failed",
                             tick=tick, actor_id=actor_id, action_type=atype,
                             phase=phase, error_type=type(exc).__name__, error=str(exc))
@@ -445,6 +466,27 @@ class ActionExecutor:
             self.store.update("action_proposals", proposal_id, validation_status="rejected",
                               result_json=json.dumps(result, sort_keys=True))
             return result
+        if result.get("ok") and atype not in {
+            "do_nothing", "buy_goods", "set_price", "place_order",
+            "cancel_order", "say_public", "apply_job", "apply_loan",
+            "buy_insurance", "post_job", "make_job_offer", "counter_job_offer",
+            "reject_job_offer", "approve_loan", "deny_loan", "pitch_vc",
+            "fund_pitch", "decline_pitch", "run_due_diligence",
+            "offer_term_sheet", "accept_term_sheet", "decline_term_sheet",
+            "set_policy_rate", "withdraw_savings",
+        }:
+            self._invalidate_agent_cache()
+        if result.get("ok") and atype not in {
+            "do_nothing", "buy_goods", "set_price", "place_order",
+            "cancel_order", "say_public", "apply_job", "apply_loan",
+            "buy_insurance", "post_job", "make_job_offer", "counter_job_offer",
+            "reject_job_offer", "approve_loan", "deny_loan", "pitch_vc",
+            "fund_pitch", "decline_pitch", "run_due_diligence",
+            "offer_term_sheet", "accept_term_sheet", "decline_term_sheet",
+            "set_policy_rate", "withdraw_savings", "hire", "quit_job", "fire",
+            "accept_job_offer", "move_deposits", "transfer",
+        }:
+            self.e.firms._invalidate_firm_cache()
         if not result.get("ok"):
             self._reject(tick, actor_id, action, result.get("reason", "rejected"), phase)
         self.store.update(
@@ -479,7 +521,45 @@ class ActionExecutor:
         return {"ok": False, "reason": reason}
 
     # ── helpers ──────────────────────────────────────────────────────────────
+    def batch_cache(self, agent_ids: list[int] | None = None):
+        """Preload immutable-during-execution agent lookup rows for one EXECUTION batch."""
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _ctx():
+            cache: dict[int, Any] = {}
+            if agent_ids is None:
+                for row in self.store.query("SELECT * FROM agents"):
+                    cache[int(row["id"])] = row
+            else:
+                unique_ids = sorted({int(aid) for aid in agent_ids})
+                for start in range(0, len(unique_ids), 500):
+                    chunk = unique_ids[start:start + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    for row in self.store.query(
+                        f"SELECT * FROM agents WHERE id IN ({marks})", chunk
+                    ):
+                        cache[int(row["id"])] = row
+            prev = getattr(self, "_agent_batch_cache", None)
+            self._agent_batch_cache = cache
+            with self.e.firms.firm_batch_cache():
+                try:
+                    yield
+                finally:
+                    self._agent_batch_cache = prev
+
+        return _ctx()
+
+    def _invalidate_agent_cache(self) -> None:
+        if getattr(self, "_agent_batch_cache", None) is not None:
+            self._agent_batch_cache = None
+
     def _agent(self, agent_id: int):
+        cache = getattr(self, "_agent_batch_cache", None)
+        if cache is not None:
+            cached = cache.get(int(agent_id))
+            if cached is not None:
+                return cached
         return self.store.query_one("SELECT * FROM agents WHERE id=?", (agent_id,))
 
     def _alive(self, agent_id: int) -> bool:

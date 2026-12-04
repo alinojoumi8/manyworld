@@ -22,6 +22,7 @@ from . import (
     v025_asset_succession,
     v027_urban_development,
     v028_frontier,
+    v029_memories_fts,
 )
 
 
@@ -98,6 +99,7 @@ _MIGRATIONS = (
         verify=v025_asset_succession.verify),
     Migration.create(27, v027_urban_development.NAME, v027_urban_development.SQL, verify=v027_urban_development.verify),
     Migration.create(28, v028_frontier.NAME, v028_frontier.SQL, verify=v028_frontier.verify),
+    Migration.create(29, v029_memories_fts.NAME, v029_memories_fts.SQL, verify=v029_memories_fts.verify),
 )
 
 

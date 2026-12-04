@@ -18,6 +18,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any, Callable, Optional
 
 from engine.store import ReadOnlyReplaySnapshot, load_json, open_read_only_connection
@@ -760,6 +761,13 @@ class Gateway:
         self._replay_compatibility_fallback_count = 0
         self._replay_consumed_calls: list[tuple[int, str, str]] = []
         self._live_dispatch_count = 0
+        # Per-tick durable-lookup shortcut: when a tick starts with zero prior
+        # llm_calls rows, track keys inserted this tick so fresh calls skip
+        # redundant SQLite B-tree probes while resume/duplicates stay exact.
+        self._tick_durable_keys: dict[int, Optional[set[str]]] = {}
+        self._world_state: Any = None
+        self._system_json_cache: dict[str, str] = {}
+        self._key_json_cache: dict[str, str] = {}
         if self.replay:
             source = str(config.get("replay_source_path", "")).strip()
             if not source:
@@ -1186,9 +1194,10 @@ class Gateway:
     async def _dispatch_completion(self, provider: str, adapter: Adapter, model: str,
                                    messages: list[dict], **kwargs: Any) -> AdapterResult:
         """Guard every physical completion, including preflight and repairs."""
-        route_error = openrouter_route_error(self.provider_configs.get(provider, {}), model)
-        if route_error:
-            raise ProviderConfigurationError([route_error])
+        if provider not in ("scripted", "mock"):
+            route_error = openrouter_route_error(self.provider_configs.get(provider, {}), model)
+            if route_error:
+                raise ProviderConfigurationError([route_error])
         guard = self._completion_guard
         if (guard is None and self.decision_policy and not self.replay
                 and (kwargs.get("context") or {}).get("_evaluation") is not None
@@ -1423,9 +1432,24 @@ class Gateway:
                 f"stored response missing for cache key {cache_key}", attempts=0)
 
         resumed = None
+        tick_key = int(req.tick)
+        tick_seen = self._tick_durable_keys.get(tick_key)
+        if tick_seen is None and tick_key not in self._tick_durable_keys:
+            has_prior = self.store.query_one(
+                "SELECT 1 FROM llm_calls WHERE tick=? LIMIT 1", (tick_key,)
+            ) is not None
+            tick_seen = None if has_prior else set()
+            if len(self._tick_durable_keys) >= 16:
+                self._tick_durable_keys.clear()
+            self._tick_durable_keys[tick_key] = tick_seen
         for durable_target in plan.targets:
-            durable_key = self._cache_key(
-                req, durable_target.provider, durable_target.model)
+            durable_key = (
+                cache_key
+                if durable_target.provider == provider and durable_target.model == model
+                else self._cache_key(req, durable_target.provider, durable_target.model)
+            )
+            if tick_seen is not None and durable_key not in tick_seen:
+                continue
             resumed = self._durable_lookup(
                 durable_key, schema_hint, parsed_validator)
             if resumed is not None:
@@ -1529,8 +1553,19 @@ class Gateway:
             })
             result.raw["cost_basis"] = "provider_reported" if cost_override is not None else "declared_tariff"
 
-        result.text = _sanitize_json_text(
-            result.text, preserve_root_reasoning=True)
+        # Fail-closed fast-path for purely deterministic scripted adapter outputs
+        # that contain none of the private-reasoning or credential markers.
+        raw_text = result.text or ""
+        if not (
+            provider == "scripted"
+            and result.raw == {"scripted": True}
+            and "<" not in raw_text
+            and "think" not in raw_text.lower()
+            and "reasoning_" not in raw_text.lower()
+            and "sk-" not in raw_text
+        ):
+            result.text = _sanitize_json_text(
+                raw_text, preserve_root_reasoning=True)
         parsed, ok = self._parse(result.text)
         if ok and schema_hint:
             ok = self._matches_schema(parsed, schema_hint)
@@ -2493,15 +2528,27 @@ class Gateway:
         return {}, False
 
     @staticmethod
-    def _matches_schema(parsed: dict, schema_hint: str) -> bool:
-        """Validate required top-level keys from a JSON example schema hint."""
+    @lru_cache(maxsize=64)
+    def _schema_hint_keys(schema_hint: str) -> Optional[tuple[str, ...]]:
         try:
             expected = json.loads(schema_hint)
         except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+        if not isinstance(expected, dict):
+            return ()
+        return tuple(expected.keys())
+
+    @classmethod
+    def _matches_schema(cls, parsed: dict, schema_hint: str) -> bool:
+        """Validate required top-level keys from a JSON example schema hint."""
+        keys = cls._schema_hint_keys(schema_hint)
+        if keys is None:
             return True
-        if not isinstance(expected, dict) or not isinstance(parsed, dict):
+        if not isinstance(parsed, dict):
             return False
-        return all(key in parsed for key in expected)
+        if not keys and schema_hint.strip() != "{}":
+            return False
+        return all(key in parsed for key in keys)
 
     @staticmethod
     def _parsed_validation_error(
@@ -2530,6 +2577,10 @@ class Gateway:
         return cached, round(cost, 8)
 
     def _estimate_cost(self, req: LLMRequest, pricing: dict) -> float:
+        in_rate = float(pricing.get("in", 0.0))
+        out_rate = float(pricing.get("out", 0.0))
+        if in_rate == 0.0 and out_rate == 0.0:
+            return 0.0
         # UTF-8 bytes are a conservative tokenizer-independent upper bound for
         # normal byte/BPE tokenizers. Include message framing and reserve a second
         # full call because invalid JSON may trigger one repair completion.
@@ -2537,8 +2588,7 @@ class Gateway:
                         if req.evaluation is not None else
                         len(req.system.encode("utf-8")) + len(req.user.encode("utf-8")))
         in_tok = max(1, prompt_bytes + 256)
-        one_call = (in_tok / 1e6) * float(pricing.get("in", 0.0)) \
-            + (max(0, req.max_tokens) / 1e6) * float(pricing.get("out", 0.0))
+        one_call = (in_tok / 1e6) * in_rate + (max(0, req.max_tokens) / 1e6) * out_rate
         return one_call * 2
 
     def _cache_key(self, req: LLMRequest, provider: str, model: str) -> str:
@@ -2778,29 +2828,90 @@ class Gateway:
         self._log_governor_transitions(req.tick, level_before)
         return call_id
 
+    def _encode_request_json(self, req: LLMRequest) -> str:
+        """Byte-identical ``json.dumps(request)`` reusing cached pinned context sections."""
+        ws = self._world_state
+        if req.evaluation is not None or ws is None or not ws.valid or not isinstance(req.context, dict):
+            request = {"system": req.system, "user": req.user, "context": req.context}
+            if req.evaluation is not None:
+                request.update({
+                    "contract": DECISIONS_CONTRACT, "evaluation": req.evaluation,
+                    "evaluation_route": req.evaluation_route,
+                    "decision_policy": self.decision_policy,
+                })
+            return json.dumps(request)
+        sys_str = req.system
+        sys_json = self._system_json_cache.get(sys_str)
+        if sys_json is None:
+            sys_json = json.dumps(sys_str)
+            if len(self._system_json_cache) >= 32:
+                self._system_json_cache.clear()
+            self._system_json_cache[sys_str] = sys_json
+        pinned = ws.numeric_claims_cache
+        dj_cache = ws.default_json_cache
+        key_cache = self._key_json_cache
+        ctx_parts: list[str] = []
+        dumps = json.dumps
+        for k, v in req.context.items():
+            if type(k) is not str:
+                return dumps({"system": req.system, "user": req.user, "context": req.context})
+            kj = key_cache.get(k)
+            if kj is None:
+                kj = dumps(k)
+                if len(key_cache) >= 256:
+                    key_cache.clear()
+                key_cache[k] = kj
+            if v is None:
+                vj = "null"
+            else:
+                tv = type(v)
+                if tv is int:
+                    vj = str(v)
+                elif tv is bool:
+                    vj = "true" if v else "false"
+                elif tv is list and not v:
+                    vj = "[]"
+                elif tv is dict and not v:
+                    vj = "{}"
+                else:
+                    vid = id(v)
+                    if vid in pinned:
+                        vj = dj_cache.get(vid)
+                        if vj is None:
+                            vj = dumps(v)
+                            dj_cache[vid] = vj
+                    else:
+                        vj = dumps(v)
+            ctx_parts.append(f"{kj}: {vj}")
+        return f'{{"system": {sys_json}, "user": {dumps(req.user)}, "context": {{{", ".join(ctx_parts)}}}}}'
+
     def _log_call(self, req: LLMRequest, provider: str, model: str, cache_key: str,
                   result, cost: float, cached: bool, latency_ms: int) -> int:
-        level_before = self.governor.level()
-        request = {"system": req.system, "user": req.user, "context": req.context}
-        if req.evaluation is not None:
-            request.update({"contract": DECISIONS_CONTRACT, "evaluation": req.evaluation,
-                            "evaluation_route": req.evaluation_route,
-                            "decision_policy": self.decision_policy})
+        level_before = self.governor.level() if cost > 0.0 else 0
+        request_json = self._encode_request_json(req)
+        safe_raw = (
+            result.raw
+            if provider == "scripted" and result.raw == {"scripted": True}
+            else sanitize_provider_raw(result.raw)
+        )
         call_id = self.store.insert(
             "llm_calls", tick=req.tick, agent_id=req.agent_id, role=req.role, provider=provider,
             model=model, purpose=req.purpose, cache_key=cache_key,
-            request_json=json.dumps(request),
-            response_json=json.dumps({"text": result.text, "raw": sanitize_provider_raw(result.raw),
+            request_json=request_json,
+            response_json=json.dumps({"text": result.text, "raw": safe_raw,
                                       "cached_in_tokens": result.cached_in_tokens}),
             in_tokens=result.in_tokens, out_tokens=result.out_tokens, cached=1 if cached else 0,
             cost_usd=cost, latency_ms=latency_ms,
             created_at=datetime.now(timezone.utc).isoformat())
+        tick_seen = self._tick_durable_keys.get(int(req.tick))
+        if tick_seen is not None:
+            tick_seen.add(cache_key)
         self.governor.record_cost(call_id, cost, req.purpose)
         # End-of-run narration is an operational artifact: meter it against the
         # hard cap, but do not append simulated-world degradation events after
         # the final tick. Replay intentionally regenerates reports via the
         # deterministic engine fallback without dispatching a provider.
-        if req.purpose not in REPLAY_OPERATIONAL_PURPOSES:
+        if req.purpose not in REPLAY_OPERATIONAL_PURPOSES and cost > 0.0:
             self._log_governor_transitions(req.tick, level_before)
         return call_id
 

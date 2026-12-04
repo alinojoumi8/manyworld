@@ -12,6 +12,7 @@ out — a bank run emerging from beliefs, not a hard-coded rule tying rumor→ou
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import json
 import random
@@ -606,14 +607,30 @@ def _recovery_active(context: dict) -> bool:
 
 
 def _select_stocked_firm(context: dict, rng: random.Random):
+    prices = context.get("prices", ())
+    if not prices:
+        return None
+    if not context.get("inventory_aware_shopping_enabled") and not _recovery_active(context):
+        best = None
+        best_price = None
+        for firm in prices:
+            inv = int(firm.get("inventory", 0))
+            if inv <= 0:
+                continue
+            price = int(firm.get("price", 0))
+            if price <= 0:
+                continue
+            if best_price is None or price < best_price:
+                best_price = price
+                best = firm
+        return best
+
     firms = [
-        firm for firm in context.get("prices", [])
+        firm for firm in prices
         if int(firm.get("inventory", 0)) > 0 and int(firm.get("price", 0)) > 0
     ]
     if not firms:
         return None
-    if not context.get("inventory_aware_shopping_enabled") and not _recovery_active(context):
-        return min(firms, key=lambda firm: firm["price"])
 
     # Every household decides from the same morning snapshot. A universal
     # cheapest-seller rule therefore sends the entire cohort to one firm even
@@ -1344,6 +1361,14 @@ def _apply_slant(headline: str, body: str, tone: float, slant: str, n_related: i
     return headline, body + f" [{n_related} related developments]", tone
 
 
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+@lru_cache(maxsize=4096)
+def _normalize_avoid_line(text: str) -> str:
+    return _NON_ALNUM_RE.sub(" ", text.lower()).strip()
+
+
 def conversation_turn(context: dict) -> dict:
     """One varied conversational line, with deterministic scripted fallbacks."""
     rng = _rng(context)
@@ -1352,7 +1377,7 @@ def conversation_turn(context: dict) -> dict:
     topic = context.get("shared_topic")
     prior_turns = context.get("conversation_so_far", []) or []
     avoid = {
-        re.sub(r"[^a-z0-9]+", " ", str(line).lower()).strip()
+        _normalize_avoid_line(str(line))
         for line in context.get("avoid_texts", []) or []
     }
 

@@ -15,6 +15,7 @@ from .ledger import (SYS_COMMODITY, SYS_COMPUTE, SYS_CONSTRUCTION, SYS_EDUCATION
                      SYS_MEDICAL)
 from .semantics import semantics_version
 from .store import Store
+from .world_state import WorldState
 from .wiring import (
     bind_cross_subsystem_hooks,
     wire_civic_and_estate_services,
@@ -29,6 +30,10 @@ class Economy:
         self.config = config
         self.prng = engine_prng
         self.engine_semantics_version = semantics_version(config, default=2)
+        ws_cfg = (config or {}).get("world_state") or {}
+        self.world_state: Optional[WorldState] = (
+            WorldState(store, config) if bool(ws_cfg.get("enabled", True)) else None
+        )
         wire_core_institutions(self, store, config, engine_prng, lifecycle_prng)
         wire_civic_and_estate_services(self, config)
         bind_cross_subsystem_hooks(self)

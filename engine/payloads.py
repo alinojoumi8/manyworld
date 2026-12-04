@@ -71,7 +71,10 @@ def payload_row_factory(cursor: sqlite3.Cursor, row: tuple) -> sqlite3.Row:
     Decode values, rather than column names, so aliases and joined queries
     behave identically. Other BLOB values remain untouched.
     """
-    return sqlite3.Row(cursor, tuple(unpack_payload(value) for value in row))
+    for value in row:
+        if type(value) is bytes:
+            return sqlite3.Row(cursor, tuple(unpack_payload(v) for v in row))
+    return sqlite3.Row(cursor, row)
 
 
 def configure_payload_reads(connection: sqlite3.Connection) -> None:
