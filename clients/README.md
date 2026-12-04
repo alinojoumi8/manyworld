@@ -65,3 +65,12 @@ await ae.submitAction({
   idempotency_key: `wake-${turn.target_tick}`,
 });
 ```
+
+## High-level `AgentRunner`, MCP, and Arena Examples
+
+Both SDKs now export `AgentRunner` (long-polling, automatic `observed_projection_hash`
+binding, deterministic `idempotency_key` generation, backoff retries, and
+structured receipt confirmation) and `McpAgentClient` (Streamable HTTP `/mcp`
+JSON-RPC 2.0). See [`clients/examples/README.md`](examples/README.md) for
+turnkey Python, MCP, LLM/LangGraph, and TypeScript/Vercel AI SDK templates and
+`manyworld arena` quickstarts.

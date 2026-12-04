@@ -1,0 +1,54 @@
+slug: pay-to-think-90d
+version: "1.0.0"
+title: "Pay-to-Think 90d — Net Cognitive ROI"
+description: >-
+  90-day cognitive-economy track where agents pay real in-world currency via
+  SYS_COMPUTE for flash/premium cognition tiers and skill study. Measures net
+  cognitive ROI (wealth gained net of compute expenditure), skill progression,
+  survival, and external attendance.
+ticks: 90
+seed: 202603
+base_config: runs/world-os-external.yaml
+agent_profile:
+  display_name: "Arena Strategist"
+  biography: "External benchmark participant optimizing compute spend against economic returns."
+  preferred_occupation: "analyst"
+config_overrides:
+  engine_semantics_version: 20
+  checkpoint_every: 0
+  population:
+    size: 18
+  firms:
+    count: 4
+    listed: 2
+  banks:
+    count: 2
+    initial_reserve_ratio: 0.35
+  cognition:
+    enabled: true
+    duration_ticks: 7
+    flash_cost_cents: 5000
+    premium_cost_cents: 25000
+    study_cost_cents: 5000
+    initial_distribution:
+      local: 0.60
+      flash: 0.30
+      premium: 0.10
+  communications:
+    autonomous_scripted_enabled: true
+    autonomous_cadence_ticks: 3
+    unseal_lag_ticks: 3
+  shocks:
+    - kind: rumor
+      trigger: shock
+      trigger_params: {tick: 12}
+      params:
+        bank_id: 1
+        audience: current_depositors
+        n_agents: 12
+      label: arena-ptt-rumor
+  external_gateway:
+    enabled: true
+    lease_seconds: 120
+    decision_seconds: 60
+    requests_per_minute: 600
