@@ -216,10 +216,11 @@ class EstateUnlistedSales(EstateAssetCustody):
                 or source["currency_code"] != bid["currency_code"] or target["currency_code"] != bid["currency_code"]
                 or lot["currency_code"] != bid["currency_code"] or transaction is None or transaction["kind"] != "estate_unlisted_sale"):
             raise EstateError("private share sale has the wrong funded wallets or payment")
-        expected = self.e.estate_cases._transfer_legs(source, target, bid["amount_cents"])
+        actual_legs = self.e.cash_estates._transaction_legs(transaction["id"], sale["tick"], bid["currency_code"])
         before = self.store.scalar("SELECT COALESCE(SUM(delta_cents),0) FROM ledger_entries WHERE account_id=? AND txn_id<?",
                                   (source["id"], transaction["id"]))
-        if (before < bid["amount_cents"] or self.e.cash_estates._transaction_legs(transaction["id"], sale["tick"], bid["currency_code"]) != expected
+        if (before < bid["amount_cents"]
+                or not self.e.ledger.transfer_matches_legs(actual_legs, source, target, bid["amount_cents"])
                 or not self.store.scalar("SELECT id FROM estate_receipts WHERE estate_id=? AND source_account_id=? AND origin_transaction_id=?",
                     (lot["estate_id"], target["id"], transaction["id"]))):
             raise EstateError("private share sale lacks its actual funded estate receipt")

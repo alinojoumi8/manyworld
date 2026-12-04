@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain
-from typing import Optional
+from typing import Any, Optional
 
 from .store import Store
 
@@ -643,15 +643,20 @@ class Ledger:
                              Leg(to_reserve, amount_cents, "reserve settlement")]
         return self.post(tick, kind, legs, memo=memo)
 
-    def _ensure_bank_clearing_payable(self, bank_id: int, currency_code: str) -> int:
+    def _bank_clearing_payable(self, bank_id: int, currency_code: str) -> Optional[int]:
         currency = str(currency_code or "USD").upper()
         row = self.store.query_one(
             "SELECT id FROM accounts WHERE owner_type='bank' AND owner_id=? "
             "AND kind='clearing_payable' AND currency_code=? ORDER BY id LIMIT 1",
             (int(bank_id), currency),
         )
-        if row is not None:
-            return int(row["id"])
+        return int(row["id"]) if row is not None else None
+
+    def _ensure_bank_clearing_payable(self, bank_id: int, currency_code: str) -> int:
+        currency = str(currency_code or "USD").upper()
+        existing = self._bank_clearing_payable(bank_id, currency)
+        if existing is not None:
+            return existing
         return self.create_account(
             "bank",
             int(bank_id),
@@ -660,6 +665,71 @@ class Ledger:
             label=f"bank:{int(bank_id)}:clearing_payable",
             currency_code=currency,
         )
+
+    def transfer_matches_legs(
+        self,
+        actual_legs: dict[int, int],
+        source: Any,
+        target: Any,
+        amount_cents: int,
+        *,
+        base_expected: Optional[dict[int, int]] = None,
+    ) -> bool:
+        """Verify that posted ledger legs match a Ledger.transfer settlement.
+
+        Always accepts standard reserve-only interbank legs. When
+        `enforce_non_negative_balances` is enabled, also accepts a split
+        between `from_reserve` (`0 <= avail < amount_cents`) and the source
+        bank's `clearing_payable` account (`overdraft = amount_cents - avail > 0`).
+        """
+        amount = int(amount_cents)
+        base = (
+            {int(k): int(v) for k, v in base_expected.items()}
+            if base_expected is not None
+            else {int(source["id"]): -amount, int(target["id"]): amount}
+        )
+        actual = {int(k): int(v) for k, v in actual_legs.items()}
+        cross_bank = (
+            bool(source["bank_id"])
+            and bool(target["bank_id"])
+            and int(source["bank_id"]) != int(target["bank_id"])
+            and source["kind"] in ("checking", "savings")
+            and target["kind"] in ("checking", "savings")
+        )
+        if not cross_bank:
+            return actual == {k: v for k, v in base.items() if v}
+
+        from_reserve = self._bank_reserve(int(source["bank_id"]))
+        to_reserve = self._bank_reserve(int(target["bank_id"]))
+        if not (from_reserve and to_reserve):
+            return actual == {k: v for k, v in base.items() if v}
+
+        reserve_only = dict(base)
+        reserve_only[from_reserve] = reserve_only.get(from_reserve, 0) - amount
+        reserve_only[to_reserve] = reserve_only.get(to_reserve, 0) + amount
+        if actual == {k: v for k, v in reserve_only.items() if v}:
+            return True
+
+        if not self.enforce_non_negative_balances:
+            return False
+
+        currency = str(source["currency_code"] or "USD").upper()
+        clearing_id = self._bank_clearing_payable(int(source["bank_id"]), currency)
+        if clearing_id is None:
+            return False
+
+        base_clearing = base.get(clearing_id, 0)
+        overdraft = base_clearing - actual.get(clearing_id, 0)
+        if not (0 < overdraft <= amount):
+            return False
+
+        avail = amount - overdraft
+        split_expected = dict(base)
+        if avail > 0:
+            split_expected[from_reserve] = split_expected.get(from_reserve, 0) - avail
+        split_expected[clearing_id] = base_clearing - overdraft
+        split_expected[to_reserve] = split_expected.get(to_reserve, 0) + amount
+        return actual == {k: v for k, v in split_expected.items() if v}
 
     def _bank_reserve(self, bank_id: int) -> Optional[int]:
         gen = int(getattr(self.store, "_rollback_generation", 0))

@@ -406,3 +406,38 @@ def test_utility_citizen_decision_handles_list_skills_none_traits_zero_cash_sell
     }
     ipo_dec = utility_citizen_decision(ipo_ctx)
     assert any(a["type"] == "place_ipo_bid" for a in ipo_dec["actions"])
+
+
+def test_utility_consumption_probe_reports_zero_affordable_when_budget_below_price():
+    """PR #150 Codex P2 regression: consumption_probe must report 0 affordable units when
+    discretionary_cash >= price but budget < price (matching the actual buy_goods guard)."""
+    ctx = {
+        "rng_seed": 42,
+        "periphery_policy_mode": "utility_v2",
+        "agent": {"id": 5, "age": 55, "dependents": 2, "risk_tolerance": 0.1, "health": "healthy"},
+        "banks": [{"id": 1, "status": "open", "confidence_signal": "strong"}],
+        "beliefs": {"trust:bank:1": 0.85, "sentiment": 0.1},
+        "heard": [],
+        "news": [],
+        "prices": [{"firm_id": 1, "product": "bread", "price": 1_000, "inventory": 20}],
+        "state": {"checking_balance": 5_000, "savings_balance": 0, "bank_id": 1, "employed": True, "shares": {}},
+    }
+    probe = {}
+    decision = utility_citizen_decision(ctx, consumption_probe=probe)
+    assert probe["reference_price_cents"] == 1_000
+    assert 0 < probe["budget_cents"] < 1_000
+    assert probe["affordable_units"] == 0
+    assert probe["affordability_limited_units"] == 8
+    assert not any(a["type"] == "buy_goods" for a in decision["actions"])
+
+    # When budget >= price, affordable_units matches floor(budget / price) capped at 8 and buys.
+    rich_ctx = {
+        **ctx,
+        "state": {"checking_balance": 20_000, "savings_balance": 0, "bank_id": 1, "employed": True, "shares": {}},
+    }
+    rich_probe = {}
+    rich_decision = utility_citizen_decision(rich_ctx, consumption_probe=rich_probe)
+    assert rich_probe["budget_cents"] >= 1_000
+    assert rich_probe["affordable_units"] == min(8, rich_probe["budget_cents"] // 1_000)
+    assert rich_probe["affordable_units"] >= 1
+    assert any(a["type"] == "buy_goods" for a in rich_decision["actions"])

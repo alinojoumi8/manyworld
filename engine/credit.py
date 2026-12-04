@@ -386,7 +386,7 @@ class Bank:
         if not bank or bank["status"] != "open":
             raise ValueError("liquidity support requires an open bank")
         amount = max(1, int(shortfall_cents))
-        reserves = self.reserves(bank_id)
+        net_reserves = self.reserves(bank_id) - self.clearing_overdraft_cents(bank_id)
         deposits = self.deposits(bank_id)
         loan_assets = self.outstanding_loans(bank_id)
         with self.store.savepoint(f"liquidity_request_{tick}_{bank_id}"):
@@ -394,10 +394,10 @@ class Bank:
                 tick, "liquidity_support_requested", {
                     "bank_id": int(bank_id),
                     "shortfall_cents": amount,
-                    "reserves_cents": reserves,
+                    "reserves_cents": net_reserves,
                     "deposits_cents": deposits,
                     "loan_assets_cents": loan_assets,
-                    "solvent": (reserves + loan_assets) >= deposits,
+                    "solvent": (net_reserves + loan_assets) >= deposits,
                     "source": str(source)[:40],
                 }, phase=phase, subject_type="bank", subject_id=int(bank_id),
                 importance=4.0)

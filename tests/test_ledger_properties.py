@@ -272,3 +272,214 @@ def test_kernel_v2_lolr_cross_bank_clearing_and_create_account_atomicity(tmp_pat
         assert int(store.scalar("SELECT COUNT(*) FROM accounts", default=0)) == count_after_setup
     finally:
         world.close()
+
+
+def test_kernel_v2_clearing_overdraft_estate_receipts_and_solvency_request(tmp_path):
+    """PR #150 Codex P1+P2 regressions: clearing_payable legs reconcile in estate/award validators
+    and clearing overdraft is subtracted from net_reserves in request_liquidity_support()."""
+    from pathlib import Path
+    from world.bootstrap import load_config
+    from world.loop import World
+
+    cfg = load_config(Path(__file__).resolve().parents[1] / "runs" / "base.yaml")
+    cfg["kernel_version"] = 2
+    cfg["engine_semantics_version"] = 20
+    cfg["packs"] = {"estates": True}
+    cfg["population"]["initial_agents"] = 16
+    cfg["population"]["initial_firms"] = 2
+    cfg["llm"]["provider"] = "scripted"
+    store = Store(str(tmp_path / "v2-estate-clearing.db"))
+    world = World(store, cfg)
+    try:
+        world.initialize()
+        eco = world.economy
+        banks = store.query("SELECT * FROM banks WHERE status='open' ORDER BY id")
+        assert len(banks) >= 2
+        b1_id, b2_id = int(banks[0]["id"]), int(banks[1]["id"])
+        b1_res_acct = int(banks[0]["reserve_account_id"])
+        b2_res_acct = int(banks[1]["reserve_account_id"])
+
+        # Pick living agents at bank 1 and bank 2 so cross-bank inheritance triggers clearing_payable.
+        b1_agents = store.query(
+            "SELECT a.id, acc.id AS acct_id FROM agents a "
+            "JOIN accounts acc ON acc.owner_type='agent' AND acc.owner_id=a.id "
+            "AND acc.kind='checking' AND acc.bank_id=? "
+            "WHERE a.alive=1 ORDER BY a.id",
+            (b1_id,),
+        )
+        b2_agents = store.query(
+            "SELECT a.id, acc.id AS acct_id FROM agents a "
+            "JOIN accounts acc ON acc.owner_type='agent' AND acc.owner_id=a.id "
+            "AND acc.kind='checking' AND acc.bank_id=? "
+            "WHERE a.alive=1 ORDER BY a.id",
+            (b2_id,),
+        )
+        assert len(b1_agents) >= 2 and len(b2_agents) >= 1
+        dec1_id, dec1_acct = int(b1_agents[0]["id"]), int(b1_agents[0]["acct_id"])
+        dec2_id, dec2_acct = int(b1_agents[1]["id"]), int(b1_agents[1]["acct_id"])
+        heir_id, heir_acct = int(b2_agents[0]["id"]), int(b2_agents[0]["acct_id"])
+
+        # Ensure dec1 and dec2 have enough cash (> 2_500) and drain b1 reserves down to 500
+        # so dec1's settlement splits (from_reserve=-500, clearing_payable=-overdraft) and
+        # dec2's settlement has avail=0 (100% clearing_payable).
+        cb_res = eco.central_bank_reserve_acct("USD")
+        assert cb_res is not None
+        for acct_id in (dec1_acct, dec2_acct):
+            bal = eco.ledger.balance(acct_id)
+            if bal < 2_500:
+                eco.ledger.transfer(1, cb_res, acct_id, 2_500 - bal, kind="mint", memo="test fund")
+        res_now = eco.bank.reserves(b1_id)
+        if res_now > 500:
+            eco.ledger.transfer(1, b1_res_acct, b2_res_acct, res_now - 500, kind="interbank_loan", memo="drain")
+        assert eco.bank.reserves(b1_id) == 500
+
+        # 1) Semantics 20 EstateCases.open cross-bank partial reserve + clearing_payable split.
+        dec1_cash = eco.ledger.balance(dec1_acct)
+        assert dec1_cash >= 2_500
+        store.insert(
+            "parent_child_relations",
+            parent_agent_id=dec1_id,
+            child_agent_id=heir_id,
+            formed_tick=0,
+            provenance="scheduled_birth",
+        )
+        eco.estate_cases.open(1, dec1_id)
+        assert eco.bank.reserves(b1_id) == 0
+        assert eco.bank.clearing_overdraft_cents(b1_id) >= dec1_cash - 500
+        eco.estate_cases.check_invariants()
+
+        # 2) Semantics 20 EstateCases.open cross-bank 100% clearing_payable split (avail == 0).
+        store.insert(
+            "parent_child_relations",
+            parent_agent_id=dec2_id,
+            child_agent_id=heir_id,
+            formed_tick=0,
+            provenance="scheduled_birth",
+        )
+        eco.estate_cases.open(1, dec2_id)
+        eco.estate_cases.check_invariants()
+
+        # 2b) Semantics 19 CashEstates.settle cross-bank partial reserve + clearing_payable split.
+        cfg19 = load_config(Path(__file__).resolve().parents[1] / "runs" / "base.yaml")
+        cfg19["kernel_version"] = 2
+        cfg19["engine_semantics_version"] = 19
+        cfg19["packs"] = {"estates": True}
+        cfg19["population"]["initial_agents"] = 12
+        cfg19["population"]["initial_firms"] = 2
+        cfg19["llm"]["provider"] = "scripted"
+        store19 = Store(str(tmp_path / "v2-s19-estate-clearing.db"))
+        world19 = World(store19, cfg19)
+        try:
+            world19.initialize()
+            eco19 = world19.economy
+            banks19 = store19.query("SELECT * FROM banks WHERE status='open' ORDER BY id")
+            s19_b1, s19_b2 = int(banks19[0]["id"]), int(banks19[1]["id"])
+            s19_a1 = store19.query_one(
+                "SELECT a.id, acc.id AS acct_id FROM agents a "
+                "JOIN accounts acc ON acc.owner_type='agent' AND acc.owner_id=a.id "
+                "AND acc.kind='checking' AND acc.bank_id=? WHERE a.alive=1 ORDER BY a.id LIMIT 1",
+                (s19_b1,),
+            )
+            s19_a2 = store19.query_one(
+                "SELECT a.id FROM agents a "
+                "JOIN accounts acc ON acc.owner_type='agent' AND acc.owner_id=a.id "
+                "AND acc.kind='checking' AND acc.bank_id=? WHERE a.alive=1 ORDER BY a.id LIMIT 1",
+                (s19_b2,),
+            )
+            assert s19_a1 is not None and s19_a2 is not None
+            cb19 = eco19.central_bank_reserve_acct("USD")
+            assert cb19 is not None
+            bal19 = eco19.ledger.balance(int(s19_a1["acct_id"]))
+            if bal19 < 2_500:
+                eco19.ledger.transfer(1, cb19, int(s19_a1["acct_id"]), 2_500 - bal19, kind="mint")
+            r19 = eco19.bank.reserves(s19_b1)
+            if r19 > 500:
+                eco19.ledger.transfer(
+                    1,
+                    int(banks19[0]["reserve_account_id"]),
+                    int(banks19[1]["reserve_account_id"]),
+                    r19 - 500,
+                    kind="interbank_loan",
+                )
+            eco19.cash_estates.settle(1, int(s19_a1["id"]), heir_id=int(s19_a2["id"]))
+            assert eco19.bank.clearing_overdraft_cents(s19_b1) > 0
+            eco19.cash_estates.check_invariants()
+        finally:
+            world19.close()
+
+        # 3) Direct transfer_matches_legs negative checks: legacy ledger & tampered splits must fail.
+        src_row = store.query_one("SELECT * FROM accounts WHERE id=?", (dec1_acct,))
+        dst_row = store.query_one("SELECT * FROM accounts WHERE id=?", (heir_acct,))
+        clearing_id = eco.ledger._bank_clearing_payable(b1_id, "USD")
+        assert clearing_id is not None
+        valid_split = {
+            dec1_acct: -2_500,
+            heir_acct: 2_500,
+            b1_res_acct: -500,
+            clearing_id: -2_000,
+            b2_res_acct: 2_500,
+        }
+        assert eco.ledger.transfer_matches_legs(valid_split, src_row, dst_row, 2_500) is True
+        # Legacy ledger (enforce_non_negative_balances=False) must still reject split legs.
+        legacy_ledger = Ledger(store, enforce_non_negative_balances=False)
+        assert legacy_ledger.transfer_matches_legs(valid_split, src_row, dst_row, 2_500) is False
+        # Tampered overdraft (mismatching avail + overdraft != amount) must be rejected.
+        tampered_split = dict(valid_split)
+        tampered_split[clearing_id] = -1_900
+        tampered_split[b1_res_acct] = -500
+        assert eco.ledger.transfer_matches_legs(tampered_split, src_row, dst_row, 2_500) is False
+        # Extra unrelated account leg must be rejected.
+        extra_leg_split = dict(valid_split)
+        extra_leg_split[cb_res] = 1
+        assert eco.ledger.transfer_matches_legs(extra_leg_split, src_row, dst_row, 2_500) is False
+
+        # 4) P2: request_liquidity_support must subtract clearing_overdraft_cents from reserves_cents
+        # when computing persisted net_reserves and solvency.
+        overdraft = eco.bank.clearing_overdraft_cents(b1_id)
+        assert overdraft > 0
+        deposits = eco.bank.deposits(b1_id)
+        loans = eco.bank.outstanding_loans(b1_id)
+        # Ensure (0 + loan_assets) >= deposits while (0 - overdraft + loan_assets) < deposits.
+        target_loans = deposits + (overdraft // 2)
+        if loans < target_loans:
+            store.insert(
+                "loans",
+                bank_id=b1_id,
+                borrower_type="agent",
+                borrower_id=heir_id,
+                principal_cents=target_loans - loans,
+                outstanding_cents=target_loans - loans,
+                rate_bps=500,
+                term_ticks=30,
+                origin_tick=1,
+                payment_cents=1_000,
+                payment_interval_ticks=30,
+                next_due_tick=31,
+                missed_payments=0,
+                collateral_json="{}",
+                purpose="test",
+                status="active",
+            )
+        elif loans > target_loans:
+            # Top up a deposit at b1 so deposits sits cleanly between net_reserves+loans and reserves+loans.
+            need_dep = (loans - deposits) + (overdraft // 2)
+            eco.ledger.transfer(1, cb_res, eco.ledger.create_account("agent", 9999, "checking", bank_id=b1_id), need_dep, kind="mint")
+        raw_reserves = eco.bank.reserves(b1_id)
+        deposits = eco.bank.deposits(b1_id)
+        loans = eco.bank.outstanding_loans(b1_id)
+        assert raw_reserves == 0
+        assert (raw_reserves + loans) >= deposits
+        assert (raw_reserves - overdraft + loans) < deposits
+
+        req_id = eco.bank.request_liquidity_support(
+            1, b1_id, overdraft, phase="NIGHT_CLOSE", source="test_clearing_solvency"
+        )
+        req = eco.bank.pending_liquidity_request(req_id)
+        assert req is not None
+        assert req["reserves_cents"] == -overdraft
+        assert req["solvent"] is False
+
+        ok, diag = eco.ledger.reconcile()
+        assert ok, diag
+    finally:
+        world.close()

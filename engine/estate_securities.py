@@ -278,8 +278,8 @@ class EstateSecurities(EstateAssetCustody):
             target = self.store.query_one("SELECT * FROM accounts WHERE id=?", (auth["account_id"],))
             if source is None or source["owner_type"] != "agent" or source["owner_id"] != trade["buyer_id"]:
                 raise EstateError("estate sale has the wrong buyer account")
-            expected_legs = self.e.estate_cases._transfer_legs(source, target, trade["qty"] * trade["price_cents"])
-            if self.e.cash_estates._transaction_legs(sale["transaction_id"], trade["tick"], target["currency_code"]) != expected_legs:
+            actual_legs = self.e.cash_estates._transaction_legs(sale["transaction_id"], trade["tick"], target["currency_code"])
+            if not self.e.ledger.transfer_matches_legs(actual_legs, source, target, trade["qty"] * trade["price_cents"]):
                 raise EstateError("estate sale and funded cash disagree")
             if not self.store.scalar("SELECT id FROM estate_receipts WHERE estate_id=? AND source_account_id=? "
                                     "AND origin_transaction_id=?", (auth["estate_id"], auth["account_id"], sale["transaction_id"])):

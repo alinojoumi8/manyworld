@@ -488,8 +488,8 @@ def utility_citizen_decision(
         budget = int(discretionary_cash * params.consumption_propensity)
         if consumption_probe is not None:
             affordable = (
-                max(1, min(8, budget // max(1, firm["price"])))
-                if firm and discretionary_cash >= firm["price"] else 0
+                min(8, budget // max(1, firm["price"]))
+                if firm and discretionary_cash >= firm["price"] and budget >= firm["price"] else 0
             )
             consumption_probe.update(
                 eligibility="eligible", desired_units=8, affordable_units=affordable,

@@ -503,8 +503,8 @@ class EstateCases:
                         valid = (target["owner_type"] == "agent" and target["owner_id"] == beneficiary["agent_id"] and target["kind"] in self.CASH_KINDS)
                     if not valid:
                         raise EstateError("estate distribution has the wrong beneficial wallet")
-                expected = self._transfer_legs(account, target, payment["amount_cents"])
-                if self.e.cash_estates._transaction_legs(payment["transaction_id"], receipt["tick"], receipt["currency_code"]) != expected:
+                legs = self.e.cash_estates._transaction_legs(payment["transaction_id"], receipt["tick"], receipt["currency_code"])
+                if not self.ledger.transfer_matches_legs(legs, account, target, payment["amount_cents"]):
                     raise EstateError("estate cash payment and ledger disagree")
         for claim in self.store.query("SELECT * FROM estate_claims ORDER BY id"):
             paid = self._paid(claim["id"])
@@ -652,8 +652,8 @@ class EstateCases:
                     or target["id"] == source["id"] or transaction is None
                     or transaction["kind"] != "estate_cash_deficit_offset"):
                 raise EstateError("estate cash deficit offset has the wrong wallet or transaction")
-            expected = self._transfer_legs(source, target, offset["amount_cents"])
-            if self.e.cash_estates._transaction_legs(offset["transaction_id"], receipt["tick"], receipt["currency_code"]) != expected:
+            legs = self.e.cash_estates._transaction_legs(offset["transaction_id"], receipt["tick"], receipt["currency_code"])
+            if not self.ledger.transfer_matches_legs(legs, source, target, offset["amount_cents"]):
                 raise EstateError("estate cash deficit offset and ledger disagree")
 
     def _check_waterfall(self, receipt, payments, already_paid, remaining):
