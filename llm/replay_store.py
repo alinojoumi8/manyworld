@@ -144,10 +144,15 @@ def localize_replay_event_references(
 
 
 _PROMPT_EVENT_FIELD_RE = re.compile(
-    r'("(?:request_event_id|event_id|source_event_id|trigger_event_id)"\s*:\s*)(\d+)'
+    r'("(?:authority_event_id|effect_event_id|request_event_id|event_id|'
+    r'created_event_id|publication_event_id|root_event_id|source_event_id|'
+    r'trigger_event_id|outcome_event_id)"\s*:\s*)(\d+)'
 )
 _PROMPT_EVIDENCE_LIST_RE = re.compile(
     r'("evidence_event_ids"\s*:\s*\[)([^\]]*)(\])'
+)
+_PROMPT_EVENT_OBJ_ID_RE = re.compile(
+    r'(\{"id"\s*:\s*)(\d+)(\s*,\s*"tick"\s*:\s*\d+\s*,\s*"kind"\s*:)'
 )
 _PROMPT_EVENT_HASH_RE = re.compile(r'(\bevent\s*#)(\d+)')
 
@@ -157,12 +162,16 @@ def _localize_prompt_event_ids(text: str, resolver: Callable[[int], int]) -> str
     def _replace_scalar(match: re.Match[str]) -> str:
         return f"{match.group(1)}{resolver(int(match.group(2)))}"
 
+    def _replace_obj_id(match: re.Match[str]) -> str:
+        return f"{match.group(1)}{resolver(int(match.group(2)))}{match.group(3)}"
+
     def _replace_list(match: re.Match[str]) -> str:
         body = re.sub(r"\d+", lambda m: str(resolver(int(m.group(0)))), match.group(2))
         return f"{match.group(1)}{body}{match.group(3)}"
 
     localized = _PROMPT_EVENT_FIELD_RE.sub(_replace_scalar, text)
     localized = _PROMPT_EVIDENCE_LIST_RE.sub(_replace_list, localized)
+    localized = _PROMPT_EVENT_OBJ_ID_RE.sub(_replace_obj_id, localized)
     localized = _PROMPT_EVENT_HASH_RE.sub(_replace_scalar, localized)
     return localized
 
@@ -222,6 +231,14 @@ def _exact_localized_recorded_row(
             continue
         if localized_user == req.user:
             return candidate
+        if (
+            len(src_user) == 3000
+            and len(req.user) == 3000
+            and len(localized_user) != 3000
+        ):
+            common = min(len(localized_user), len(req.user))
+            if common >= 2980 and localized_user[:common] == req.user[:common]:
+                return candidate
     return None
 
 
