@@ -98,7 +98,11 @@ class WorldState:
         self._mem_demoted_count: int = -1
         self._mem_total_count: int = -1
         self._mem_sum_id: int = -1
+        self._mem_demoted_sum_id: int = -1
+        self._mem_imp_sum: float = -1.0
+        self._mem_content_sig: int = -1
         self._mem_rollback_gen: int = -1
+        self._mem_write_gen: int = -1
 
     def invalidate(self) -> None:
         """Mark the snapshot stale and drop derived caches."""
@@ -635,9 +639,11 @@ class WorldState:
                     "CAST(json_extract(e.payload_json,'$.agent_id') AS INTEGER) AS aid "
                     "FROM events e "
                     "WHERE e.kind='wage_missed' "
-                    "AND NOT EXISTS (SELECT 1 FROM legal_matters m "
-                    "WHERE CAST(json_extract(m.metadata_json,'$.source_event_id') AS INTEGER)=e.id) "
-                    "ORDER BY e.id"
+                    "AND e.id NOT IN ("
+                    "SELECT CAST(json_extract(m.metadata_json,'$.source_event_id') AS INTEGER) "
+                    "FROM legal_matters m "
+                    "WHERE json_extract(m.metadata_json,'$.source_event_id') IS NOT NULL"
+                    ") ORDER BY e.id"
                 ):
                     aid = r["aid"]
                     if aid is not None:
@@ -658,17 +664,28 @@ class WorldState:
             return
         aid = int(agent_id)
         bucket = self._mem_store_by_agent.get(aid)
-        if bucket is not None:
-            # If the agent's window was truncated at 200 items, removing demoted rows
-            # could expose older items beyond 200 — force clean resync in that rare case.
-            if len(bucket) >= 200:
-                self._mem_demoted_count = -1
-                return
-            self._mem_store_by_agent[aid] = [
-                item for item in bucket
-                if not (item[2] == "summary" and start_tick <= item[1] <= end_tick)
-            ]
+        if bucket is None or len(bucket) >= 200:
+            # If the agent's window was truncated at 200 items (or absent),
+            # removing demoted rows could expose older items beyond 200.
+            self._mem_demoted_count = -1
+            return
+        kept = []
+        removed_count = 0
+        removed_id_sum = 0
+        for item in bucket:
+            if item[2] == "summary" and start_tick <= item[1] <= end_tick:
+                removed_count += 1
+                removed_id_sum += int(item[0])
+            else:
+                kept.append(item)
+        if removed_count != int(demoted_rows):
+            # SQL demoted a different number of rows than our in-memory window;
+            # force a clean full resync on next hydrate.
+            self._mem_demoted_count = -1
+            return
+        self._mem_store_by_agent[aid] = kept
         self._mem_demoted_count += int(demoted_rows)
+        self._mem_demoted_sum_id += removed_id_sum
 
     def _parse_entities_cached(self, raw_ents: Any) -> frozenset[str]:
         if not raw_ents or raw_ents == "[]":
@@ -685,19 +702,35 @@ class WorldState:
         """Keep per-agent top-200 non-demoted memories synced incrementally by id."""
         stats = s.query_tuples(
             "SELECT COALESCE(MAX(id), 0), COUNT(*), COALESCE(SUM(demoted), 0), "
-            "COALESCE(SUM(id), 0) FROM memories"
+            "COALESCE(SUM(id), 0), "
+            "COALESCE(SUM(CASE WHEN demoted=1 THEN id ELSE 0 END), 0), "
+            "COALESCE(SUM(importance), 0.0), "
+            "COALESCE(SUM(LENGTH(text) + LENGTH(COALESCE(entities_json,'')) + LENGTH(kind) + tick), 0) "
+            "FROM memories"
         )[0]
-        max_id, total_count, demoted_count, sum_id = (
-            int(stats[0]), int(stats[1]), int(stats[2]), int(stats[3])
+        max_id, total_count, demoted_count, sum_id, demoted_sum_id, imp_sum, content_sig = (
+            int(stats[0]), int(stats[1]), int(stats[2]), int(stats[3]),
+            int(stats[4]), float(stats[5]), int(stats[6]),
         )
         rb_gen = int(getattr(s, "_rollback_generation", 0))
+        write_gen = int(getattr(s, "_memories_write_gen", 0))
         need_full = (
             self._mem_demoted_count != demoted_count
+            or self._mem_demoted_sum_id != demoted_sum_id
             or total_count < self._mem_total_count
             or max_id < self._mem_max_id
             or self._mem_total_count < 0
             or rb_gen != self._mem_rollback_gen
-            or (max_id == self._mem_max_id and (total_count != self._mem_total_count or sum_id != self._mem_sum_id))
+            or write_gen != self._mem_write_gen
+            or (
+                max_id == self._mem_max_id
+                and (
+                    total_count != self._mem_total_count
+                    or sum_id != self._mem_sum_id
+                    or abs(imp_sum - self._mem_imp_sum) > 1e-9
+                    or content_sig != self._mem_content_sig
+                )
+            )
         )
         if need_full:
             by_agent: dict[int, list[tuple[int, int, str, str, float, frozenset[str]]]] = defaultdict(list)
@@ -717,7 +750,11 @@ class WorldState:
             self._mem_total_count = total_count
             self._mem_demoted_count = demoted_count
             self._mem_sum_id = sum_id
+            self._mem_demoted_sum_id = demoted_sum_id
+            self._mem_imp_sum = imp_sum
+            self._mem_content_sig = content_sig
             self._mem_rollback_gen = rb_gen
+            self._mem_write_gen = write_gen
             return
 
         if max_id == self._mem_max_id:
@@ -728,12 +765,22 @@ class WorldState:
             "FROM memories WHERE id > ? ORDER BY tick DESC, id ASC",
             (self._mem_max_id,),
         )
-        added_sum_id = sum(int(row[0]) for row in added_rows)
+        added_sum_id = 0
+        added_imp_sum = 0.0
+        added_content_sig = 0
+        for mid, _aid, m_tick, m_kind, m_text, m_imp, raw_ents, _m_dem in added_rows:
+            added_sum_id += int(mid)
+            added_imp_sum += float(m_imp)
+            added_content_sig += (
+                len(str(m_text)) + len(str(raw_ents or "")) + len(str(m_kind)) + int(m_tick)
+            )
         if (
             self._mem_total_count + len(added_rows) != total_count
             or self._mem_sum_id + added_sum_id != sum_id
+            or abs((self._mem_imp_sum + added_imp_sum) - imp_sum) > 1e-6
+            or self._mem_content_sig + added_content_sig != content_sig
         ):
-            # Older rows were deleted/swapped alongside inserts; resync cleanly.
+            # Older rows were modified/deleted alongside inserts; resync cleanly.
             self._mem_total_count = -1
             self._sync_memory_store(s)
             return
@@ -761,7 +808,11 @@ class WorldState:
         self._mem_total_count = total_count
         self._mem_demoted_count = demoted_count
         self._mem_sum_id = sum_id
+        self._mem_demoted_sum_id = demoted_sum_id
+        self._mem_imp_sum = imp_sum
+        self._mem_content_sig = content_sig
         self._mem_rollback_gen = rb_gen
+        self._mem_write_gen = write_gen
 
     # ── O(1) read helpers ────────────────────────────────────────────────────
 

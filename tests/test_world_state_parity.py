@@ -576,6 +576,50 @@ def test_firms_batch_cache_ledger_self_transfer_and_belief_cache_safety(tmp_path
         assert world._can_batch_inference_phase_writes() is True
         RunController(world)
         assert world._can_batch_inference_phase_writes() is False
+
+        # 6. firm_batch_cache invalidates on bankrupt_firm and savepoint rollback.
+        store.execute("UPDATE firms SET inventory=10 WHERE id=?", (firm_id,))
+        store.commit()
+        with world.economy.firms.firm_batch_cache():
+            with pytest.raises(RuntimeError):
+                with store.savepoint("buy_rb"):
+                    r_ok = world.economy.firms.buy_goods(1, agent_id, firm_id, 2)
+                    assert r_ok["ok"]
+                    raise RuntimeError("abort purchase")
+            # Inventory after rolled-back buy must still be 10, not 8.
+            r_after_rb = world.economy.firms.buy_goods(1, agent_id, firm_id, 10)
+            assert r_after_rb["ok"] and r_after_rb["qty"] == 10
+            # Re-stock and bankrupt inside firm_batch_cache; subsequent buy must fail.
+            store.execute("UPDATE firms SET inventory=5 WHERE id=?", (firm_id,))
+            world.economy.firms.bankrupt_firm(1, firm_id, reason="test")
+            r_bankrupt = world.economy.firms.buy_goods(1, agent_id, firm_id, 1)
+            assert r_bankrupt == {"ok": False, "reason": "firm unavailable"}
+
+        # 7. WorldState._sync_memory_store catches in-place UPDATE memories.importance.
+        ws = world.economy.world_state
+        assert ws is not None
+        mid = world.runtime.mem.observe(agent_id, 1, "Initial observation.", importance=1.0)
+        ws.hydrate(1, cohort_ids=[agent_id], include_memories=True)
+        imp_before = [m[4] for m in ws.recent_memories_by_agent[agent_id] if m[0] == mid]
+        assert imp_before == [1.0]
+        # Direct SQL UPDATE bypasses insert/delete counts; next hydrate must reflect 7.5.
+        store.conn.execute("UPDATE memories SET importance=7.5 WHERE id=?", (mid,))
+        ws.invalidate()
+        ws.hydrate(2, cohort_ids=[agent_id], include_memories=True)
+        imp_after = [m[4] for m in ws.recent_memories_by_agent[agent_id] if m[0] == mid]
+        assert imp_after == [7.5]
+
+        # 8. numeric_claims handles >4300-digit integers cleanly without ValueError
+        #    and matches Decimal.normalize() precision semantics.
+        from agents.numeric_grounding import numeric_claims
+        huge_digits = "9" * 4500
+        claims = numeric_claims(f"Observed {huge_digits} units.")
+        assert claims == {"1" + "0" * 4500}
+
+        # 9. Benchmark _percentile uses nearest-rank ceiling indexing.
+        from scripts.benchmark_world_state import _percentile
+        assert _percentile(list(range(20)), 0.95) == 18.0
+        assert _percentile(list(range(30)), 0.95) == 28.0
     finally:
         world.close()
         store.close()

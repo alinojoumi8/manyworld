@@ -13,7 +13,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
+import gc
 import json
+import math
 from pathlib import Path
 import statistics
 import sys
@@ -67,7 +69,7 @@ def build_benchmark_config(
 def _percentile(sorted_values: list[float], pct: float) -> float:
     if not sorted_values:
         return 0.0
-    idx = max(0, min(len(sorted_values) - 1, int(pct * len(sorted_values)) - 1))
+    idx = max(0, min(len(sorted_values) - 1, math.ceil(pct * len(sorted_values)) - 1))
     return float(sorted_values[idx])
 
 
@@ -87,6 +89,7 @@ async def run_benchmark(
         )
         watchdog.start()
         await asyncio.sleep(0.06)
+        gc.collect()
         tick_ms: list[float] = []
         try:
             for _ in range(int(ticks)):

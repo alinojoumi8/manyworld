@@ -753,28 +753,38 @@ class Conversations:
                     skip_minors,
                 )
                 if self._base_pool_sig != full_sig:
-                    # Execute the exact canonical JOIN once per population/tie
-                    # snapshot so SQLite row scan order matches recorded runs.
-                    minors = (
-                        {int(aid) for (aid,) in self.store.query_tuples("SELECT id FROM agents WHERE age<18")}
-                        if skip_minors else set()
+                    # Match the exact canonical JOIN scan order (agent_a ASC,
+                    # social_ties.id ASC via ix_agents_alive + ix_ties_a) while
+                    # avoiding the slow 3-way SQLite nested-loop join.
+                    alive_retired: dict[int, bool] = {}
+                    minors: set[int] = set()
+                    for aid, a_ret, a_age in self.store.query_tuples(
+                        "SELECT id, retired, age FROM agents WHERE alive=1"
+                    ):
+                        aid_i = int(aid)
+                        alive_retired[aid_i] = bool(a_ret)
+                        if skip_minors and a_age is not None and int(a_age) < 18:
+                            minors.add(aid_i)
+                    raw_ties = self.store.query_tuples(
+                        "SELECT agent_a, id, agent_b, weight FROM social_ties"
                     )
+                    raw_ties.sort()
                     base_pool: list[tuple[float, int, int]] = []
                     base_raw: list[tuple[float, bool]] = []
                     adj: dict[int, list[int]] = {}
-                    for a_id, b_id, w_raw, a_ret, b_ret in self.store.query_tuples(
-                        "SELECT t.agent_a, t.agent_b, t.weight, "
-                        "x.retired AS a_retired, y.retired AS b_retired "
-                        "FROM social_ties t "
-                        "JOIN agents x ON x.id=t.agent_a JOIN agents y ON y.id=t.agent_b "
-                        "WHERE x.alive=1 AND y.alive=1"
-                    ):
+                    for a_id, _tid, b_id, w_raw in raw_ties:
                         a_int = int(a_id)
                         b_int = int(b_id)
+                        a_ret_b = alive_retired.get(a_int)
+                        if a_ret_b is None:
+                            continue
+                        b_ret_b = alive_retired.get(b_int)
+                        if b_ret_b is None:
+                            continue
                         if skip_minors and (a_int in minors or b_int in minors):
                             continue
                         w = float(w_raw)
-                        has_retiree = retiree_mult != 1.0 and (bool(a_ret) or bool(b_ret))
+                        has_retiree = retiree_mult != 1.0 and (a_ret_b or b_ret_b)
                         bw = w * retiree_mult if has_retiree else w
                         idx = len(base_pool)
                         base_pool.append((bw, a_int, b_int))

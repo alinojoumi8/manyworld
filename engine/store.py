@@ -179,6 +179,8 @@ class Store:
         self._event_phase_override: Optional[str] = None
         self._savepoint_depth = 0
         self._rollback_generation = 0
+        self._memories_write_gen = 0
+        self._firms_write_gen = 0
         self._lock = threading.RLock()
         self._insert_sql_cache: dict[tuple[str, tuple[str, ...]], str] = {}
         self._update_sql_cache: dict[tuple[str, tuple[str, ...]], str] = {}
@@ -252,6 +254,9 @@ class Store:
         store._closed = False
         store._event_phase_override = None
         store._savepoint_depth = 0
+        store._rollback_generation = 0
+        store._memories_write_gen = 0
+        store._firms_write_gen = 0
         store._lock = threading.RLock()
         store._insert_sql_cache = {}
         store._update_sql_cache = {}
@@ -271,14 +276,32 @@ class Store:
         with self._op_lock():
             yield
 
+    def _note_sql_write(self, sql: str) -> None:
+        stripped = sql.lstrip()
+        if not stripped:
+            return
+        ch = stripped[0]
+        if ch not in ("U", "u", "D", "d"):
+            return
+        low = stripped.lower()
+        if "firms" in low and (low.startswith("update ") or low.startswith("delete ")):
+            self._firms_write_gen = getattr(self, "_firms_write_gen", 0) + 1
+        elif "memories" in low and (low.startswith("update ") or low.startswith("delete ")):
+            if "last_accessed_tick" not in low and "set demoted=1" not in low:
+                self._memories_write_gen = getattr(self, "_memories_write_gen", 0) + 1
+
     # ── raw helpers ──────────────────────────────────────────────────────────
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
         with self._op_lock():
-            return self.conn.execute(sql, tuple(params))
+            cur = self.conn.execute(sql, tuple(params))
+            self._note_sql_write(sql)
+            return cur
 
     def executemany(self, sql: str, seq: Iterable[Iterable[Any]]) -> sqlite3.Cursor:
         with self._op_lock():
-            return self.conn.executemany(sql, [tuple(p) for p in seq])
+            cur = self.conn.executemany(sql, [tuple(p) for p in seq])
+            self._note_sql_write(sql)
+            return cur
 
     def query(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
         with self._op_lock():
@@ -344,6 +367,10 @@ class Store:
         params = (*cols.values(), id_val)
         with self._op_lock():
             self.conn.execute(sql, params)
+            if table == "firms":
+                self._firms_write_gen = getattr(self, "_firms_write_gen", 0) + 1
+            elif table == "memories" and (len(cols) != 1 or "last_accessed_tick" not in cols):
+                self._memories_write_gen = getattr(self, "_memories_write_gen", 0) + 1
 
     def commit(self) -> None:
         with self._op_lock():

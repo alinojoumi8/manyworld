@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 import shutil
 import time
@@ -889,8 +890,16 @@ class World:
                        "governor": self.gateway.governor.status()}
             self._record_runtime_tick(tick, summary)
             if tick_commit_batch is not None:
+                wal_path = f"{self.store.path}-wal"
                 try:
-                    await self._run_writer(_flush_tick_commit_batch)
+                    wal_near_checkpoint = os.path.getsize(wal_path) >= 64_000_000
+                except OSError:
+                    wal_near_checkpoint = False
+                try:
+                    await self._run_writer(
+                        _flush_tick_commit_batch,
+                        force_offload=wal_near_checkpoint,
+                    )
                 except _CancelledAfterWriterCompleted:
                     raise asyncio.CancelledError() from None
             if self.checkpoint_every and tick % self.checkpoint_every == 0:

@@ -188,7 +188,7 @@ class Firms:
             "SELECT f.id, f.founder_agent_id, f.product_json, f.account_id, "
             "f.inventory, f.currency_code, COALESCE(a.balance_cents, 0) "
             "FROM firms f LEFT JOIN accounts a ON a.id=f.account_id "
-            "WHERE f.status IN ('private','listed')"
+            "WHERE f.status IN ('private','listed') ORDER BY f.id"
         )
         if not firms:
             return
@@ -256,6 +256,7 @@ class Firms:
             "UPDATE firms SET inventory=? WHERE id=?",
             inv_updates,
         )
+        self._invalidate_firm_cache()
         from datetime import datetime, timezone
         now = datetime.now(timezone.utc).isoformat()
         override = getattr(self.store, "_event_phase_override", None)
@@ -299,6 +300,7 @@ class Firms:
             Leg(commodity_acct, produced * unit_cost, "commodity purchase"),
         ], memo=f"firm {firm_id} produce {produced}")
         self.store.update("firms", firm_id, inventory=int(firm["inventory"]) + produced)
+        self._invalidate_firm_cache(firm_id)
         self.store.log_event(tick, "production", {
             "firm_id": firm_id, "units": produced, "unit_cost_cents": unit_cost}, phase="NIGHT_CLOSE")
 
@@ -316,11 +318,17 @@ class Firms:
                     {**DEFAULT_PRODUCT, **(load_json(fdict["product_json"], {}) or {})},
                 )
             prev = getattr(self, "_firm_batch_cache", None)
+            prev_gen = getattr(self, "_firm_batch_cache_gen", None)
             self._firm_batch_cache = cache
+            self._firm_batch_cache_gen = (
+                int(getattr(self.store, "_rollback_generation", 0)),
+                int(getattr(self.store, "_firms_write_gen", 0)),
+            )
             try:
                 yield
             finally:
                 self._firm_batch_cache = prev
+                self._firm_batch_cache_gen = prev_gen
 
         return _ctx()
 
@@ -336,6 +344,14 @@ class Firms:
     # ── goods purchase (settles instantly) ───────────────────────────────────
     def buy_goods(self, tick: int, buyer_agent_id: int, firm_id: int, qty: int) -> dict:
         cache = getattr(self, "_firm_batch_cache", None)
+        if cache is not None:
+            cur_gen = (
+                int(getattr(self.store, "_rollback_generation", 0)),
+                int(getattr(self.store, "_firms_write_gen", 0)),
+            )
+            if getattr(self, "_firm_batch_cache_gen", None) != cur_gen:
+                cache.clear()
+                self._firm_batch_cache_gen = cur_gen
         cached_entry = cache.get(int(firm_id)) if cache is not None else None
         if cached_entry is not None:
             firm, prod = cached_entry
@@ -377,6 +393,10 @@ class Firms:
         self.store.update("firms", firm_id, inventory=new_stock)
         if cache is not None and int(firm_id) in cache:
             cache[int(firm_id)][0]["inventory"] = new_stock
+            self._firm_batch_cache_gen = (
+                int(getattr(self.store, "_rollback_generation", 0)),
+                int(getattr(self.store, "_firms_write_gen", 0)),
+            )
         self.store.log_event(tick, "goods_sale", {
             "firm_id": firm_id, "buyer_id": buyer_agent_id, "qty": qty,
             "unit_price_cents": price, "total_cents": total}, phase="MARKET")
@@ -388,7 +408,8 @@ class Firms:
             return self.earned_wages.process_due(tick)
         due = self.store.query_tuples(
             "SELECT id, firm_id, agent_id, wage_cents, pay_interval_ticks "
-            "FROM employments WHERE status='active' AND next_pay_tick <= ?",
+            "FROM employments WHERE status='active' AND next_pay_tick <= ? "
+            "ORDER BY id",
             (tick,),
         )
         if not due:
@@ -561,6 +582,7 @@ class Firms:
             (firm_id,))
         self.store.update("firms", firm_id, status="bankrupt", bankrupt_tick=tick,
                           shares_outstanding=0)
+        self._invalidate_firm_cache(firm_id)
         if self.engine_semantics_version >= 18:
             # After senior bank recovery, remaining cash can satisfy wages.
             if self.engine_semantics_version >= 20:
@@ -589,6 +611,7 @@ class Firms:
         if not firm or firm["status"] != "private":
             return
         self.store.update("firms", firm_id, status="listed", listed_tick=tick)
+        self._invalidate_firm_cache(firm_id)
         if legacy_reference_price:
             if ipo_price_cents is None or int(ipo_price_cents) <= 0:
                 raise ValueError("legacy listing requires a positive reference price")
@@ -809,6 +832,7 @@ class Firms:
         self.store.update(
             "firms", firm_id, status="listed", listed_tick=tick,
             shares_outstanding=int(offering["shares_outstanding"]) + sold)
+        self._invalidate_firm_cache(firm_id)
         self.store.update(
             "ipo_offerings", offering_id, status="listed", closed_tick=tick,
             clearing_price_cents=clearing, shares_sold=sold, proceeds_cents=proceeds)

@@ -32,7 +32,7 @@ def _canonical_number(match: re.Match[str]) -> str:
     raw = match.group("number")
     if "," in raw:
         raw = raw.replace(",", "")
-    if raw.isdigit():
+    if len(raw) <= 28 and raw.isdigit():
         int_val = int(raw)
         canonical = str(int_val)
         is_nonzero = int_val != 0
