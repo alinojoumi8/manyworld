@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -15,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import IO, Any
 
 import uvicorn
 
@@ -111,11 +112,23 @@ def _builtin_policy(name: str) -> Callable[[dict[str, Any]], AgentDecision]:
             return AgentDecision(action=found, rationale_summary="Founding opportunity-authorized company.")
         return conservative(turn)
 
+    def _checking_balance_cents(observations: dict[str, Any]) -> int:
+        accounts = observations.get("accounts")
+        if isinstance(accounts, list):
+            checking_accounts = [
+                acct
+                for acct in accounts
+                if isinstance(acct, dict) and str(acct.get("kind", "")).lower() == "checking"
+            ]
+            if checking_accounts:
+                return sum(int(acct.get("balance_cents", 0) or 0) for acct in checking_accounts)
+        self_obs = observations.get("self") or observations.get("agent") or observations.get("actor") or {}
+        return int(self_obs.get("checking_cents", self_obs.get("checking_balance", 0)) or 0)
+
     def compute_investor(turn: dict[str, Any]) -> AgentDecision:
         catalog = list(turn.get("action_catalog") or [])
         observations = turn.get("observations") or {}
-        self_obs = observations.get("self") or observations.get("agent") or {}
-        checking = int(self_obs.get("checking_cents", self_obs.get("checking_balance", 0)) or 0)
+        checking = _checking_balance_cents(observations)
         flash_plan = _catalog_exact(
             catalog,
             "buy_compute_plan",
@@ -127,7 +140,7 @@ def _builtin_policy(name: str) -> Callable[[dict[str, Any]], AgentDecision]:
                 rationale_summary="Upgrading to flash compute tier within cash buffer.",
             )
         study = _catalog_exact(catalog, "study_skill")
-        if study is not None and checking >= 12_000 and int(turn.get("target_tick", 0)) % 10 == 2:
+        if study is not None and checking >= 12_000:
             return AgentDecision(action=study, rationale_summary="Investing in skill XP.")
         return conservative(turn)
 
@@ -151,6 +164,58 @@ def _bind_loopback_socket() -> tuple[socket.socket, int]:
     sock.setblocking(False)
     port = int(sock.getsockname()[1])
     return sock, port
+
+
+class _BoundedStreamDrainer:
+    """Drain a subprocess pipe concurrently into a bounded trailing text buffer."""
+
+    def __init__(self, stream: IO[str] | None, *, max_chars: int = 262_144) -> None:
+        self._stream = stream
+        self._max_chars = max(4096, int(max_chars))
+        self._chunks: deque[str] = deque()
+        self._size = 0
+        self._thread: threading.Thread | None = None
+        if stream is not None:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    def _run(self) -> None:
+        stream = self._stream
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                if len(chunk) >= self._max_chars:
+                    self._chunks.clear()
+                    self._chunks.append(chunk[-self._max_chars:])
+                    self._size = self._max_chars
+                else:
+                    self._chunks.append(chunk)
+                    self._size += len(chunk)
+                    while self._size > self._max_chars and self._chunks:
+                        overflow = self._size - self._max_chars
+                        head = self._chunks[0]
+                        if len(head) <= overflow:
+                            self._chunks.popleft()
+                            self._size -= len(head)
+                        else:
+                            self._chunks[0] = head[overflow:]
+                            self._size -= overflow
+        except ValueError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def join_text(self, timeout: float = 5.0) -> str:
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+        return "".join(self._chunks)
 
 
 def _parse_last_json_object(stdout_text: str) -> dict[str, Any]:
@@ -225,6 +290,7 @@ async def _run_arena_async(
     transport: str = "rest",
     output_bundle: str | Path | None = None,
     verify: bool = False,
+    overwrite: bool = False,
     turn_timeout_seconds: float = 20.0,
     agent_label: str | None = None,
     work_dir: Path | None = None,
@@ -248,6 +314,8 @@ async def _run_arena_async(
     server: uvicorn.Server | None = None
     server_task: asyncio.Task[None] | None = None
     proc: subprocess.Popen[str] | None = None
+    stdout_drainer: _BoundedStreamDrainer | None = None
+    stderr_drainer: _BoundedStreamDrainer | None = None
     worker_thread: threading.Thread | None = None
     worker_error: list[BaseException] = []
     worker_evidence: dict[str, Any] = {}
@@ -339,6 +407,8 @@ async def _run_arena_async(
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            stdout_drainer = _BoundedStreamDrainer(proc.stdout)
+            stderr_drainer = _BoundedStreamDrainer(proc.stderr)
         else:
             raise ValueError("agent must be a callable, 'builtin:<policy>', or a shell command")
 
@@ -352,6 +422,9 @@ async def _run_arena_async(
                                 client,
                                 wait_seconds=min(15.0, turn_timeout_seconds),
                                 key_prefix=f"arena-{scenario.slug[:12]}",
+                                confirm_receipt=True,
+                                receipt_poll_interval=0.05,
+                                receipt_timeout_seconds=turn_timeout_seconds,
                             )
                             summary = runner.run(decision_callable, max_turns=scenario.ticks)
                             worker_evidence.update(summary.connector_evidence())
@@ -361,6 +434,9 @@ async def _run_arena_async(
                                 client,
                                 wait_seconds=min(15.0, turn_timeout_seconds),
                                 key_prefix=f"arena-{scenario.slug[:12]}",
+                                confirm_receipt=True,
+                                receipt_poll_interval=0.05,
+                                receipt_timeout_seconds=turn_timeout_seconds,
                             )
                             summary = runner.run(decision_callable, max_turns=scenario.ticks)
                             worker_evidence.update(summary.connector_evidence())
@@ -402,19 +478,25 @@ async def _run_arena_async(
         if proc is not None:
             active_proc = proc
             try:
-                stdout_text, stderr_text = await asyncio.to_thread(
-                    lambda: active_proc.communicate(timeout=10.0)
-                )
+                await asyncio.to_thread(lambda: active_proc.wait(timeout=10.0))
             except subprocess.TimeoutExpired:
                 active_proc.terminate()
-                stdout_text, stderr_text = await asyncio.to_thread(
-                    lambda: active_proc.communicate(timeout=5.0)
-                )
+                try:
+                    await asyncio.to_thread(lambda: active_proc.wait(timeout=5.0))
+                except subprocess.TimeoutExpired:
+                    active_proc.kill()
+                    await asyncio.to_thread(lambda: active_proc.wait(timeout=5.0))
+            stdout_text = await asyncio.to_thread(
+                lambda: stdout_drainer.join_text(timeout=5.0) if stdout_drainer is not None else ""
+            )
+            stderr_text = await asyncio.to_thread(
+                lambda: stderr_drainer.join_text(timeout=5.0) if stderr_drainer is not None else ""
+            )
             if proc.returncode not in (0, None):
                 raise RuntimeError(
                     f"External agent exited with code {proc.returncode}: {stderr_text.strip()}"
                 )
-            parsed = _parse_last_json_object(stdout_text or "")
+            parsed = _parse_last_json_object(stdout_text)
             if parsed:
                 worker_evidence.update(parsed)
 
@@ -449,6 +531,7 @@ async def _run_arena_async(
                 connector=connector_kind,
                 agent_label=resolved_label or "external-agent",
                 connector_evidence=worker_evidence,
+                overwrite=overwrite,
             )
             bundle_sha256 = str(manifest["bundle_sha256"])
             if verify:
@@ -475,6 +558,10 @@ async def _run_arena_async(
                 proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        if stdout_drainer is not None:
+            stdout_drainer.join_text(timeout=2.0)
+        if stderr_drainer is not None:
+            stderr_drainer.join_text(timeout=2.0)
         if server is not None:
             server.should_exit = True
         if server_task is not None and not server_task.done():
@@ -503,6 +590,7 @@ def run_arena(
     seed: int | None = None,
     output_bundle: str | Path | None = None,
     verify: bool = False,
+    overwrite: bool = False,
     turn_timeout_seconds: float = 20.0,
     agent_label: str | None = None,
 ) -> ArenaRunResult:
@@ -519,6 +607,7 @@ def run_arena(
             transport=transport,
             output_bundle=output_bundle,
             verify=verify,
+            overwrite=overwrite,
             turn_timeout_seconds=turn_timeout_seconds,
             agent_label=agent_label,
         )

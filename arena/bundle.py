@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
@@ -11,7 +12,12 @@ from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from benchmarks.external_connector_acceptance import (
     CONNECTOR_GATE_IDS,
@@ -23,7 +29,7 @@ from research.export_bundle import export_bundle, validate_bundle
 from world.loop import World
 from world.replay_verify import verify_replay
 
-from .scenarios import ScenarioSpec
+from .scenarios import STANDARD_SCENARIOS, ScenarioSpec, compute_scenario_sha256, load_scenario
 from .scoring import canonical_scorecard_json, score_run
 
 ARENA_BUNDLE_FORMAT = "manyworld-arena-world-v1"
@@ -110,6 +116,172 @@ def _connector_track_metadata(connector: str) -> dict[str, str]:
     }
 
 
+def _is_arena_bundle_dir(path: Path) -> bool:
+    if path.is_symlink() or not path.is_dir():
+        return False
+    manifest_path = path / "arena-manifest.json"
+    if not manifest_path.is_file():
+        return False
+    try:
+        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("format") == ARENA_BUNDLE_FORMAT
+
+
+@contextmanager
+def _destination_install_lock(target: Path) -> Iterator[None]:
+    """Serialize overwrite verification and atomic bundle installation for one target path."""
+    lock_key = hashlib.sha256(str(target).encode("utf-8")).hexdigest()[:24]
+    lock_path = Path(tempfile.gettempdir()) / f".manyworld-arena-install-{lock_key}.lock"
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _check_install_destination(target_raw: Path, target: Path, *, overwrite: bool) -> None:
+    if target_raw.is_symlink() or target.exists():
+        if not overwrite:
+            raise ArenaBundleError(
+                f"output path already exists: {target} "
+                "(pass overwrite=True / --overwrite to replace an existing Arena bundle)"
+            )
+        if target_raw.is_symlink() or not _is_arena_bundle_dir(target):
+            raise ArenaBundleError(f"refusing to overwrite non-bundle path: {target}")
+
+
+def _validate_source_scenario_identity(
+    conn: sqlite3.Connection,
+    *,
+    scenario_slug: str,
+    scenario_version: str,
+    scenario_sha256: str,
+    seed: int,
+    ticks_requested: int,
+    actor_id: int,
+    connection_id: str,
+    claimed_official: bool | None = None,
+    require_official_standard: bool = False,
+) -> tuple[list[str], bool]:
+    """Bind claimed scenario metadata directly to `source.db` run_meta, actor, and connection."""
+    errors: list[str] = []
+    official_standard = False
+
+    meta_row = conn.execute(
+        "SELECT run_id, seed, tick, config_json FROM run_meta WHERE id=1"
+    ).fetchone()
+    if meta_row is None:
+        return ["source.db is missing run_meta row"], False
+
+    actual_seed = int(meta_row[1])
+    completed_tick = int(meta_row[2])
+    try:
+        actual_config = json.loads(str(meta_row[3]))
+    except json.JSONDecodeError as exc:
+        return [f"source.db run_meta.config_json is invalid JSON: {exc}"], False
+    if not isinstance(actual_config, dict):
+        return ["source.db run_meta.config_json must be a JSON object"], False
+
+    actor_row = conn.execute(
+        "SELECT arrived_tick FROM agents WHERE id=?",
+        (int(actor_id),),
+    ).fetchone()
+    if actor_row is None:
+        return [f"source.db is missing actor_id={actor_id}"], False
+    arrived_tick = int(actor_row[0] or 0)
+
+    conn_row = conn.execute(
+        "SELECT actor_id, display_name, biography, preferred_occupation "
+        "FROM external_agent_connections WHERE id=?",
+        (str(connection_id),),
+    ).fetchone()
+    if conn_row is None:
+        return [f"source.db is missing external_agent_connections row {connection_id!r}"], False
+    if conn_row[0] is None or int(conn_row[0]) != int(actor_id):
+        errors.append("source.db connection actor_id disagrees with manifest actor_id")
+
+    actual_profile = {
+        "display_name": str(conn_row[1] or ""),
+        "biography": str(conn_row[2] or ""),
+        "preferred_occupation": str(conn_row[3] or ""),
+    }
+
+    if actual_seed != int(seed):
+        errors.append(f"source.db seed ({actual_seed}) disagrees with manifest seed ({seed})")
+
+    actual_ticks_played = completed_tick - arrived_tick
+    if arrived_tick < 1 or int(ticks_requested) <= 0 or actual_ticks_played != int(ticks_requested):
+        errors.append(
+            f"source.db benchmark horizon ({actual_ticks_played} ticks from arrived_tick={arrived_tick} "
+            f"to completed_tick={completed_tick}) disagrees with manifest ticks_requested ({ticks_requested})"
+        )
+
+    derived_sha = compute_scenario_sha256(
+        slug=scenario_slug,
+        version=scenario_version,
+        ticks=actual_ticks_played,
+        seed=actual_seed,
+        agent_profile=actual_profile,
+        config=actual_config,
+    )
+    if derived_sha != str(scenario_sha256):
+        errors.append(
+            "source.db configuration/seed/profile/horizon does not match claimed scenario_sha256"
+        )
+
+    if scenario_slug in STANDARD_SCENARIOS:
+        if int(ticks_requested) > 0:
+            expected_spec = load_scenario(
+                scenario_slug,
+                ticks_override=int(ticks_requested),
+                seed_override=actual_seed,
+            )
+            official_spec = load_scenario(scenario_slug)
+            if str(scenario_version) != expected_spec.version:
+                errors.append(
+                    f"claimed scenario_version ({scenario_version}) does not match standard "
+                    f"{scenario_slug} version ({expected_spec.version})"
+                )
+            if actual_config != expected_spec.config:
+                errors.append(
+                    f"source.db config_json does not match standard scenario {scenario_slug!r}"
+                )
+            if actual_profile != expected_spec.agent_profile:
+                errors.append(
+                    f"source.db external agent profile does not match standard scenario {scenario_slug!r}"
+                )
+            if derived_sha != expected_spec.scenario_sha256:
+                errors.append(
+                    f"source.db scenario_sha256 does not match standard scenario {scenario_slug!r}"
+                )
+            official_standard = (
+                int(ticks_requested) == official_spec.ticks
+                and actual_seed == official_spec.seed
+                and derived_sha == official_spec.scenario_sha256
+                and actual_config == official_spec.config
+                and actual_profile == official_spec.agent_profile
+            )
+    else:
+        official_standard = False
+
+    if claimed_official is not None and bool(claimed_official) != official_standard:
+        errors.append(
+            "manifest official_standard_scenario disagrees with verified standard scenario identity"
+        )
+    if require_official_standard and not official_standard:
+        errors.append(
+            f"bundle does not match official canonical standard scenario {scenario_slug!r} "
+            "(canonical seed and full horizon required)"
+        )
+
+    return errors, official_standard
+
+
 def export_world_bundle(
     source_db_path: str | Path,
     output_path: str | Path,
@@ -120,13 +292,21 @@ def export_world_bundle(
     connector: str = "python",
     agent_label: str = "external-agent",
     connector_evidence: dict[str, Any] | None = None,
+    overwrite: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     """Export a self-contained, SHA-256 verified `.world` replay and scorecard bundle."""
     source_db = Path(source_db_path).resolve()
     if not source_db.is_file():
         raise ArenaBundleError(f"source database does not exist: {source_db}")
 
-    target = Path(output_path).resolve()
+    target_raw = Path(output_path)
+    target = target_raw.resolve()
+    if target == source_db or source_db.is_relative_to(target):
+        raise ArenaBundleError(
+            f"refusing to write bundle at {target}: destination equals or contains source database {source_db}"
+        )
+    _check_install_destination(target_raw, target, overwrite=overwrite)
+
     target.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".manyworld-arena-bundle-", dir=str(target.parent)))
     try:
@@ -135,6 +315,20 @@ def export_world_bundle(
 
         conn = sqlite3.connect(f"file:{bundled_db}?mode=ro", uri=True)
         try:
+            identity_errors, official_standard = _validate_source_scenario_identity(
+                conn,
+                scenario_slug=scenario.slug,
+                scenario_version=scenario.version,
+                scenario_sha256=scenario.scenario_sha256,
+                seed=int(scenario.seed),
+                ticks_requested=int(scenario.ticks),
+                actor_id=int(actor_id),
+                connection_id=str(connection_id),
+            )
+            if identity_errors:
+                raise ArenaBundleError(
+                    "source database does not match claimed scenario: " + "; ".join(identity_errors)
+                )
             scorecard = score_run(
                 conn,
                 scenario_slug=scenario.slug,
@@ -170,6 +364,7 @@ def export_world_bundle(
             "scenario_version": scenario.version,
             "scenario_title": scenario.title,
             "scenario_sha256": scenario.scenario_sha256,
+            "official_standard_scenario": official_standard,
             "ticks_requested": int(scenario.ticks),
             "seed": int(scenario.seed),
             "actor_id": int(actor_id),
@@ -204,9 +399,20 @@ def export_world_bundle(
         manifest = {**manifest_core, "bundle_sha256": bundle_sha256}
         (stage / "arena-manifest.json").write_text(_canonical_json(manifest) + "\n", encoding="utf-8")
 
-        if target.exists():
-            shutil.rmtree(target)
-        os.replace(stage, target)
+        with _destination_install_lock(target):
+            _check_install_destination(target_raw, target, overwrite=overwrite)
+            if target.exists():
+                backup = Path(tempfile.mkdtemp(prefix=".manyworld-arena-old-", dir=str(target.parent)))
+                backup.rmdir()
+                os.replace(target, backup)
+                try:
+                    os.replace(stage, target)
+                except BaseException:
+                    os.replace(backup, target)
+                    raise
+                shutil.rmtree(backup, ignore_errors=True)
+            else:
+                os.replace(stage, target)
         return target, manifest
     finally:
         if stage.exists():
@@ -280,6 +486,7 @@ def verify_world_bundle(
     bundle_path: str | Path,
     *,
     verify_replay_execution: bool = True,
+    require_official_standard: bool = False,
 ) -> ArenaVerificationResult:
     """Independently verify an exported `.world` bundle offline.
 
@@ -287,8 +494,11 @@ def verify_world_bundle(
       1. `arena-manifest.json` integrity (`bundle_sha256`) and secret-leakage absence.
       2. SHA-256 and byte-length of `source.db`, `scorecard.json`, and `research-bundle/manifest.json`.
       3. Full Parquet table + canonical-hash verification via `research.export_bundle.validate_bundle`.
-      4. Independent recomputation of the ordinal scorecard directly from `source.db`.
-      5. When `verify_replay_execution=True`, independent deterministic replay of `source.db`
+      4. Cryptographic binding of `scenario_slug`, `scenario_version`, `scenario_sha256`,
+         `seed`, and `ticks_requested` to `source.db` (`run_meta`, `agents`, and
+         `external_agent_connections`) and canonical standard scenario configs.
+      5. Independent recomputation of the ordinal scorecard directly from `source.db`.
+      6. When `verify_replay_execution=True`, independent deterministic replay of `source.db`
          proving `verify_replay(..., allow_compatibility_fallback=False)["exact"] == True`
          and identical recomputed scorecards.
     """
@@ -325,7 +535,21 @@ def verify_world_bundle(
             errors=(f"arena-manifest.json is invalid JSON: {exc}",),
         )
 
-    if not isinstance(manifest, dict) or manifest.get("format") != ARENA_BUNDLE_FORMAT:
+    if not isinstance(manifest, dict):
+        return ArenaVerificationResult(
+            ok=False,
+            bundle_path=root,
+            bundle_sha256="",
+            scenario_slug="",
+            authoritative_sha256="",
+            research_bundle_sha256="",
+            replay_verified=False,
+            replay_exact=None,
+            scorecard={},
+            errors=("arena-manifest.json must contain a JSON object",),
+        )
+
+    if manifest.get("format") != ARENA_BUNDLE_FORMAT:
         errors.append("unsupported or malformed arena-manifest format")
 
     recorded_hash = str(manifest.get("bundle_sha256") or "")
@@ -342,6 +566,9 @@ def verify_world_bundle(
     raw_files = manifest.get("files")
     files: dict[str, Any] = raw_files if isinstance(raw_files, dict) else {}
     for rel_name, meta in files.items():
+        if not isinstance(meta, dict):
+            errors.append(f"malformed file entry for {rel_name}")
+            continue
         file_path = (root / rel_name).resolve()
         try:
             file_path.relative_to(root)
@@ -353,7 +580,11 @@ def verify_world_bundle(
             continue
         if _sha256_file(file_path) != str(meta.get("sha256")):
             errors.append(f"SHA-256 mismatch for {rel_name}")
-        if file_path.stat().st_size != int(meta.get("bytes", -1)):
+        try:
+            expected_bytes = int(meta.get("bytes", -1))
+        except (TypeError, ValueError):
+            expected_bytes = -1
+        if file_path.stat().st_size != expected_bytes:
             errors.append(f"byte length mismatch for {rel_name}")
 
     raw_scorecard = manifest.get("scorecard")
@@ -373,9 +604,30 @@ def verify_world_bundle(
     research_dir = root / str(manifest.get("research_bundle_dir") or "research-bundle")
     research_sha = str(manifest.get("research_bundle_sha256") or "")
     scenario_slug = str(manifest.get("scenario_slug") or "")
-    actor_id = int(manifest.get("actor_id") or 0)
+    scenario_version = str(manifest.get("scenario_version") or "")
+    scenario_sha256 = str(manifest.get("scenario_sha256") or "")
     connection_id = str(manifest.get("connection_id") or "")
-    ticks_requested = int(manifest.get("ticks_requested") or 0)
+    try:
+        actor_id = int(manifest.get("actor_id") or 0)
+    except (TypeError, ValueError):
+        actor_id = 0
+        errors.append("manifest actor_id must be an integer")
+    try:
+        ticks_requested = int(manifest.get("ticks_requested") or 0)
+    except (TypeError, ValueError):
+        ticks_requested = 0
+        errors.append("manifest ticks_requested must be an integer")
+    raw_seed = manifest.get("seed")
+    seed: int | None = None
+    if isinstance(raw_seed, bool) or raw_seed is None:
+        errors.append("manifest seed must be an integer")
+    else:
+        try:
+            seed = int(raw_seed)
+        except (TypeError, ValueError):
+            errors.append("manifest seed must be an integer")
+    claimed_official_raw = manifest.get("official_standard_scenario")
+    claimed_official = bool(claimed_official_raw) if isinstance(claimed_official_raw, bool) else None
     recomputed_scorecard: dict[str, Any] = {}
     authoritative_sha = ""
 
@@ -388,6 +640,24 @@ def verify_world_bundle(
                     errors.append("research-bundle bundle_sha256 disagrees with arena-manifest")
             except Exception as exc:
                 errors.append(f"research bundle validation failed: {exc}")
+
+            if seed is not None:
+                try:
+                    identity_errors, _ = _validate_source_scenario_identity(
+                        conn,
+                        scenario_slug=scenario_slug,
+                        scenario_version=scenario_version,
+                        scenario_sha256=scenario_sha256,
+                        seed=seed,
+                        ticks_requested=ticks_requested,
+                        actor_id=actor_id,
+                        connection_id=connection_id,
+                        claimed_official=claimed_official,
+                        require_official_standard=require_official_standard,
+                    )
+                    errors.extend(identity_errors)
+                except Exception as exc:
+                    errors.append(f"scenario identity validation failed: {exc}")
 
             try:
                 recomputed_scorecard = score_run(

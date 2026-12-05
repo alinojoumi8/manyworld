@@ -251,6 +251,13 @@ class AgentRunner:
             )
             total_attempts += poll_attempts
             target_tick = int(turn["target_tick"])
+            if effective_after is not None and target_tick <= effective_after:
+                # Long-poll timed out on an unchanged tick (e.g. paused/slow world):
+                # repoll without invoking decision_fn, submitting duplicates, or
+                # consuming a turn toward `max_turns`.
+                if effective_wait <= 0 and self.backoff_base_seconds > 0:
+                    self._sleep(self.backoff_base_seconds)
+                continue
             completed_tick = int(turn.get("completed_tick", max(0, target_tick - 1)))
             projection_hash = str(turn["projection_hash"])
             decision = _normalize_decision(decision_fn(turn))

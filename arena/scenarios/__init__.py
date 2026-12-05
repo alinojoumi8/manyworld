@@ -1,6 +1,7 @@
 """Standardized Manyworld Arena benchmark scenario loader."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
@@ -25,6 +26,33 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
         else:
             merged[key] = deepcopy(value)
     return merged
+
+
+def compute_scenario_sha256(
+    *,
+    slug: str,
+    version: str,
+    ticks: int,
+    seed: int,
+    agent_profile: Mapping[str, Any],
+    config: Mapping[str, Any],
+) -> str:
+    """Compute the deterministic canonical SHA-256 identity of an Arena scenario run."""
+    canonical_payload = {
+        "slug": str(slug),
+        "version": str(version),
+        "ticks": int(ticks),
+        "seed": int(seed),
+        "agent_profile": {
+            "display_name": str(agent_profile.get("display_name") or ""),
+            "biography": str(agent_profile.get("biography") or ""),
+            "preferred_occupation": str(agent_profile.get("preferred_occupation") or ""),
+        },
+        "config": config,
+    }
+    return hashlib.sha256(
+        json.dumps(canonical_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -93,6 +121,7 @@ def load_scenario(
     overrides: dict[str, Any] = raw_overrides if isinstance(raw_overrides, dict) else {}
     config = _deep_merge(base_cfg, overrides)
     config["seed"] = seed
+    config["checkpoint_every"] = 0
 
     raw_profile = raw.get("agent_profile")
     profile_raw: dict[str, Any] = raw_profile if isinstance(raw_profile, dict) else {}
@@ -102,17 +131,14 @@ def load_scenario(
         "preferred_occupation": str(profile_raw.get("preferred_occupation") or "analyst"),
     }
 
-    canonical_payload = {
-        "slug": slug,
-        "version": version,
-        "ticks": ticks,
-        "seed": seed,
-        "agent_profile": agent_profile,
-        "config": config,
-    }
-    scenario_sha256 = hashlib.sha256(
-        json.dumps(canonical_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    ).hexdigest()
+    scenario_sha256 = compute_scenario_sha256(
+        slug=slug,
+        version=version,
+        ticks=ticks,
+        seed=seed,
+        agent_profile=agent_profile,
+        config=config,
+    )
 
     return ScenarioSpec(
         slug=slug,

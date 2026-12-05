@@ -49,6 +49,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         seed=args.seed,
         output_bundle=output,
         verify=bool(args.verify),
+        overwrite=bool(args.overwrite),
         turn_timeout_seconds=float(args.turn_timeout),
         agent_label=args.label,
     )
@@ -88,6 +89,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     result = verify_world_bundle(
         args.bundle,
         verify_replay_execution=not bool(args.skip_replay),
+        require_official_standard=bool(args.official),
     )
     if args.json:
         print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
@@ -121,11 +123,20 @@ def _cmd_leaderboard(args: argparse.Namespace) -> int:
     bundles = _discover_bundles(args.paths)
     entries: list[dict[str, Any]] = []
     for bundle in bundles:
-        if args.verify:
-            ver = verify_world_bundle(bundle, verify_replay_execution=not bool(args.skip_replay))
+        if args.verify or args.official:
+            ver = verify_world_bundle(
+                bundle,
+                verify_replay_execution=not bool(args.skip_replay),
+                require_official_standard=bool(args.official),
+            )
             if not ver.ok:
                 continue
-        manifest = json.loads((bundle / "arena-manifest.json").read_text(encoding="utf-8"))
+        try:
+            manifest = json.loads((bundle / "arena-manifest.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(manifest, dict):
+            continue
         entries.append(
             {
                 "agent_label": manifest.get("agent_label", bundle.name),
@@ -171,6 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--ticks", type=int, default=None, help="Optional tick override")
     p_run.add_argument("--seed", type=int, default=None, help="Optional RNG seed override")
     p_run.add_argument("--output", type=Path, default=None, help="Destination `.world` bundle directory")
+    p_run.add_argument("--overwrite", action="store_true", help="Replace an existing Arena `.world` bundle at --output")
     p_run.add_argument("--no-bundle", action="store_true", help="Skip `.world` bundle export")
     p_run.add_argument("--verify", action="store_true", help="Run offline exact-replay verification after export")
     p_run.add_argument("--turn-timeout", type=float, default=20.0, help="Per-turn timeout in seconds")
@@ -181,6 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify = arena_sub.add_parser("verify", help="Independently verify a `.world` bundle offline")
     p_verify.add_argument("bundle", type=Path, help="Path to `.world` bundle directory")
     p_verify.add_argument("--skip-replay", action="store_true", help="Verify hashes & scorecard without re-running replay")
+    p_verify.add_argument("--official", action="store_true", help="Require official canonical standard track seed & horizon")
     p_verify.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_verify.set_defaults(func=_cmd_verify)
 
@@ -188,6 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lb.add_argument("paths", nargs="+", help="Bundle directories or folders containing `.world` bundles")
     p_lb.add_argument("--verify", action="store_true", help="Verify each bundle before ranking")
     p_lb.add_argument("--skip-replay", action="store_true", help="Skip full replay when --verify is set")
+    p_lb.add_argument("--official", action="store_true", help="Only rank official canonical standard track runs")
     p_lb.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     p_lb.set_defaults(func=_cmd_leaderboard)
 

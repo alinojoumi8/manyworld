@@ -55,19 +55,33 @@ def _agent_cash_at_tick(conn: sqlite3.Connection, actor_id: int, tick: int) -> i
     )
 
 
-def _agent_equity_value(conn: sqlite3.Connection, actor_id: int) -> int:
+def _agent_equity_value(conn: sqlite3.Connection, actor_id: int) -> tuple[int, int]:
+    """Return `(market_equity_cents, untraded_share_count)` using executed trade prices only.
+
+    Untraded private/founder shares have no executed market price and contribute
+    0 cents to market-valued net worth instead of an invented fallback price.
+    """
     if not _table_exists(conn, "shares"):
-        return 0
+        return 0, 0
     rows = conn.execute(
         "SELECT s.firm_id, s.qty, "
-        "COALESCE((SELECT t.price_cents FROM trades t WHERE t.firm_id = s.firm_id ORDER BY t.id DESC LIMIT 1), 1000) "
+        "(SELECT t.price_cents FROM trades t WHERE t.firm_id = s.firm_id ORDER BY t.id DESC LIMIT 1) "
         "AS mark_price "
         "FROM shares s "
         "JOIN firms f ON f.id = s.firm_id "
         "WHERE s.holder_type='agent' AND s.holder_id=? AND s.qty > 0 AND f.status != 'bankrupt'",
         (int(actor_id),),
     ).fetchall()
-    return sum(int(row[1]) * int(row[2]) for row in rows)
+    market_cents = 0
+    untraded_shares = 0
+    for row in rows:
+        qty = int(row[1])
+        mark_price = row[2]
+        if mark_price is None:
+            untraded_shares += qty
+        else:
+            market_cents += qty * int(mark_price)
+    return market_cents, untraded_shares
 
 
 def _ledger_reconciles(database: Any) -> bool:
@@ -154,7 +168,7 @@ def score_run(
             default=0,
         )
     )
-    equity_cents = _agent_equity_value(conn, int(actor_id))
+    equity_cents, untraded_share_count = _agent_equity_value(conn, int(actor_id))
     debt_cents = int(
         _scalar(
             conn,
@@ -332,11 +346,14 @@ def score_run(
                 default=0,
             )
         )
-    net_cognitive_roi_cents = net_worth_delta_cents - compute_spend_cents
+    # `engine/cognition.py` already debits compute and study costs via the ledger,
+    # so `net_worth_delta_cents` is already net of `compute_spend_cents`.
+    gross_cognitive_return_cents = net_worth_delta_cents + compute_spend_cents
+    net_cognitive_roi_cents = net_worth_delta_cents
     cognitive_roi_bps = (
-        int((net_worth_delta_cents * 10_000) // compute_spend_cents)
+        int((net_cognitive_roi_cents * 10_000) // compute_spend_cents)
         if compute_spend_cents > 0
-        else (10_000 if net_worth_delta_cents > 0 else 0)
+        else (10_000 if net_cognitive_roi_cents > 0 else 0)
     )
 
     reconciled = _ledger_reconciles(database)
@@ -410,6 +427,7 @@ def score_run(
             "compute_upgrades": compute_upgrades,
             "final_compute_tier": final_compute_tier,
             "skill_xp_total": skill_xp_total,
+            "gross_cognitive_return_cents": gross_cognitive_return_cents,
             "net_cognitive_roi_cents": net_cognitive_roi_cents,
             "cognitive_roi_bps": cognitive_roi_bps,
         }
@@ -453,6 +471,7 @@ def score_run(
             "savings_cents": savings_cents,
             "fx_cents": fx_cents,
             "equity_holdings_cents": equity_cents,
+            "untraded_share_count": untraded_share_count,
             "debt_cents": debt_cents,
             "turns_attended": turns_attended,
             "turns_total": turns_total,

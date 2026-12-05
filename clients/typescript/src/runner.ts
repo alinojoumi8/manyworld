@@ -199,6 +199,14 @@ export class AgentRunner {
       totalAttempts += polled.attempts;
       const turn = polled.value;
       const targetTick = Number(turn.target_tick);
+      if (effectiveAfter !== undefined && targetTick <= effectiveAfter) {
+        // Long-poll timed out on an unchanged tick: repoll without invoking
+        // decisionFn, submitting duplicates, or counting toward maxTurns.
+        if (effectiveWait <= 0 && this.backoffBaseMs > 0) {
+          await this.sleepFn(this.backoffBaseMs);
+        }
+        continue;
+      }
       const completedTick = Number(turn.completed_tick ?? Math.max(0, targetTick - 1));
       const projectionHash = String(turn.projection_hash);
       const decision = normalizeDecision(await decisionFn(turn));

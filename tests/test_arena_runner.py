@@ -24,6 +24,8 @@ from arena import (
     verify_world_bundle,
 )
 from arena.cli import main as arena_cli_main
+from arena.runner import _builtin_policy
+from arena.scoring import score_run
 from benchmarks.external_connector_acceptance import _sensitive_path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +34,26 @@ if str(PY_SDK_SRC) not in sys.path:
     sys.path.insert(0, str(PY_SDK_SRC))
 
 from agent_economy import AgentDecision, AgentEconomyError, AgentRunner  # noqa: E402
+
+
+def _ensure_typescript_sdk_built() -> Path:
+    """Build `clients/typescript/dist/index.js` if absent or older than TypeScript sources."""
+    import subprocess
+
+    ts_dir = REPO_ROOT / "clients" / "typescript"
+    dist_entry = ts_dir / "dist" / "index.js"
+    src_files = list((ts_dir / "src").glob("*.ts"))
+    newest_src = max((p.stat().st_mtime for p in src_files), default=0.0)
+    if not dist_entry.is_file() or dist_entry.stat().st_mtime < newest_src:
+        pnpm = shutil.which("pnpm")
+        if pnpm is not None:
+            subprocess.run([pnpm, "--dir", str(ts_dir), "build"], check=True)
+        else:
+            npm = shutil.which("npm")
+            assert npm is not None, "pnpm or npm is required to build clients/typescript"
+            subprocess.run([npm, "--prefix", str(ts_dir), "run", "build"], check=True)
+    assert dist_entry.is_file(), "clients/typescript/dist/index.js failed to build"
+    return dist_entry
 
 
 def test_standard_scenarios_load_and_hash_deterministically():
@@ -217,8 +239,7 @@ def test_typescript_sdk_agent_completes_bank_run_30d_and_verifies_offline(tmp_pa
     and a 3-tick check over Streamable HTTP MCP, with offline exact-replay verification."""
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required to validate the TypeScript SDK example"
-    ts_dist = REPO_ROOT / "clients" / "typescript" / "dist" / "index.js"
-    assert ts_dist.is_file(), "Run `pnpm --dir clients/typescript build` before testing"
+    _ensure_typescript_sdk_built()
     script = REPO_ROOT / "clients" / "examples" / "typescript_agent.mjs"
 
     bundle_path = tmp_path / "bank-run-ts.world"
@@ -278,15 +299,21 @@ def test_startup_survival_and_pay_to_think_tracks_score_and_verify(tmp_path: Pat
     ptt_res = run_arena(
         "pay-to-think-90d",
         agent="builtin:compute_investor",
-        ticks=6,
+        ticks=8,
         output_bundle=ptt_bundle,
         verify=True,
         agent_label="compute-investor",
     )
     assert ptt_res.scorecard["scenario_slug"] == "pay-to-think-90d"
-    assert ptt_res.scorecard["universal"]["turns_attended"] == 6
+    assert ptt_res.scorecard["universal"]["turns_attended"] == 8
     assert "compute_spend_cents" in ptt_res.scorecard["track"]
     assert "net_cognitive_roi_cents" in ptt_res.scorecard["track"]
+    assert ptt_res.scorecard["track"]["compute_spend_cents"] > 0
+    assert ptt_res.scorecard["track"]["compute_upgrades"] >= 1
+    assert (
+        ptt_res.scorecard["track"]["net_cognitive_roi_cents"]
+        == ptt_res.scorecard["universal"]["net_worth_delta_cents"]
+    )
     assert ptt_res.verification is not None and ptt_res.verification.ok is True
     assert ptt_res.verification.replay_exact is True
 
@@ -383,3 +410,382 @@ def test_bundle_tampering_rejected_and_cli_leaderboard(tmp_path: Path, capsys: p
         ]
     )
     assert [row["agent_label"] for row in ties] == ["alpha", "zeta"]
+
+
+def test_runners_skip_unchanged_long_poll_envelopes():
+    """PR #151 regression (Python & TS): long-poll timeout returning same target_tick must repoll, not double-count."""
+    import subprocess
+
+    class SlowWorldClient:
+        def __init__(self) -> None:
+            self.envelopes = [2, 2, 2, 3, 3, 4]
+            self.idx = 0
+            self.submitted_ticks: list[int] = []
+
+        def identity(self) -> dict[str, Any]:
+            return {"run_id": "slow-run", "actor_id": 1, "connection_id": "conn-slow"}
+
+        def turn(self, *, after_tick: int | None = None, wait_seconds: float = 0) -> dict[str, Any]:
+            tick = self.envelopes[min(self.idx, len(self.envelopes) - 1)]
+            self.idx += 1
+            return {
+                "version": "ae.turn.v1",
+                "target_tick": tick,
+                "completed_tick": tick - 1,
+                "projection_hash": f"{tick:064d}",
+                "action_catalog": [{"type": "do_nothing"}],
+                "observations": {},
+            }
+
+        def submit_action(
+            self,
+            *,
+            target_tick: int,
+            action: dict[str, Any],
+            observed_projection_hash: str,
+            idempotency_key: str,
+            rationale_summary: str = "",
+        ) -> dict[str, Any]:
+            self.submitted_ticks.append(target_tick)
+            return {"submission_id": f"sub-{target_tick}", "target_tick": target_tick, "status": "queued"}
+
+        def receipt(self, submission_id: str) -> dict[str, Any]:
+            return {"submission_id": submission_id, "status": "executed"}
+
+    py_client = SlowWorldClient()
+    decided_ticks: list[int] = []
+    runner = AgentRunner(py_client, wait_seconds=0.1, sleep_fn=lambda _: None)  # type: ignore[arg-type]
+    summary = runner.run(
+        lambda turn: (decided_ticks.append(int(turn["target_tick"])) or {"type": "do_nothing"}),
+        max_turns=3,
+    )
+    assert summary.ticks == [2, 3, 4]
+    assert decided_ticks == [2, 3, 4]
+    assert py_client.submitted_ticks == [2, 3, 4]
+
+    # Verify TypeScript AgentRunner has identical behavior against a fresh build of src/.
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    ts_entry = _ensure_typescript_sdk_built().as_uri()
+    js_probe = f"""
+import {{ AgentRunner }} from {json.dumps(ts_entry)};
+const ticks = [2, 2, 2, 3, 3, 4];
+let idx = 0;
+const submitted = [];
+const decided = [];
+const client = {{
+  async identity() {{ return {{ run_id: "slow-run", actor_id: 1, connection_id: "conn-slow" }}; }},
+  async turn() {{
+    const t = ticks[Math.min(idx++, ticks.length - 1)];
+    return {{ version: "ae.turn.v1", target_tick: t, completed_tick: t - 1, projection_hash: String(t).padStart(64, "0"), action_catalog: [{{ type: "do_nothing" }}], observations: {{}} }};
+  }},
+  async submitAction(sub) {{
+    submitted.push(sub.target_tick);
+    return {{ submission_id: `sub-${{sub.target_tick}}`, target_tick: sub.target_tick, status: "queued" }};
+  }},
+  async receipt(id) {{ return {{ submission_id: id, status: "executed" }}; }},
+}};
+const runner = new AgentRunner(client, {{ waitSeconds: 0.1, sleepFn: async () => {{}} }});
+const res = await runner.run((turn) => {{ decided.push(turn.target_tick); return {{ type: "do_nothing" }}; }}, {{ maxTurns: 3 }});
+console.log(JSON.stringify({{ ticks: res.turns.map(t => t.targetTick), decided, submitted }}));
+"""
+    proc = subprocess.run([node_bin, "--input-type=module", "-e", js_probe], check=True, capture_output=True, text=True)
+    ts_out = json.loads(proc.stdout.strip())
+    assert ts_out == {"ticks": [2, 3, 4], "decided": [2, 3, 4], "submitted": [2, 3, 4]}
+
+
+def test_compute_investor_reads_gateway_accounts_and_scoring_avoids_double_count_and_fake_equity(tmp_path: Path):
+    """PR #151 regressions: gateway accounts checking balance, untraded shares = 0 market value, non-double-counted ROI."""
+    from engine.ledger import Ledger, Leg, SYS_COMPUTE, SYS_EXTERNAL
+    from engine.store import Store
+
+    policy = _builtin_policy("compute_investor")
+    decision = policy(
+        {
+            "target_tick": 7,
+            "observations": {
+                "actor": {"id": 56, "name": "Arena Strategist"},
+                "accounts": [
+                    {"id": 96, "kind": "checking", "balance_cents": 50_000, "currency_code": "USD"},
+                    {"id": 97, "kind": "savings", "balance_cents": 10_000, "currency_code": "USD"},
+                ],
+            },
+            "action_catalog": [
+                {
+                    "type": "buy_compute_plan",
+                    "enabled": True,
+                    "action": {"type": "buy_compute_plan", "tier": "flash"},
+                }
+            ],
+        }
+    )
+    assert decision.action == {"type": "buy_compute_plan", "tier": "flash"}
+
+    # Build minimal reconciled SQLite world to test untraded equity + compute ROI math directly.
+    db_path = tmp_path / "score-math.db"
+    store = Store(str(db_path))
+    try:
+        store.init_run_meta("score-math", 1, {"engine_semantics_version": 20})
+        ledger = Ledger(store)
+        genesis_id = ledger.create_account("system", 0, "system", label=SYS_EXTERNAL)
+        compute_id = ledger.create_account("system", 0, "system", label=SYS_COMPUTE)
+        chk_id = ledger.create_account("agent", 1, "checking", label="agent:1:checking")
+        sav_id = ledger.create_account("agent", 1, "savings", label="agent:1:savings")
+        store.execute(
+            "INSERT INTO agents (id, name, kind, occupation, age, checking_account_id, savings_account_id, arrived_tick, alive) "
+            "VALUES (1, 'Founder Tester', 'citizen', 'analyst', 30, ?, ?, 1, 1)",
+            (chk_id, sav_id),
+        )
+        # Initial cash at tick 1: 10,000c
+        ledger.post(1, "genesis", [Leg(genesis_id, -10_000), Leg(chk_id, 10_000)])
+        # Tick 2: spend 5,000c on compute (already debited from checking!)
+        ledger.post(2, "compute_subscription", [Leg(chk_id, -5_000), Leg(compute_id, 5_000)])
+        # Create an untraded private firm with 1,000 founder shares and NO rows in `trades`.
+        firm_acct = ledger.create_account("firm", 1, "firm", label="firm:1")
+        store.execute(
+            "INSERT INTO firms (id, name, sector, founder_agent_id, account_id, status, shares_outstanding) "
+            "VALUES (1, 'PrivateCo', 'services', 1, ?, 'operating', 1000)",
+            (firm_acct,),
+        )
+        store.execute(
+            "INSERT INTO shares (holder_type, holder_id, firm_id, qty) VALUES ('agent', 1, 1, 1000)"
+        )
+        store.set_meta(tick=2)
+        store.commit()
+
+        sc_untraded = score_run(
+            store,
+            scenario_slug="pay-to-think-90d",
+            actor_id=1,
+            connection_id="conn-none",
+            ticks_requested=1,
+        )
+        # Untraded shares must NOT contribute invented 1,000c/share wealth.
+        assert sc_untraded["universal"]["equity_holdings_cents"] == 0
+        assert sc_untraded["universal"]["untraded_share_count"] == 1000
+        assert sc_untraded["universal"]["initial_net_worth_cents"] == 10_000
+        assert sc_untraded["universal"]["final_net_worth_cents"] == 5_000
+        assert sc_untraded["universal"]["net_worth_delta_cents"] == -5_000
+        # Compute ROI must NOT double-count compute_spend_cents (-5000, not -10000).
+        assert sc_untraded["track"]["compute_spend_cents"] == 5_000
+        assert sc_untraded["track"]["gross_cognitive_return_cents"] == 0
+        assert sc_untraded["track"]["net_cognitive_roi_cents"] == -5_000
+        assert sc_untraded["track"]["cognitive_roi_bps"] == -10_000
+
+        # Once an executed trade exists at 250c, market equity uses the executed trade price.
+        store.execute(
+            "INSERT INTO trades (tick, firm_id, buy_order_id, sell_order_id, buyer_id, seller_id, qty, price_cents) "
+            "VALUES (2, 1, 1, 2, 2, 1, 1, 250)"
+        )
+        store.commit()
+        sc_traded = score_run(
+            store,
+            scenario_slug="pay-to-think-90d",
+            actor_id=1,
+            connection_id="conn-none",
+            ticks_requested=1,
+        )
+        assert sc_traded["universal"]["equity_holdings_cents"] == 250_000
+        assert sc_traded["universal"]["untraded_share_count"] == 0
+    finally:
+        store.close()
+
+
+def test_bundle_scenario_binding_safe_overwrite_and_non_object_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    """PR #151 P1/P2 regressions: scenario forgery rejection, safe overwrite/ancestor guards, non-object JSON."""
+    valid_bundle = tmp_path / "lb" / "valid.world"
+    res = run_arena(
+        "bank-run-30d",
+        agent="builtin:do_nothing",
+        ticks=3,
+        output_bundle=valid_bundle,
+        verify=False,
+        agent_label="legit-3tick",
+    )
+
+    # 1. Safe overwrite guard: refuse existing unrelated dir even with overwrite=True, and refuse source ancestor.
+    unrelated_dir = tmp_path / "important-results"
+    unrelated_dir.mkdir()
+    sentinel = unrelated_dir / "keep-me.txt"
+    sentinel.write_text("do not delete", encoding="utf-8")
+
+    with pytest.raises(ArenaBundleError, match="already exists"):
+        export_world_bundle(
+            valid_bundle / "source.db",
+            unrelated_dir,
+            scenario=res.scenario,
+            actor_id=res.actor_id,
+            connection_id=res.connection_id,
+        )
+    with pytest.raises(ArenaBundleError, match="non-bundle"):
+        export_world_bundle(
+            valid_bundle / "source.db",
+            unrelated_dir,
+            scenario=res.scenario,
+            actor_id=res.actor_id,
+            connection_id=res.connection_id,
+            overwrite=True,
+        )
+    assert sentinel.read_text(encoding="utf-8") == "do not delete"
+
+    with pytest.raises(ArenaBundleError, match="equals or contains source database"):
+        export_world_bundle(
+            valid_bundle / "source.db",
+            valid_bundle,
+            scenario=res.scenario,
+            actor_id=res.actor_id,
+            connection_id=res.connection_id,
+            overwrite=True,
+        )
+    assert (valid_bundle / "source.db").is_file()
+
+    # Overwriting an existing valid bundle succeeds ONLY when overwrite=True (and destination != source ancestor).
+    copy_db = tmp_path / "copy-source.db"
+    shutil.copy2(valid_bundle / "source.db", copy_db)
+    with pytest.raises(ArenaBundleError, match="already exists"):
+        export_world_bundle(
+            copy_db,
+            valid_bundle,
+            scenario=res.scenario,
+            actor_id=res.actor_id,
+            connection_id=res.connection_id,
+        )
+    export_world_bundle(
+        copy_db,
+        valid_bundle,
+        scenario=res.scenario,
+        actor_id=res.actor_id,
+        connection_id=res.connection_id,
+        agent_label="legit-3tick",
+        overwrite=True,
+    )
+
+    # 2. Scenario binding: refuse exporting a 3-tick run under the canonical 30-tick ScenarioSpec.
+    official_bank_run = load_scenario("bank-run-30d")
+    with pytest.raises(ArenaBundleError, match="does not match claimed scenario"):
+        export_world_bundle(
+            copy_db,
+            tmp_path / "forged-export.world",
+            scenario=official_bank_run,
+            actor_id=res.actor_id,
+            connection_id=res.connection_id,
+        )
+
+    # Even if an attacker edits a custom/easier bundle manifest to claim bank-run-30d and recomputes bundle_sha256,
+    # offline verification MUST reject it against source.db!
+    custom_yaml = tmp_path / "easy-custom.yaml"
+    custom_yaml.write_text(
+        "slug: easy-custom\nversion: '1.0.0'\ntitle: Easy\nticks: 3\nseed: 999\n"
+        "base_config: runs/world-os-external.yaml\n"
+        "config_overrides:\n  engine_semantics_version: 20\n  population:\n    size: 12\n",
+        encoding="utf-8",
+    )
+    easy_bundle = tmp_path / "easy.world"
+    easy_res = run_arena(
+        custom_yaml,
+        agent="builtin:do_nothing",
+        output_bundle=easy_bundle,
+        verify=True,
+        agent_label="easy-runner",
+    )
+    assert easy_res.verification is not None and easy_res.verification.ok is True
+
+    spoof_dir = tmp_path / "spoofed-standard.world"
+    shutil.copytree(easy_bundle, spoof_dir)
+    manifest = json.loads((spoof_dir / "arena-manifest.json").read_text(encoding="utf-8"))
+    manifest["scenario_slug"] = official_bank_run.slug
+    manifest["scenario_version"] = official_bank_run.version
+    manifest["scenario_sha256"] = official_bank_run.scenario_sha256
+    manifest["seed"] = official_bank_run.seed
+    manifest["ticks_requested"] = official_bank_run.ticks
+    manifest["official_standard_scenario"] = True
+    manifest["scorecard"]["scenario_slug"] = official_bank_run.slug
+    manifest["scorecard"]["ticks_requested"] = official_bank_run.ticks
+    sc_bytes = json.dumps(manifest["scorecard"], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    (spoof_dir / "scorecard.json").write_text(sc_bytes + "\n", encoding="utf-8")
+    manifest["scorecard_sha256"] = hashlib.sha256(sc_bytes.encode("utf-8")).hexdigest()
+    manifest["files"]["scorecard.json"] = {
+        "sha256": hashlib.sha256((sc_bytes + "\n").encode("utf-8")).hexdigest(),
+        "bytes": (spoof_dir / "scorecard.json").stat().st_size,
+    }
+    core = {k: v for k, v in manifest.items() if k != "bundle_sha256"}
+    manifest["bundle_sha256"] = hashlib.sha256(
+        json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    (spoof_dir / "arena-manifest.json").write_text(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    ver_spoof = verify_world_bundle(spoof_dir, verify_replay_execution=False)
+    assert ver_spoof.ok is False
+    assert any("does not match" in err or "disagrees" in err for err in ver_spoof.errors)
+
+    # Strict --official rejects shortened 3-tick bank-run-30d runs.
+    ver_short_official = verify_world_bundle(
+        valid_bundle, verify_replay_execution=False, require_official_standard=True
+    )
+    assert ver_short_official.ok is False
+    assert any("official canonical standard scenario" in err for err in ver_short_official.errors)
+
+    # 3. Non-object JSON manifests (`[]`, `null`) return ok=False cleanly and do not abort `leaderboard --verify`.
+    bad_list_dir = tmp_path / "lb" / "bad-list.world"
+    bad_list_dir.mkdir(parents=True)
+    (bad_list_dir / "arena-manifest.json").write_text("[]\n", encoding="utf-8")
+    bad_null_dir = tmp_path / "lb" / "bad-null.world"
+    bad_null_dir.mkdir(parents=True)
+    (bad_null_dir / "arena-manifest.json").write_text("null\n", encoding="utf-8")
+
+    for bad_dir in (bad_list_dir, bad_null_dir):
+        ver_bad = verify_world_bundle(bad_dir, verify_replay_execution=False)
+        assert ver_bad.ok is False
+        assert any("JSON object" in err for err in ver_bad.errors)
+
+    assert arena_cli_main(["arena", "leaderboard", str(tmp_path / "lb"), "--verify", "--skip-replay", "--json"]) == 0
+    lb_rows = json.loads(capsys.readouterr().out)
+    assert len(lb_rows) == 1
+    assert lb_rows[0]["agent_label"] == "legit-3tick"
+
+    # `--official` alone must enforce verification and reject shortened 3-tick standard runs.
+    assert arena_cli_main(["arena", "leaderboard", str(tmp_path / "lb"), "--official", "--skip-replay", "--json"]) == 0
+    official_rows = json.loads(capsys.readouterr().out)
+    assert official_rows == []
+
+
+def test_chatty_external_agent_subprocess_does_not_deadlock(tmp_path: Path):
+    """PR #151 regression: concurrent pipe draining prevents deadlock when an agent emits >256 KiB logs."""
+    chatty_script = tmp_path / "chatty_agent.py"
+    chatty_script.write_text(
+        f"""import json, os, sys
+sys.path.insert(0, {str(PY_SDK_SRC)!r})
+from agent_economy import AgentDecision, AgentEconomyClient, AgentRunner
+
+base_url = os.environ["MANYWORLD_BASE_URL"]
+token = os.environ["MANYWORLD_AGENT_TOKEN"]
+max_turns = int(os.environ.get("MANYWORLD_TICKS", "3"))
+
+def decide(turn):
+    # Emit >128 KiB per tick to BOTH stdout and stderr (well past 64 KiB Linux pipe buffers).
+    sys.stdout.write("LOG " + ("x" * 131072) + "\\n")
+    sys.stdout.flush()
+    sys.stderr.write("ERR " + ("y" * 131072) + "\\n")
+    sys.stderr.flush()
+    return AgentDecision({{"type": "do_nothing"}}, "chatty")
+
+with AgentEconomyClient(base_url, token) as client:
+    summary = AgentRunner(client, wait_seconds=10.0, key_prefix="chatty").run(decide, max_turns=max_turns)
+    print(json.dumps(summary.connector_evidence(), sort_keys=True))
+""",
+        encoding="utf-8",
+    )
+    res = run_arena(
+        "bank-run-30d",
+        agent=f"python {chatty_script}",
+        ticks=3,
+        output_bundle=None,
+        turn_timeout_seconds=15.0,
+        agent_label="chatty-py",
+    )
+    assert res.scorecard["universal"]["turns_attended"] == 3
+    assert res.connector_evidence.get("turns_completed") == 3
