@@ -46,8 +46,10 @@ def install_multiverse_routes(app, world, controller, *, csrf_token: str) -> Non
     router = APIRouter(prefix="/api/v2", tags=["multiverse"])
     store = world.store
 
-    def _ordinary_principal():
-        return ordinary_principal_for_store(store, getattr(world, "config", None))
+    def _ordinary_principal(*, as_of_tick: int | None = None):
+        return ordinary_principal_for_store(
+            store, getattr(world, "config", None), as_of_tick=as_of_tick
+        )
 
     def _reject_privileged_params(truth: bool, agent_id: int | None, disclosure_case_id: int | None) -> None:
         if truth or agent_id is not None or disclosure_case_id is not None:
@@ -119,8 +121,6 @@ def install_multiverse_routes(app, world, controller, *, csrf_token: str) -> Non
                     detail="tick must be live or a non-negative integer",
                 ) from exc
 
-        principal = _ordinary_principal()
-
         def _compute_diff() -> dict[str, Any]:
             base_path, branch_path, lca_fork_tick, active_run_id = resolve_family_pair(
                 store, clean_base, clean_branch
@@ -131,7 +131,7 @@ def install_multiverse_routes(app, world, controller, *, csrf_token: str) -> Non
                 return build_branch_diff(
                     base_ro,
                     branch_ro,
-                    principal,
+                    None,
                     as_of_tick=requested_tick,
                     fork_tick=lca_fork_tick,
                     active_run_id=active_run_id,
@@ -152,7 +152,7 @@ def install_multiverse_routes(app, world, controller, *, csrf_token: str) -> Non
         as_of = min(int(store.tick), int(diff_data["compare_tick"]))
         return build_envelope(
             store,
-            principal,
+            _ordinary_principal(as_of_tick=as_of),
             "branch.diff",
             diff_data,
             as_of_tick=as_of,

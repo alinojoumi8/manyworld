@@ -19,6 +19,7 @@ from typing import Any
 from communications.policy import CommunicationPolicy, MessageField, Principal
 from engine.store import Store, load_json
 from server.projections.causal import build_causal_projection
+from server.projections.envelope import ordinary_principal_for_store
 
 MACRO_METRIC_SPECS: tuple[tuple[str, str, str, int], ...] = (
     ("gdp_proxy", "GDP proxy", "currency", 1),
@@ -731,7 +732,8 @@ def _canonical_event_signature(row: dict[str, Any]) -> tuple[Any, ...]:
 def _build_first_divergence(
     base_store: Store,
     branch_store: Store,
-    principal: Principal,
+    base_principal: Principal,
+    branch_principal: Principal,
     *,
     fork_tick: int,
     compare_tick: int,
@@ -784,15 +786,15 @@ def _build_first_divergence(
         ticks = [int(ev["tick"]) for ev in (first_base, first_branch) if ev is not None]
         div_tick = min(ticks)
 
-    base_summary = _safe_event_summary(first_base, base_policy, principal, compare_tick)
-    branch_summary = _safe_event_summary(first_branch, branch_policy, principal, compare_tick)
+    base_summary = _safe_event_summary(first_base, base_policy, base_principal, compare_tick)
+    branch_summary = _safe_event_summary(first_branch, branch_policy, branch_principal, compare_tick)
 
     causal_trace = None
     causal_source_run_id: str | None = None
     if first_branch is not None and branch_summary and not branch_summary.get("redacted"):
         causal_trace = build_causal_projection(
             branch_store,
-            principal,
+            branch_principal,
             "event",
             int(first_branch["id"]),
             as_of_tick=compare_tick,
@@ -803,7 +805,7 @@ def _build_first_divergence(
     elif first_base is not None and base_summary and not base_summary.get("redacted"):
         causal_trace = build_causal_projection(
             base_store,
-            principal,
+            base_principal,
             "event",
             int(first_base["id"]),
             as_of_tick=compare_tick,
@@ -825,7 +827,7 @@ def _build_first_divergence(
     downstream_events: list[dict[str, Any]] = []
     if div_idx is not None:
         for row in branch_events[div_idx:]:
-            summary = _safe_event_summary(row, branch_policy, principal, compare_tick)
+            summary = _safe_event_summary(row, branch_policy, branch_principal, compare_tick)
             if summary is None or summary.get("redacted"):
                 continue
             downstream_events.append(summary)
@@ -852,8 +854,10 @@ def _build_first_divergence(
 def build_branch_diff(
     base_store: Store,
     branch_store: Store,
-    principal: Principal,
+    principal: Principal | None = None,
     *,
+    base_principal: Principal | None = None,
+    branch_principal: Principal | None = None,
     as_of_tick: int | None = None,
     fork_tick: int | None = None,
     active_run_id: str | None = None,
@@ -894,10 +898,29 @@ def build_branch_diff(
     entity_fates, overlay_map = _build_entity_fate_diff(
         base_store, branch_store, fork_tick=resolved_fork_tick, compare_tick=compare_tick
     )
+    resolved_base_principal = (
+        base_principal
+        if base_principal is not None
+        else (
+            principal
+            if principal is not None
+            else ordinary_principal_for_store(base_store, as_of_tick=compare_tick)
+        )
+    )
+    resolved_branch_principal = (
+        branch_principal
+        if branch_principal is not None
+        else (
+            principal
+            if principal is not None
+            else ordinary_principal_for_store(branch_store, as_of_tick=compare_tick)
+        )
+    )
     first_divergence = _build_first_divergence(
         base_store,
         branch_store,
-        principal,
+        resolved_base_principal,
+        resolved_branch_principal,
         fork_tick=resolved_fork_tick,
         compare_tick=compare_tick,
         active_run_id=active_run_id,

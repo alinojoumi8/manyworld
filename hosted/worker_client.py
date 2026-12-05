@@ -13,6 +13,7 @@ import selectors
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Callable, Mapping
 
 import httpx
@@ -82,13 +83,42 @@ def _drain_worker_pipes(
                 pass
 
 
+def _terminate_and_reap_process(process: subprocess.Popen[bytes]) -> None:
+    """Terminate (escalating to SIGKILL) and reap a worker subprocess synchronously."""
+    if process.poll() is None:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
 def _spawn_and_handshake(
     payload: bytes,
     *,
     repo_root: str,
     env: dict[str, str],
     timeout_seconds: float,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[subprocess.Popen[bytes], dict[str, Any], deque[bytes]]:
+    if cancel_event is not None and cancel_event.is_set():
+        raise WorkerProcessError("worker startup cancelled")
     process = subprocess.Popen(
         [sys.executable, "-m", "hosted.worker"],
         stdin=subprocess.PIPE,
@@ -104,11 +134,23 @@ def _spawn_and_handshake(
         process.stdin.close()
 
         selector = selectors.DefaultSelector()
+        events: list[Any] = []
         try:
             selector.register(process.stdout, selectors.EVENT_READ)
-            events = selector.select(timeout=float(timeout_seconds))
+            deadline = time.monotonic() + float(timeout_seconds)
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise WorkerProcessError("worker startup cancelled")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                events = selector.select(timeout=min(0.1, remaining))
+                if events:
+                    break
         finally:
             selector.close()
+        if cancel_event is not None and cancel_event.is_set():
+            raise WorkerProcessError("worker startup cancelled")
         if not events:
             raise WorkerProcessError("timed out waiting for worker ready handshake")
         raw_line = process.stdout.readline()
@@ -121,6 +163,8 @@ def _spawn_and_handshake(
         ready = json.loads(raw_line.decode("utf-8"))
         if not isinstance(ready, dict) or not ready.get("ready"):
             raise WorkerProcessError("worker returned malformed ready handshake")
+        if cancel_event is not None and cancel_event.is_set():
+            raise WorkerProcessError("worker startup cancelled")
         stderr_ring: deque[bytes] = deque(maxlen=16)
         drainer = threading.Thread(
             target=_drain_worker_pipes,
@@ -131,20 +175,7 @@ def _spawn_and_handshake(
         drainer.start()
         return process, ready, stderr_ring
     except BaseException:
-        if process.poll() is None:
-            try:
-                process.kill()
-            except OSError:
-                pass
-            try:
-                process.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                pass
-        for stream in (process.stdout, process.stderr):
-            try:
-                stream.close()
-            except Exception:
-                pass
+        _terminate_and_reap_process(process)
         raise
 
 
@@ -256,13 +287,34 @@ class WorkerProcessClient:
             else existing_pythonpath
         )
 
-        process, ready, stderr_ring = await asyncio.to_thread(
-            _spawn_and_handshake,
-            payload,
-            repo_root=repo_root,
-            env=env,
-            timeout_seconds=timeout_seconds,
+        cancel_event = threading.Event()
+        startup_task: asyncio.Task[tuple[subprocess.Popen[bytes], dict[str, Any], deque[bytes]]] = (
+            asyncio.create_task(
+                asyncio.to_thread(
+                    _spawn_and_handshake,
+                    payload,
+                    repo_root=repo_root,
+                    env=env,
+                    timeout_seconds=timeout_seconds,
+                    cancel_event=cancel_event,
+                )
+            )
         )
+        try:
+            process, ready, stderr_ring = await asyncio.shield(startup_task)
+        except BaseException:
+            cancel_event.set()
+            while not startup_task.done():
+                try:
+                    await asyncio.shield(startup_task)
+                except asyncio.CancelledError:
+                    continue
+                except BaseException:
+                    break
+            if not startup_task.cancelled() and startup_task.exception() is None:
+                orphan_process, _, _ = startup_task.result()
+                _terminate_and_reap_process(orphan_process)
+            raise
         return cls(
             process=process,
             port=int(ready["port"]),

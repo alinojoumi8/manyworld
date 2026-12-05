@@ -178,10 +178,11 @@ def _open_dedicated_ro_file(path: Path) -> _ReadOnlyStore:
     resolved = path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"Simulation database does not exist: {resolved}")
-    conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True, isolation_level=None)
+    conn = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("BEGIN DEFERRED")
     except BaseException:
         conn.close()
@@ -194,7 +195,9 @@ def _open_read_only(database: Any) -> tuple[_ReadOnlyStore, bool]:
         return database, False
     if isinstance(database, (str, Path)):
         return _open_dedicated_ro_file(Path(database)), True
-    db_path = getattr(database, "db_path", None)
+    db_path = getattr(database, "path", None)
+    if db_path is None:
+        db_path = getattr(database, "db_path", None)
     if isinstance(db_path, (str, Path)) and str(db_path) != ":memory:":
         candidate = Path(db_path)
         if candidate.is_file():

@@ -549,3 +549,42 @@ def test_closed_14_day_rehearsal_season_with_five_external_agents_and_archive_ex
             conn.close()
     finally:
         asyncio.run(supervisor.shutdown())
+
+
+def test_narrative_director_opens_dedicated_snapshot_on_live_store(tmp_path: Path) -> None:
+    cfg = load_config(REHEARSAL_PROFILE)
+    cfg["population"] = {"size": 12}
+    source_db = tmp_path / "live-snapshot.db"
+    world = _run_world_ticks(source_db, cfg, seed=202633, ticks=2)
+    store = world.store
+    try:
+        committed_hash = canonical_hashes(store.conn)["authoritative_sha256"]
+
+        # _open_read_only(store) must recognize Store.path and open a distinct read-only connection.
+        ro_store, should_close = _open_read_only(store)
+        try:
+            assert should_close is True
+            assert ro_store.conn is not store.conn
+        finally:
+            ro_store.close()
+
+        # Open an uncommitted writer savepoint introducing an unbalanced account balance drift.
+        acct = store.query_one("SELECT id FROM accounts LIMIT 1")
+        assert acct is not None
+        store.conn.execute("SAVEPOINT dirty_writer_probe")
+        try:
+            store.conn.execute(
+                "UPDATE accounts SET balance_cents = balance_cents + 999999 WHERE id = ?",
+                (int(acct["id"]),),
+            )
+            director = NarrativeDirector(store, season_title="Live Snapshot Probe")
+            broadcast = director.season_broadcast(as_of_tick=2)
+            assert broadcast["season"]["ledger_reconciled"] is True
+            assert broadcast["season"]["canonical_hash"] == committed_hash
+            dossier = director.daily_dossier(as_of_tick=2)
+            assert dossier["canonical_hash"] == committed_hash
+        finally:
+            store.conn.execute("ROLLBACK TO SAVEPOINT dirty_writer_probe")
+            store.conn.execute("RELEASE SAVEPOINT dirty_writer_probe")
+    finally:
+        world.close()

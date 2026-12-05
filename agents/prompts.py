@@ -1569,12 +1569,20 @@ class ContextBuilder:
                         "mentions_inflation": ("rate" in head.lower() or "inflation" in head.lower())})
         return out
 
+    def _configured_target_inflation(self) -> float:
+        cb = self.config.get("central_bank", {})
+        if isinstance(cb, dict):
+            if cb.get("target_inflation") is not None:
+                return float(cb["target_inflation"])
+            if cb.get("target_inflation_bps") is not None:
+                return float(cb["target_inflation_bps"]) / 10_000.0
+        return 0.02
+
     def _metrics_snapshot(self, tick: int) -> dict:
         ws = self._ws(tick)
         if ws is not None:
-            target = float(
-                self.config.get("central_bank", {}).get("target_inflation", 0.02))
-            return ws.metrics_snapshot(self.engine_semantics_version, target)
+            return ws.metrics_snapshot(
+                self.engine_semantics_version, self._configured_target_inflation())
         names = [
             "cpi", "cpi_yoy", "inflation_30d", "unemployment", "index",
             "index_change_10", "gdp_proxy", "gdp_proxy_30d", "labor_income",
@@ -1592,8 +1600,7 @@ class ContextBuilder:
 
     def inflation_signal(self) -> float:
         """Bounded annual policy signal without pretending short runs are YoY."""
-        target = float(
-            self.config.get("central_bank", {}).get("target_inflation", 0.02))
+        target = self._configured_target_inflation()
         ws = self._ws()
         if ws is not None:
             return ws.inflation_signal(self.engine_semantics_version, target)
@@ -2261,16 +2268,22 @@ class ContextBuilder:
     def _central_banker_context(self, a, tick: int) -> dict:
         cb = self.config.get("central_bank", {})
         m = self._metrics_snapshot(tick)
-        return {"tick": tick, "purpose": "central_banker", "rng_seed": _seed(int(a["id"]), tick),
-                "agent": {"id": int(a["id"]), "name": a["name"], "role": "central_banker"},
-                "policy_rate_bps": self.e.policy_rate_bps(), "metrics": m,
-                "banks": self._bank_views("full_balance_sheet"),
-                "liquidity_support_requests": (
-                    self.e.bank.pending_liquidity_requests(limit=8)
-                    if self.engine_semantics_version >= 6 else []),
-                "neutral_rate_bps": int(cb.get("neutral_rate_bps", 500)),
-                "target_inflation": float(cb.get("target_inflation", 0.02)),
-                "natural_unemployment": float(cb.get("natural_unemployment", 0.05))}
+        ctx = {"tick": tick, "purpose": "central_banker", "rng_seed": _seed(int(a["id"]), tick),
+               "agent": {"id": int(a["id"]), "name": a["name"], "role": "central_banker"},
+               "policy_rate_bps": self.e.policy_rate_bps(), "metrics": m,
+               "banks": self._bank_views("full_balance_sheet"),
+               "liquidity_support_requests": (
+                   self.e.bank.pending_liquidity_requests(limit=8)
+                   if self.engine_semantics_version >= 6 else []),
+               "neutral_rate_bps": int(cb.get("neutral_rate_bps", 500)),
+               "target_inflation": self._configured_target_inflation(),
+               "natural_unemployment": float(cb.get("natural_unemployment", 0.05))}
+        if isinstance(cb, dict):
+            if cb.get("taylor_inflation_weight") is not None:
+                ctx["taylor_inflation_weight"] = float(cb["taylor_inflation_weight"])
+            if cb.get("taylor_unemployment_weight") is not None:
+                ctx["taylor_unemployment_weight"] = float(cb["taylor_unemployment_weight"])
+        return ctx
 
     # ── render LLM messages from a context ───────────────────────────────────
     def render_prompt(self, context: dict) -> tuple[str, str]:
@@ -2555,11 +2568,18 @@ class ContextBuilder:
                          f"{o['coverage_bps']/100:.0f}% of medical bills (buy_insurance).")
         purpose = context.get("purpose", "decision")
         if purpose == "central_banker":
-            lines.append("[CENTRAL BANK] current_rate_bps="
-                         f"{context.get('policy_rate_bps')} neutral_rate_bps="
-                         f"{context.get('neutral_rate_bps')} target_inflation="
-                         f"{context.get('target_inflation')} natural_unemployment="
-                         f"{context.get('natural_unemployment')}")
+            cb_line = (
+                "[CENTRAL BANK] current_rate_bps="
+                f"{context.get('policy_rate_bps')} neutral_rate_bps="
+                f"{context.get('neutral_rate_bps')} target_inflation="
+                f"{context.get('target_inflation')} natural_unemployment="
+                f"{context.get('natural_unemployment')}"
+            )
+            if context.get("taylor_inflation_weight") is not None:
+                cb_line += f" taylor_inflation_weight={context.get('taylor_inflation_weight')}"
+            if context.get("taylor_unemployment_weight") is not None:
+                cb_line += f" taylor_unemployment_weight={context.get('taylor_unemployment_weight')}"
+            lines.append(cb_line)
             requests = context.get("liquidity_support_requests", [])
             if requests:
                 lines.append(

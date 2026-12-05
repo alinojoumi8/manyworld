@@ -700,6 +700,14 @@ def execute_prepared_fork(prepared: Mapping[str, Any]) -> dict[str, Any]:
                 )
             # LLMGateway / validate_llm_config requires llm.default_route to be a provider/model mapping.
             effective_overrides["llm"]["default_route"] = json.loads(json.dumps(dict(route_spec)))
+        if (
+            "central_bank" in effective_overrides
+            and "target_inflation_bps" in effective_overrides["central_bank"]
+        ):
+            # Translate bps override to the fractional target_inflation field consumed by
+            # agents/prompts.py and agents/policies.py while retaining clean_overrides for audit.
+            bps = int(effective_overrides["central_bank"]["target_inflation_bps"])
+            effective_overrides["central_bank"]["target_inflation"] = bps / 10_000.0
         if effective_overrides:
             child_config = _deep_merge(child_config, effective_overrides)
         child_config["seed"] = origin["seed"]

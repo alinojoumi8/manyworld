@@ -712,3 +712,63 @@ def test_worker_external_rpc_concurrent_with_step_does_not_corrupt_sqlite(tmp_pa
             assert all(code == 201 for code in statuses[1:]), statuses
     finally:
         asyncio.run(supervisor.shutdown())
+
+
+def test_worker_spawn_cancellation_reaps_orphan_process(tmp_path: Path, monkeypatch) -> None:
+    from collections import deque
+    import subprocess
+    import sys
+    import threading
+    from hosted import worker_client as wc
+
+    spawned_procs: list[subprocess.Popen[bytes]] = []
+    started = threading.Event()
+    allow_return = threading.Event()
+
+    def _slow_spawn_returning_live_proc(
+        payload: bytes,
+        *,
+        repo_root: str,
+        env: dict[str, str],
+        timeout_seconds: float,
+        cancel_event: threading.Event | None = None,
+    ):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        spawned_procs.append(proc)
+        started.set()
+        # Simulate handshake finishing right as cancellation arrives (ignoring cancel_event).
+        allow_return.wait(timeout=5.0)
+        return proc, {"ready": True, "port": 1, "world_run_id": "orphan-test"}, deque()
+
+    monkeypatch.setattr(wc, "_spawn_and_handshake", _slow_spawn_returning_live_proc)
+
+    async def _run_cancel() -> None:
+        task = asyncio.create_task(
+            wc.WorkerProcessClient.spawn(
+                mode="create",
+                config=tiny_profile(),
+                data_dir=tmp_path / "cancel-work",
+            )
+        )
+        await asyncio.to_thread(started.wait, 5.0)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        allow_return.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    try:
+        asyncio.run(_run_cancel())
+        assert len(spawned_procs) == 1
+        # The orphan subprocess MUST have been terminated and reaped before CancelledError propagated.
+        assert spawned_procs[0].poll() is not None
+    finally:
+        for p in spawned_procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5.0)

@@ -540,3 +540,184 @@ def test_fork_from_running_checkpoint_saved_by_world_run(tmp_path: Path) -> None
             )
     finally:
         world.close()
+
+
+def test_central_bank_overrides_translate_and_affect_taylor_policy(tmp_path: Path) -> None:
+    from agents.policies import central_banker_decision
+    from agents.prompts import ContextBuilder
+
+    store, world = _build_local_run(tmp_path, ticks=3, checkpoint_every=2)
+    try:
+        cb_agent = store.query_one("SELECT * FROM agents WHERE role='central_banker' LIMIT 1")
+        assert cb_agent is not None
+
+        # Default config must NOT inject Taylor weight keys into the prompt context.
+        from agents.memory import Memory
+
+        mem = Memory(store)
+        default_ctx = ContextBuilder(world.economy, mem, world.config)._central_banker_context(cb_agent, 3)
+        assert "taylor_inflation_weight" not in default_ctx
+        assert "taylor_unemployment_weight" not in default_ctx
+
+        # Fork with central-bank inflation target (bps) and Taylor weights.
+        forked = fork_branch(
+            store,
+            fork_tick=3,
+            advance_ticks=0,
+            policy_overrides={
+                "central_bank": {
+                    "target_inflation_bps": 400,
+                    "taylor_inflation_weight": 3.0,
+                    "taylor_unemployment_weight": 0.25,
+                }
+            },
+        )
+        child_store = Store(forked["db_path"], read_only=True)
+        try:
+            child_cfg = json.loads(child_store.get_meta()["config_json"])
+            assert child_cfg["central_bank"]["target_inflation"] == 0.04
+            assert child_cfg["central_bank"]["target_inflation_bps"] == 400
+            assert child_cfg["central_bank"]["taylor_inflation_weight"] == 3.0
+            assert child_cfg["central_bank"]["taylor_unemployment_weight"] == 0.25
+        finally:
+            child_store.close()
+
+        # Verify ContextBuilder surfaces the translated target and weights and changes Taylor rate output.
+        builder = ContextBuilder(world.economy, mem, child_cfg)
+        overridden_ctx = builder._central_banker_context(cb_agent, 3)
+        assert overridden_ctx["target_inflation"] == 0.04
+        assert overridden_ctx["taylor_inflation_weight"] == 3.0
+        assert overridden_ctx["taylor_unemployment_weight"] == 0.25
+
+        # With inflation=0.042 and unemployment=0.05:
+        # - default (target=0.02, infl_w=1.5): 500 + int(150 * 0.022 * 100) = 830 -> +50bps step (550)
+        # - overridden (target=0.04, infl_w=3.0): 500 + int(300 * 0.002 * 100) = 560 -> +50bps vs 500
+        # Test exact sensitivity to both target_inflation and taylor_inflation_weight:
+        base_case = {
+            "policy_rate_bps": 500,
+            "neutral_rate_bps": 500,
+            "target_inflation": 0.02,
+            "natural_unemployment": 0.05,
+            "metrics": {"inflation_signal": 0.021, "unemployment": 0.05},
+        }
+        high_weight_case = {**base_case, "taylor_inflation_weight": 4.0}
+        high_target_case = {**base_case, "target_inflation": 0.04}
+        unemp_weight_case = {
+            **base_case,
+            "metrics": {"inflation_signal": 0.02, "unemployment": 0.06},
+            "taylor_unemployment_weight": 0.2,
+        }
+        default_unemp_case = {
+            **base_case,
+            "metrics": {"inflation_signal": 0.02, "unemployment": 0.06},
+        }
+        r_base = central_banker_decision(base_case)["actions"][0]["rate_bps"]
+        r_high_w = central_banker_decision(high_weight_case)["actions"][0]["rate_bps"]
+        r_high_t = central_banker_decision(high_target_case)["actions"][0]["rate_bps"]
+        r_unemp_def = central_banker_decision(default_unemp_case)["actions"][0]["rate_bps"]
+        r_unemp_low = central_banker_decision(unemp_weight_case)["actions"][0]["rate_bps"]
+        assert r_base == 515
+        assert r_high_w == 540
+        assert r_high_t == 450
+        assert r_unemp_def == 450
+        assert r_unemp_low == 480
+    finally:
+        world.close()
+
+
+def test_branch_diff_resolves_branch_specific_unseal_lag_at_compare_tick(tmp_path: Path) -> None:
+    store, world = _build_local_run(tmp_path, ticks=8, checkpoint_every=2)
+    try:
+        base_run_id = str(store.get_meta()["run_id"])
+        forked = fork_branch(store, fork_tick=2, advance_ticks=6, label="Constitutional lag branch")
+        branch_run_id = forked["run_id"]
+        branch_store = Store(forked["db_path"])
+        try:
+            agents = store.query("SELECT id FROM agents WHERE alive=1 ORDER BY id LIMIT 2")
+            assert len(agents) == 2
+            a1, a2 = int(agents[0]["id"]), int(agents[1]["id"])
+
+            def _insert_private_dm_and_event(target_store: Store, *, subject: str, body: str) -> int:
+                import random
+                from engine.core import Economy
+
+                t_cfg = json.loads(target_store.get_meta()["config_json"])
+                t_econ = Economy(target_store, t_cfg, random.Random(1), random.Random(2))
+                out = ActionExecutor(t_econ).execute_action(
+                    1,
+                    a1,
+                    {
+                        "type": "send_message",
+                        "audience": {"kind": "direct", "agent_ids": [a2]},
+                        "subject": subject,
+                        "body": body,
+                    },
+                )
+                assert out.get("ok") is True, out
+                CommunicationDelivery(target_store, t_cfg).deliver_due(2)
+                msg_id = int(out["message_id"])
+                cur = target_store.conn.execute(
+                    "INSERT INTO events(tick, phase, kind, subject_type, subject_id, payload_json) "
+                    "VALUES(?, 'DAY_ACTIONS', 'comm_message_sent', 'agent', ?, ?)",
+                    (2, a1, json.dumps({"message_id": msg_id, "reason": subject})),
+                )
+                target_store.commit()
+                return int(cur.lastrowid)
+
+            # Seed diverging private communication events at tick 2 referencing tick-1 private messages.
+            _insert_private_dm_and_event(store, subject="BASE_SEALED_SECRET", body="BASE_SECRET_BODY")
+            _insert_private_dm_and_event(branch_store, subject="BRANCH_SEALED_SECRET", body="BRANCH_SECRET_BODY")
+
+            # Reduce base unseal lag from 5 -> 1 at tick 8 (AFTER compare_tick=3).
+            store.conn.execute(
+                "INSERT INTO rule_revisions("
+                "revision_key, pack_name, rule_key, previous_value_json, new_value_json, "
+                "enacted_tick, effective_lag_ticks, effective_tick, applied_tick, status, "
+                "conservation_checked, bounds_checked, enacting_action_type, revision_sha256"
+                ") VALUES('rev-base-t8', 'politics', 'communications.unseal_lag_ticks', '5', '1', "
+                "7, 1, 8, 8, 'active', 1, 1, 'enact_bill', ?)",
+                ("a" * 64,),
+            )
+            store.commit()
+
+            app = _make_app(world)
+            client = TestClient(app)
+
+            # At tick=3, BOTH base and branch still had unseal_lag=5 (tick 1 + 5 = 6 > 3),
+            # so tick-8's reduction on the active run must NOT leak tick-1 messages at tick=3.
+            resp = client.get(
+                f"/api/v2/branches/diff?base_run_id={base_run_id}&branch_run_id={branch_run_id}&tick=3"
+            )
+            assert resp.status_code == 200, resp.text
+            payload_text = resp.text
+            assert "BASE_SEALED_SECRET" not in payload_text
+            assert "BRANCH_SEALED_SECRET" not in payload_text
+            fd = resp.json()["data"]["first_divergence"]
+            assert fd["base_event"]["redacted"] is True
+            assert fd["branch_event"]["redacted"] is True
+
+            # Now enact unseal_lag=1 at tick 2 ONLY on the branch (base remains lag=5 at tick 3).
+            branch_store.conn.execute(
+                "INSERT INTO rule_revisions("
+                "revision_key, pack_name, rule_key, previous_value_json, new_value_json, "
+                "enacted_tick, effective_lag_ticks, effective_tick, applied_tick, status, "
+                "conservation_checked, bounds_checked, enacting_action_type, revision_sha256"
+                ") VALUES('rev-branch-t2', 'politics', 'communications.unseal_lag_ticks', '5', '1', "
+                "1, 1, 2, 2, 'active', 1, 1, 'enact_bill', ?)",
+                ("b" * 64,),
+            )
+            branch_store.commit()
+
+            resp2 = client.get(
+                f"/api/v2/branches/diff?base_run_id={base_run_id}&branch_run_id={branch_run_id}&tick=3"
+            )
+            assert resp2.status_code == 200, resp2.text
+            assert "BASE_SEALED_SECRET" not in resp2.text
+            fd2 = resp2.json()["data"]["first_divergence"]
+            assert fd2["base_event"]["redacted"] is True
+            assert fd2["branch_event"]["redacted"] is False
+            assert fd2["branch_event"]["details"].get("reason") == "BRANCH_SEALED_SECRET"
+        finally:
+            branch_store.close()
+    finally:
+        world.close()

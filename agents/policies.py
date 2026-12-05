@@ -1639,7 +1639,19 @@ def central_banker_decision(context: dict) -> dict:
     unemp = float(m.get("unemployment", 0.05))
     natural_unemp = float(context.get("natural_unemployment", 0.05))
     # Taylor rule (guardrailed further by the executor to ±max_step).
-    taylor = neutral + int(150 * (infl - target_infl) * 100) - int(100 * (unemp - natural_unemp) * 100)
+    infl_w = context.get("taylor_inflation_weight")
+    unemp_w = context.get("taylor_unemployment_weight")
+    infl_term = (
+        int(150 * (infl - target_infl) * 100)
+        if infl_w is None
+        else int(round(float(infl_w) * 100.0 * (infl - target_infl) * 100.0))
+    )
+    unemp_term = (
+        int(100 * (unemp - natural_unemp) * 100)
+        if unemp_w is None
+        else int(round(float(unemp_w) * 100.0 * (unemp - natural_unemp) * 100.0))
+    )
+    taylor = neutral + infl_term - unemp_term
     step = max(-50, min(50, taylor - cur))
     new_rate = cur + step
     reasoning = f"Taylor: infl={infl:.3f} unemp={unemp:.3f} -> target {taylor}bps, move {step:+d}bps"

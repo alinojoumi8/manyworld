@@ -267,9 +267,11 @@ export function WorkspaceShell() {
 
   const workspaceUrl = (path: string) => (runId === null ? null : workspacePath(runId, path, activeSegment === "world" ? cityEvidenceParams(observerState) : search));
   const setTick = (value: string | null) => {
-    const next = new URLSearchParams(search);
-    if (value) next.set("tick", value); else next.delete("tick");
-    setSearch(next);
+    setSearch(prev => {
+      const next = new URLSearchParams(prev);
+      if (value) next.set("tick", value); else next.delete("tick");
+      return next;
+    });
   };
   const submitTick = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -298,7 +300,7 @@ export function WorkspaceShell() {
 
 
     <section className="world-os-workbench">
-      <header className="world-os-topbar" inert={activeSegment && activeSegment !== "world" ? true : undefined}>
+      <header className="world-os-topbar" inert={activeSegment && activeSegment !== "world" && activeSegment !== "overview" ? true : undefined}>
         <div className="world-os-context city-brand">
           <img src={worldOsEmblem} alt="" />
           <div><p className="world-os-kicker">Manyworld</p><h1>City</h1><small>{runId ? 'Run '+runId : 'Identifying run…'}</small></div>
