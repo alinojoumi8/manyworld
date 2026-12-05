@@ -5,7 +5,8 @@ import hashlib
 import json
 from typing import Any
 
-from communications.policy import Principal, unseal_lag_from_config
+from communications.policy import Principal
+from engine.packs.constitutional_rules import effective_unseal_lag_as_of
 from engine.semantics import semantics_version as resolve_semantics_version
 from engine.store import load_json
 
@@ -66,14 +67,24 @@ def semantics_version(store) -> int:
     return resolve_semantics_version(config, default=1)
 
 
-def ordinary_principal_for_store(store, config: dict | None = None) -> Principal:
+def ordinary_principal_for_store(
+    store,
+    config: dict | None = None,
+    *,
+    as_of_tick: int | None = None,
+) -> Principal:
     """Resolve the ordinary observer principal consistently from run_meta across REST and WS."""
     meta = store.get_meta()
     stored = load_json(meta["config_json"], {}) or {} if meta else {}
     resolved = stored if stored else (config or {})
+    tick = (
+        int(as_of_tick)
+        if as_of_tick is not None
+        else int(meta["tick"] or 0) if meta is not None else 0
+    )
     return Principal(
         "ordinary-dashboard",
-        unseal_lag_ticks=unseal_lag_from_config(resolved),
+        unseal_lag_ticks=effective_unseal_lag_as_of(store, resolved, tick),
     )
 
 

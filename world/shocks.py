@@ -267,22 +267,29 @@ class Shocks:
             if params.get("effective_lag_ticks") is not None
             else None
         )
-        error = self.e.politics._validate_policy_changes(
-            changes, effective_lag_ticks=explicit_lag
-        )
-        if error:
-            raise ValueError(error)
         use_sandbox = bool(changes) and self.e.politics._uses_constitutional_sandbox(
             changes, effective_lag_ticks=explicit_lag
         )
-        if use_sandbox:
-            lag = (
-                explicit_lag
-                if explicit_lag is not None
-                else self.e.politics.constitutional_sandbox.registry.required_lag_for(
+        lag = (
+            explicit_lag
+            if explicit_lag is not None
+            else (
+                self.e.politics.constitutional_sandbox.registry.required_lag_for(
                     changes.keys(), requested_lag=1
                 )
+                if use_sandbox
+                else None
             )
+        )
+        error = self.e.politics._validate_policy_changes(
+            changes,
+            effective_lag_ticks=explicit_lag,
+            effective_tick=(tick + lag) if (use_sandbox and lag is not None) else None,
+        )
+        if error:
+            raise ValueError(error)
+        if use_sandbox:
+            assert lag is not None
             effective_tick = tick + lag
             policy_rule_ids: dict[str, int] = {}
             for key, value in sorted(changes.items()):

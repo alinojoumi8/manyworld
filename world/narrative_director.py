@@ -222,10 +222,20 @@ def _table_columns(store: _ReadOnlyStore, name: str) -> set[str]:
     return {str(row["name"]) for row in store.query(f"PRAGMA table_info({name})")}
 
 
-def _resolved_unseal_lag(config: dict[str, Any], override: int | None) -> int | None:
+def _resolved_unseal_lag(
+    config: dict[str, Any],
+    override: int | None,
+    *,
+    store: Any = None,
+    as_of_tick: int | None = None,
+) -> int | None:
     if override is not None:
         lag = int(override)
         return lag if lag >= 1 else None
+    if store is not None and as_of_tick is not None:
+        from engine.packs.constitutional_rules import effective_unseal_lag_as_of
+
+        return effective_unseal_lag_as_of(store, config, int(as_of_tick))
     raw = (config.get("communications") or {}).get("unseal_lag_ticks")
     if raw is None:
         return None
@@ -992,7 +1002,7 @@ def build_daily_dossier(
         config = load_json(meta["config_json"], {}) or {}
         if not isinstance(config, dict):
             config = {}
-        lag = _resolved_unseal_lag(config, unseal_lag_ticks)
+        lag = _resolved_unseal_lag(config, unseal_lag_ticks, store=store, as_of_tick=tick)
         principal = Principal(principal_id="public_observer", unseal_lag_ticks=lag)
         policy = CommunicationPolicy(store)
         comm_summary = public_communication_summary(store, as_of_tick=tick, unseal_lag_ticks=lag)
@@ -1345,7 +1355,7 @@ def build_season_broadcast(
         config = load_json(meta["config_json"], {}) or {}
         if not isinstance(config, dict):
             config = {}
-        lag = _resolved_unseal_lag(config, unseal_lag_ticks)
+        lag = _resolved_unseal_lag(config, unseal_lag_ticks, store=store, as_of_tick=tick)
         comm_summary = public_communication_summary(store, as_of_tick=tick, unseal_lag_ticks=lag)
         reconciled = _ledger_reconciles(store)
         dossier = build_daily_dossier(

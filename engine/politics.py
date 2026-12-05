@@ -147,15 +147,11 @@ class PoliticalEconomy:
                     return {"ok": False, "reason": "lobbying_message_ids must contain positive integers"}
                 lobbying_message_ids.append(int(mid))
             lobbying_message_ids = sorted(set(lobbying_message_ids))
-        error = self._validate_policy_changes(changes, effective_lag_ticks=raw_lag)
-        if error:
-            return {"ok": False, "reason": error}
         use_sandbox = self._uses_constitutional_sandbox(
             changes,
             effective_lag_ticks=raw_lag,
             lobbying_message_ids=lobbying_message_ids,
         )
-        metadata = dict(data.get("metadata", {})) if isinstance(data.get("metadata"), dict) else {}
         effective_lag: int | None = None
         if use_sandbox:
             effective_lag = (
@@ -163,6 +159,15 @@ class PoliticalEconomy:
                 if raw_lag is not None
                 else self.constitutional_sandbox.registry.required_lag_for(changes.keys(), requested_lag=1)
             )
+        error = self._validate_policy_changes(
+            changes,
+            effective_lag_ticks=raw_lag,
+            effective_tick=(int(tick) + effective_lag) if effective_lag is not None else None,
+        )
+        if error:
+            return {"ok": False, "reason": error}
+        metadata = dict(data.get("metadata", {})) if isinstance(data.get("metadata"), dict) else {}
+        if use_sandbox:
             metadata["constitutional_sandbox"] = True
             metadata["effective_lag_ticks"] = effective_lag
             if lobbying_message_ids:
@@ -341,10 +346,12 @@ class PoliticalEconomy:
                 lag = int(meta["effective_lag_ticks"])
             else:
                 lag = self.constitutional_sandbox.registry.required_lag_for(changes.keys(), requested_lag=1)
-            error = self._validate_policy_changes(changes, effective_lag_ticks=lag)
+            effective_tick = tick + lag
+            error = self._validate_policy_changes(
+                changes, effective_lag_ticks=lag, effective_tick=effective_tick
+            )
             if error:
                 return {"ok": False, "reason": error}
-            effective_tick = tick + lag
             self._enact_bill(tick, bill, actor_id, effective_tick, action_type="signed", effective_lag_ticks=lag)
             return {"ok": True, "bill_id": bill_id, "status": "enacted", "effective_tick": effective_tick}
         delay = 1 if effective_delay_ticks is None else int(effective_delay_ticks)
@@ -377,7 +384,9 @@ class PoliticalEconomy:
                     int(meta.get("effective_lag_ticks") or 1),
                     self.constitutional_sandbox.registry.required_lag_for(changes.keys(), requested_lag=1),
                 )
-                error = self._validate_policy_changes(changes, effective_lag_ticks=lag)
+                error = self._validate_policy_changes(
+                    changes, effective_lag_ticks=lag, effective_tick=tick + lag
+                )
                 if error:
                     return {"ok": False, "reason": error}
                 self._enact_bill(
@@ -510,6 +519,7 @@ class PoliticalEconomy:
         *,
         effective_lag_ticks: int | None = None,
         enforce_step_delta: bool = True,
+        effective_tick: int | None = None,
     ) -> str | None:
         if not isinstance(changes, dict):
             return "policy_changes must be a mapping"
@@ -520,17 +530,24 @@ class PoliticalEconomy:
         use_sandbox = self._uses_constitutional_sandbox(
             changes, effective_lag_ticks=effective_lag_ticks
         )
-        cur_values = {
-            key: self.constitutional_sandbox.current_value(
-                self.store, key, economy=self.economy
-            )
-            for key in sorted(changes)
-        }
-        error, _ = self.constitutional_sandbox.registry.validate_changes(
+        if not use_sandbox:
+            unknown = sorted(set(changes) - ALLOWED_POLICY_RULES)
+            if unknown:
+                return f"unsupported policy rules: {', '.join(unknown)}"
+            for key, value in changes.items():
+                if key in {"ai.mandatory_acquisition_disclosure", "ai.interoperability_remedy"}:
+                    if not isinstance(value, bool):
+                        return f"{key} must be boolean"
+                elif isinstance(value, bool) or not isinstance(value, (int, float)):
+                    return f"{key} must be numeric"
+            return None
+        error, _, _ = self.constitutional_sandbox.validate_scheduled_changes(
+            self.store,
             changes,
-            current_values=cur_values,
             effective_lag_ticks=effective_lag_ticks,
-            enforce_step_delta=bool(enforce_step_delta and use_sandbox),
+            effective_tick=effective_tick,
+            enforce_step_delta=enforce_step_delta,
+            economy=self.economy,
         )
         return error
 
@@ -599,8 +616,6 @@ class PoliticalEconomy:
             "salience_effect": salience,
             "disclosure_tick": tick + self.disclosure_delay,
         }
-        if message_id is not None:
-            event_payload["message_id"] = message_id
         self.store.log_event(tick, "lobbying_activity", event_payload, phase="EXECUTION",
             subject_type="bill", subject_id=data.get("bill_id"), importance=2.0)
         return {"ok": True, "activity_id": activity_id, "transaction_id": txn_id,

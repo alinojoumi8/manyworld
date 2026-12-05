@@ -541,7 +541,7 @@ class ConstitutionalSandbox:
             row = store.query_one(
                 "SELECT new_value_json FROM rule_revisions "
                 "WHERE rule_key=? AND status='active' "
-                "ORDER BY applied_tick DESC, id DESC LIMIT 1",
+                "ORDER BY applied_tick DESC, effective_tick DESC, id DESC LIMIT 1",
                 (rule_key,),
             )
             if row is not None:
@@ -596,6 +596,86 @@ class ConstitutionalSandbox:
             return json.loads(pr["value_json"])
         param = self.registry.get(rule_key)
         return param.default_value if param is not None else None
+
+    def projected_value_before(
+        self,
+        store: Store,
+        rule_key: str,
+        *,
+        effective_tick: int,
+        economy: Any = None,
+    ) -> Any:
+        """Return the value that will be active right before a new revision activates at ``effective_tick``."""
+        if self._has_table(store, "rule_revisions"):
+            pending_prev = store.query_one(
+                "SELECT new_value_json FROM rule_revisions "
+                "WHERE rule_key=? AND status='pending' AND effective_tick<=? "
+                "ORDER BY effective_tick DESC, id DESC LIMIT 1",
+                (rule_key, int(effective_tick)),
+            )
+            if pending_prev is not None:
+                return json.loads(pending_prev["new_value_json"])
+        return self.current_value(store, rule_key, economy=economy)
+
+    def validate_scheduled_changes(
+        self,
+        store: Store,
+        changes: Mapping[str, Any],
+        *,
+        effective_lag_ticks: int | None = None,
+        effective_tick: int | None = None,
+        enforce_step_delta: bool = True,
+        economy: Any = None,
+    ) -> tuple[str | None, dict[str, Any], dict[str, Any]]:
+        """Validate proposed changes against both active/pending predecessors and scheduled successors."""
+        if not isinstance(changes, Mapping) or not changes:
+            return "policy_changes must be a non-empty mapping", {}, {}
+        predecessors: dict[str, Any] = {}
+        for key in sorted(changes):
+            if effective_tick is not None:
+                predecessors[str(key)] = self.projected_value_before(
+                    store, str(key), effective_tick=int(effective_tick), economy=economy
+                )
+            else:
+                predecessors[str(key)] = self.current_value(
+                    store, str(key), economy=economy
+                )
+        err, normalized = self.registry.validate_changes(
+            changes,
+            current_values=predecessors,
+            effective_lag_ticks=effective_lag_ticks,
+            enforce_step_delta=enforce_step_delta,
+        )
+        if err:
+            return err, {}, {}
+        if (
+            enforce_step_delta
+            and effective_tick is not None
+            and self._has_table(store, "rule_revisions")
+        ):
+            for key, new_val in sorted(normalized.items()):
+                param = self.registry.get(key)
+                if param is None or param.max_step_delta is None or param.value_type == "bool":
+                    continue
+                next_pending = store.query_one(
+                    "SELECT id, effective_tick, new_value_json FROM rule_revisions "
+                    "WHERE rule_key=? AND status='pending' AND effective_tick>? "
+                    "ORDER BY effective_tick ASC, id ASC LIMIT 1",
+                    (key, int(effective_tick)),
+                )
+                if next_pending is not None:
+                    succ_val = json.loads(next_pending["new_value_json"])
+                    if not isinstance(succ_val, bool) and isinstance(succ_val, (int, float)):
+                        delta = abs(float(succ_val) - float(new_val))
+                        if delta > float(param.max_step_delta) + 1e-9:
+                            return (
+                                f"{key}={new_val} at tick {int(effective_tick)} would cause scheduled "
+                                f"revision #{int(next_pending['id'])} (tick {int(next_pending['effective_tick'])}, "
+                                f"value {succ_val}) to exceed constitutional max_step_delta {param.max_step_delta}",
+                                {},
+                                {},
+                            )
+        return None, normalized, predecessors
 
     def _insert_causal_link(
         self,
@@ -716,21 +796,19 @@ class ConstitutionalSandbox:
         lag = int(effective_lag_ticks)
         if lag < 1:
             raise ConstitutionalInvariantError("effective_lag_ticks must be >= 1")
-        cur_values = {
-            key: self.current_value(store, key, economy=economy)
-            for key in sorted(policy_changes)
-        }
-        err, normalized = self.registry.validate_changes(
+        effective_tick = int(tick) + lag
+        err, normalized, cur_values = self.validate_scheduled_changes(
+            store,
             policy_changes,
-            current_values=cur_values,
             effective_lag_ticks=lag,
+            effective_tick=effective_tick,
             enforce_step_delta=True,
+            economy=economy,
         )
         if err:
             raise ConstitutionalInvariantError(err)
 
         clean_msg_ids = sorted({int(m) for m in lobbying_message_ids if int(m) > 0})
-        effective_tick = int(tick) + lag
         created: list[dict[str, Any]] = []
 
         # Link legislative causal spine up to enactment:
@@ -951,12 +1029,19 @@ class ConstitutionalSandbox:
         elif rule_key == "civic_city.permit_office_capacity":
             if economy is not None and getattr(economy, "city", None) is not None:
                 economy.city.office_capacity = int(value)
-            if self._has_table(store, "city_places"):
+            if self._has_table(store, "places"):
                 store.execute(
-                    "UPDATE city_places SET capacity=? WHERE kind='licensing_office'",
+                    "UPDATE places SET capacity=? WHERE kind='licensing_office' AND active=1",
                     (int(value),),
                 )
-            applied_detail["target"] = "city.office_capacity"
+                if self._has_table(store, "agencies"):
+                    store.execute(
+                        "UPDATE agencies SET capacity=? WHERE id IN ("
+                        "SELECT owner_id FROM places WHERE kind='licensing_office' "
+                        "AND active=1 AND owner_type='agency' AND owner_id IS NOT NULL)",
+                        (float(value),),
+                    )
+            applied_detail["target"] = "places.capacity"
         elif rule_key == "communications.unseal_lag_ticks":
             if economy is not None and isinstance(getattr(economy, "config", None), dict):
                 economy.config.setdefault("communications", {})["unseal_lag_ticks"] = int(value)
@@ -1000,14 +1085,16 @@ class ConstitutionalSandbox:
                 else None
             )
             bill_id = int(row["bill_id"]) if row["bill_id"] is not None else None
+            live_prev_val = self.current_value(store, rule_key, economy=economy)
+            effective_prev_val = live_prev_val if live_prev_val is not None else prev_val
 
-            # Re-verify bounds & conservation invariants at activation time (defense in depth).
+            # Re-verify bounds, step limits against live active value, and conservation invariants.
             ok, err, normalized = self.registry.validate_proposal(
                 rule_key,
                 new_val,
-                current_value=prev_val,
+                current_value=effective_prev_val,
                 effective_lag_ticks=int(row["effective_lag_ticks"]),
-                enforce_step_delta=False,
+                enforce_step_delta=True,
             )
             if not ok:
                 raise ConstitutionalInvariantError(
@@ -1019,6 +1106,32 @@ class ConstitutionalSandbox:
                 "WHERE rule_key=? AND status='active' AND id<>?",
                 (rule_key, rev_id),
             )
+            subject_type = "bill" if bill_id is not None else "government"
+            subject_id = bill_id if bill_id is not None else 1
+            policy_rule_id = (
+                int(row["policy_rule_id"]) if row["policy_rule_id"] is not None else None
+            )
+            if policy_rule_id is not None and self._has_table(store, "policy_rules"):
+                pr_row = store.query_one(
+                    "SELECT id, status, bill_id FROM policy_rules WHERE id=?",
+                    (policy_rule_id,),
+                )
+                if pr_row is not None and str(pr_row["status"]) == "pending":
+                    store.update("policy_rules", policy_rule_id, status="active")
+                    store.log_event(
+                        tick,
+                        "policy_rule_effective",
+                        {
+                            "policy_rule_id": policy_rule_id,
+                            "rule_key": rule_key,
+                            "value": normalized,
+                            "bill_id": pr_row["bill_id"],
+                        },
+                        phase="NIGHT_CLOSE",
+                        subject_type=subject_type,
+                        subject_id=subject_id,
+                        importance=3.5,
+                    )
             effect = self._apply_parameter_effect(
                 store, tick, rule_key, normalized, economy=economy, record_metrics=True
             )
@@ -1031,8 +1144,6 @@ class ConstitutionalSandbox:
                         f"zero-sum ledger conservation failed after applying {rule_key}: {detail}"
                     )
 
-            subject_type = "bill" if bill_id is not None else "government"
-            subject_id = bill_id if bill_id is not None else 1
             applied_event_id = store.log_event(
                 tick,
                 "rule_revision_effective",
@@ -1042,7 +1153,7 @@ class ConstitutionalSandbox:
                     "pack_name": str(row["pack_name"]),
                     "rule_key": rule_key,
                     "bill_id": bill_id,
-                    "previous_value": prev_val,
+                    "previous_value": effective_prev_val,
                     "new_value": normalized,
                     "enacted_tick": int(row["enacted_tick"]),
                     "effective_lag_ticks": int(row["effective_lag_ticks"]),
@@ -1089,7 +1200,7 @@ class ConstitutionalSandbox:
                 "revision_key": str(row["revision_key"]),
                 "pack_name": str(row["pack_name"]),
                 "rule_key": rule_key,
-                "previous_value": prev_val,
+                "previous_value": effective_prev_val,
                 "new_value": normalized,
                 "tax_rate_bps": store.metric_latest("tax_rate_bps", 0.0),
                 "unemployment_benefit_cents": store.metric_latest("unemployment_benefit_cents", 0.0),
@@ -1135,21 +1246,105 @@ class ConstitutionalSandbox:
 
         return activated
 
+    @staticmethod
+    def _multiverse_fork_overrides(store: Store, economy: Any) -> tuple[int | None, set[str]]:
+        """Identify rule_keys overridden at a multiverse fork point so inherited revisions never clobber them."""
+        cfg = getattr(economy, "config", None) if economy is not None else None
+        if not isinstance(cfg, Mapping):
+            meta = store.get_meta()
+            cfg = json.loads(meta["config_json"] or "{}") if meta is not None else {}
+        mv = cfg.get("multiverse") if isinstance(cfg, Mapping) else None
+        if not isinstance(mv, Mapping):
+            return None, set()
+        raw_tick = mv.get("fork_tick")
+        if raw_tick is None or isinstance(raw_tick, bool):
+            return None, set()
+        try:
+            fork_tick = int(raw_tick)
+        except (TypeError, ValueError):
+            return None, set()
+        overrides = mv.get("policy_overrides")
+        if not isinstance(overrides, Mapping):
+            return fork_tick, set()
+        mapping = {
+            ("banks", "reserve_requirement_bps"): "banking.reserve_requirement_bps",
+            ("government", "tax_rate_bps"): "tax_rate_bps",
+            ("government", "unemployment_benefit_cents"): "unemployment_benefit_cents",
+            ("cognition", "flash_cost_cents"): "cognition.flash_cost_cents",
+            ("cognition", "premium_cap_fraction"): "cognition.premium_cap_fraction",
+            ("cognition", "study_cost_cents"): "cognition.study_cost_cents",
+            ("communications", "unseal_lag_ticks"): "communications.unseal_lag_ticks",
+        }
+        overridden: set[str] = set()
+        for (section, field), rule_key in mapping.items():
+            sec = overrides.get(section)
+            if isinstance(sec, Mapping) and field in sec:
+                overridden.add(rule_key)
+        return fork_tick, overridden
+
     def sync_active_revisions(self, store: Store, economy: Any) -> int:
         """Idempotently reapply active rule_revisions to live subsystems on resume/reload."""
         if not self._has_table(store, "rule_revisions"):
             return 0
+        fork_tick, fork_overridden = self._multiverse_fork_overrides(store, economy)
         rows = store.query(
             "SELECT rule_key, new_value_json, applied_tick, effective_tick "
-            "FROM rule_revisions WHERE status='active' ORDER BY effective_tick ASC, id ASC"
+            "FROM rule_revisions WHERE status='active' "
+            "ORDER BY applied_tick ASC, effective_tick ASC, id ASC"
         )
+        applied_count = 0
         for row in rows:
-            val = json.loads(row["new_value_json"])
+            rule_key = str(row["rule_key"])
             tick = int(row["applied_tick"] if row["applied_tick"] is not None else row["effective_tick"])
+            if (
+                fork_tick is not None
+                and rule_key in fork_overridden
+                and tick <= fork_tick
+            ):
+                continue
+            val = json.loads(row["new_value_json"])
             self._apply_parameter_effect(
-                store, tick, str(row["rule_key"]), val, economy=economy, record_metrics=False
+                store, tick, rule_key, val, economy=economy, record_metrics=False
             )
-        return len(rows)
+            applied_count += 1
+        return applied_count
+
+
+def effective_unseal_lag_as_of(
+    store: Any,
+    config: Mapping[str, Any] | None,
+    as_of_tick: int,
+) -> int | None:
+    """Resolve the active public unsealing lag at ``as_of_tick``, honoring constitutional revisions."""
+    has_tbl = store.query_one(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rule_revisions'"
+    )
+    if has_tbl is not None:
+        row = store.query_one(
+            "SELECT new_value_json FROM rule_revisions "
+            "WHERE rule_key='communications.unseal_lag_ticks' "
+            "AND applied_tick IS NOT NULL AND applied_tick<=? "
+            "ORDER BY applied_tick DESC, effective_tick DESC, id DESC LIMIT 1",
+            (int(as_of_tick),),
+        )
+        if row is not None:
+            try:
+                val = json.loads(row["new_value_json"])
+            except (TypeError, ValueError):
+                val = None
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+                return int(val)
+    if isinstance(config, Mapping):
+        comm = config.get("communications")
+        if isinstance(comm, Mapping):
+            raw = comm.get("unseal_lag_ticks")
+            if raw is not None and not isinstance(raw, bool):
+                try:
+                    lag = int(raw)
+                except (TypeError, ValueError):
+                    return None
+                return lag if lag >= 1 else None
+    return None
 
 
 def list_rule_revisions(
@@ -1173,21 +1368,27 @@ def list_rule_revisions(
         "SELECT * FROM rule_revisions WHERE enacted_tick <= ? ORDER BY enacted_tick ASC, id ASC",
         (tick,),
     )
-    # Reconstruct exact status AS OF `tick` (never leak future activation or supersession).
-    latest_active_by_key: dict[str, int] = {}
+    # Reconstruct exact status AS OF `tick` using activation order (applied_tick, effective_tick, id).
+    latest_active_by_key: dict[str, tuple[tuple[int, int, int], int]] = {}
     for row in rows:
         applied = row["applied_tick"]
         if applied is not None and int(applied) <= tick:
-            latest_active_by_key[str(row["rule_key"])] = int(row["id"])
+            rule_key = str(row["rule_key"])
+            rev_id = int(row["id"])
+            rank = (int(applied), int(row["effective_tick"]), rev_id)
+            prev = latest_active_by_key.get(rule_key)
+            if prev is None or rank > prev[0]:
+                latest_active_by_key[rule_key] = (rank, rev_id)
 
     out: list[dict[str, Any]] = []
     for row in rows:
         rev_id = int(row["id"])
         rule_key = str(row["rule_key"])
         applied = int(row["applied_tick"]) if row["applied_tick"] is not None and int(row["applied_tick"]) <= tick else None
+        active_entry = latest_active_by_key.get(rule_key)
         if applied is None:
             hist_status = "pending"
-        elif latest_active_by_key.get(rule_key) == rev_id:
+        elif active_entry is not None and active_entry[1] == rev_id:
             hist_status = "active"
         else:
             hist_status = "superseded"

@@ -7,12 +7,12 @@ from communications.policy import (
     CommunicationPolicy,
     MessageField,
     Principal,
-    unseal_lag_from_config,
 )
 from engine.civic_authority import agency_leaders_before_death
 from engine.packs.constitutional_rules import (
     GovernableParameterRegistry,
     build_rule_revision_markers,
+    effective_unseal_lag_as_of,
     list_rule_revisions,
 )
 from engine.store import load_json
@@ -556,6 +556,11 @@ def build_politics_law_workspace(store, *, as_of_tick: int) -> dict:
         row["status"] = latest_actions.get(bill_id, "introduced")
         row["current_version"] = latest_versions.get(bill_id, 1)
         _mask_future_ticks(row, tick, "executive_action_tick", "effective_tick")
+        meta = row.get("metadata")
+        if isinstance(meta, dict) and "lobbying_message_ids" in meta:
+            row["metadata"] = filter_public_bill_metadata(
+                store, meta, config=config, as_of_tick=tick
+            )
     versions = [_json_fields(row, "text_json") for row in _dicts(store.query(
         "SELECT id,bill_id,version,tick,summary,text_json FROM bill_versions "
         "WHERE tick<=? ORDER BY tick,id", (tick,)))]
@@ -680,23 +685,72 @@ def build_politics_law_workspace(store, *, as_of_tick: int) -> dict:
     }
 
 
-def _effective_unseal_lag_as_of(store, config: dict[str, Any], as_of_tick: int) -> int | None:
-    has_tbl = store.query_one(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rule_revisions'"
-    )
-    if has_tbl is not None:
-        row = store.query_one(
-            "SELECT new_value_json FROM rule_revisions "
-            "WHERE rule_key='communications.unseal_lag_ticks' "
-            "AND applied_tick IS NOT NULL AND applied_tick<=? "
-            "ORDER BY applied_tick DESC, id DESC LIMIT 1",
-            (int(as_of_tick),),
+def _filter_visible_message_ids(
+    store,
+    raw_ids: list[Any],
+    *,
+    config: dict[str, Any],
+    as_of_tick: int,
+    principal: Principal | None = None,
+) -> tuple[list[int], int]:
+    clean_ids = [
+        int(mid)
+        for mid in raw_ids
+        if not isinstance(mid, bool) and isinstance(mid, int) and int(mid) > 0
+    ]
+    if not clean_ids:
+        return [], 0
+    has_comm = (
+        store.query_one(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='comm_messages'"
         )
-        if row is not None:
-            val = load_json(row["new_value_json"], None)
-            if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
-                return int(val)
-    return unseal_lag_from_config(config)
+        is not None
+    )
+    if not has_comm:
+        return [], len(clean_ids)
+    viewer = principal or Principal(
+        "ordinary-dashboard",
+        unseal_lag_ticks=effective_unseal_lag_as_of(store, config, int(as_of_tick)),
+    )
+    policy = CommunicationPolicy(store)
+    visible: list[int] = []
+    sealed_count = 0
+    for mid in clean_ids:
+        decision = policy.can_read_field(viewer, mid, MessageField.EXISTENCE, int(as_of_tick))
+        if decision.allowed:
+            visible.append(mid)
+        else:
+            sealed_count += 1
+    return visible, sealed_count
+
+
+def filter_public_bill_metadata(
+    store,
+    metadata: dict[str, Any],
+    *,
+    config: dict[str, Any] | None = None,
+    as_of_tick: int,
+    principal: Principal | None = None,
+) -> dict[str, Any]:
+    """Filter sealed lobbying_message_ids out of bill metadata before exposing to public readers."""
+    if not isinstance(metadata, dict) or "lobbying_message_ids" not in metadata:
+        return metadata
+    stored = _config(store)
+    cfg = stored if stored else (config or {})
+    raw_ids = metadata.get("lobbying_message_ids")
+    if not isinstance(raw_ids, list):
+        filtered = {k: v for k, v in metadata.items() if k != "lobbying_message_ids"}
+        return filtered
+    visible, sealed_count = _filter_visible_message_ids(
+        store, raw_ids, config=cfg, as_of_tick=int(as_of_tick), principal=principal
+    )
+    out = dict(metadata)
+    out["lobbying_message_ids"] = visible
+    if sealed_count > 0:
+        out["sealed_lobbying_count"] = sealed_count
+    else:
+        out.pop("sealed_lobbying_count", None)
+    return out
 
 
 def build_public_rule_revisions(
@@ -713,28 +767,12 @@ def build_public_rule_revisions(
     revisions = list_rule_revisions(store, as_of_tick=tick)
     if not revisions:
         return []
-    viewer = principal or Principal(
-        "ordinary-dashboard",
-        unseal_lag_ticks=_effective_unseal_lag_as_of(store, cfg, tick),
-    )
-    has_comm = store.query_one(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='comm_messages'"
-    ) is not None
-    policy = CommunicationPolicy(store) if has_comm else None
     out: list[dict[str, Any]] = []
     for rev in revisions:
-        raw_ids = [int(mid) for mid in (rev.get("lobbying_message_ids") or [])]
-        if not raw_ids or policy is None:
-            out.append({**rev, "lobbying_message_ids": [], "sealed_lobbying_count": len(raw_ids)})
-            continue
-        visible_ids: list[int] = []
-        sealed_count = 0
-        for mid in raw_ids:
-            decision = policy.can_read_field(viewer, mid, MessageField.EXISTENCE, tick)
-            if decision.allowed:
-                visible_ids.append(mid)
-            else:
-                sealed_count += 1
+        raw_ids = list(rev.get("lobbying_message_ids") or [])
+        visible_ids, sealed_count = _filter_visible_message_ids(
+            store, raw_ids, config=cfg, as_of_tick=tick, principal=principal
+        )
         out.append({
             **rev,
             "lobbying_message_ids": visible_ids,

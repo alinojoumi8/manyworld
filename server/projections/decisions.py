@@ -26,6 +26,8 @@ def observer_event_payload(kind, payload):
         return {"service": payload.get("service"), "controller": payload.get("controller"),
                 "provider_calls": len(payload.get("calls", [])),
                 "cost_usd": sum(c.get("cost_usd", 0) for c in payload.get("calls", []))}
+    if kind == "lobbying_activity" and isinstance(payload, dict) and "message_id" in payload:
+        return {k: v for k, v in payload.items() if k != "message_id"}
     return decision_summary(payload) if kind == "typed_decision" else payload
 
 

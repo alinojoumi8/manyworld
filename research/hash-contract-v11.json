@@ -1,6 +1,6 @@
 {
   "id": "hash-contract-v11",
-  "schema_version": 30,
+  "schema_version": 27,
   "extends_contract": "hash-contract-v7",
   "schema_inventory_sha256": "db3384c893dd19c1fdaed9193eb88f374f9d2b9fb95bfbce0615694067de0869",
   "extension_tables": [
@@ -98,13 +98,16 @@
     "population_census",
     "project_interest_lots",
     "project_stewardships",
-    "rule_revisions",
     "runtime_tick_stats",
     "service_appointments",
     "service_cases",
     "time_allocations",
     "time_days",
     "time_plans",
+    "urban_construction_projects",
+    "urban_construction_receipts",
+    "urban_parcels",
+    "urban_projection_history",
     "wage_accruals",
     "wage_claim_holders",
     "wage_claim_novations",
@@ -310,6 +313,9 @@
     "trader_profiles",
     "trades",
     "transactions",
+    "urban_construction_projects",
+    "urban_construction_receipts",
+    "urban_parcels",
     "wage_accruals",
     "wage_claim_holders",
     "wage_claim_novations",
@@ -319,7 +325,8 @@
   "derived_tables": [
     "account_ledger_totals",
     "metrics",
-    "projection_commits"
+    "projection_commits",
+    "urban_projection_history"
   ],
   "excluded_tables": [
     "counterfactual_experiments",
@@ -439,6 +446,11 @@
     "time_allocations": [
       "request_json",
       "result_json"
+    ],
+    "urban_construction_receipts": [
+      "request_key",
+      "payload_json",
+      "result_json"
     ]
   },
   "default_export_pseudonym_columns": {
@@ -545,5 +557,8 @@
     "project_interest_lots",
     "project_stewardships",
     "wage_claim_novations"
+  ],
+  "constitutional_tables": [
+    "rule_revisions"
   ]
 }

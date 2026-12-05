@@ -13,6 +13,7 @@ from .constitutional_rules import (
     GovernableParameterRegistry,
     build_rule_revision_markers,
     default_governable_parameters,
+    effective_unseal_lag_as_of,
     list_rule_revisions,
 )
 from .estates import ESTATE_MODULE_ATTRS, EstatesPack
@@ -66,5 +67,6 @@ __all__ = [
     "build_rule_revision_markers",
     "default_domain_packs",
     "default_governable_parameters",
+    "effective_unseal_lag_as_of",
     "list_rule_revisions",
 ]

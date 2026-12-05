@@ -60,8 +60,6 @@ def _contract_for_database(database: Any) -> dict:
     except (sqlite3.Error, TypeError, ValueError, json.JSONDecodeError):
         semantics = 0
         config = {}
-    if semantics >= 13 and config.get("urban_development", {}).get("enabled"):
-        return load_hash_contract(URBAN_CONTRACT_PATH)
     has_rule_revisions = False
     try:
         if connection.execute(
@@ -75,6 +73,8 @@ def _contract_for_database(database: Any) -> dict:
         has_rule_revisions = False
     if has_rule_revisions or bool((config.get("political_model") or {}).get("constitutional_sandbox")):
         return load_hash_contract(CONSTITUTIONAL_CONTRACT_PATH)
+    if semantics >= 13 and config.get("urban_development", {}).get("enabled"):
+        return load_hash_contract(URBAN_CONTRACT_PATH)
     return load_hash_contract(CURRENT_CONTRACT_PATH if semantics >= 20 else
                               V6_CONTRACT_PATH if semantics >= 19 else
                               V5_CONTRACT_PATH if semantics >= 18 else

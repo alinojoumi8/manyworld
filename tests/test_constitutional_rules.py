@@ -637,6 +637,15 @@ def test_full_causal_chain_lobbying_dm_to_macro_shift_and_unsealing_privacy(tmp_
                 assert rev_t2["lobbying_message_ids"] == []
                 assert rev_t2["sealed_lobbying_count"] == 2
                 assert [m["kind"] for m in data_t2["rule_revision_markers"]] == ["enacted"]
+                # Bills metadata and public events must also hide sealed lobbying IDs!
+                bill_meta_t2 = data_t2["bills"][0]["metadata"]
+                assert bill_meta_t2["lobbying_message_ids"] == []
+                assert bill_meta_t2["sealed_lobbying_count"] == 2
+                events_t2 = client.get(
+                    "/api/v2/events", params={"tick": 2, "filters": "lobbying_activity"}
+                ).json()["data"]["items"]
+                assert events_t2
+                assert all("message_id" not in ev["payload"] for ev in events_t2)
 
                 # At tick=4: regime effective, DM1 unsealed (4 - 1 = 3 >= 3), DM2 still sealed (4 - 2 = 2 < 3).
                 resp_t4 = client.get("/api/v2/constitutional/revisions", params={"tick": 4})
@@ -657,6 +666,8 @@ def test_full_causal_chain_lobbying_dm_to_macro_shift_and_unsealing_privacy(tmp_
                 assert rev_t5["lobbying_message_ids"] == sorted([msg1_id, msg2_id])
                 assert rev_t5["sealed_lobbying_count"] == 0
                 assert data_t5["registry"]["parameter_count"] == 15
+                ws_t5 = client.get("/api/v2/workspaces/politics-law", params={"tick": 5}).json()["data"]
+                assert ws_t5["bills"][0]["metadata"]["lobbying_message_ids"] == sorted([msg1_id, msg2_id])
         finally:
             if hasattr(app.state, "operator_workspace"):
                 app.state.operator_workspace.close()
@@ -668,3 +679,302 @@ def test_full_causal_chain_lobbying_dm_to_macro_shift_and_unsealing_privacy(tmp_
         )
     finally:
         store.close()
+
+
+def test_codex_review_invariants_legacy_overlap_activation_places_unsealing_and_disabled_politics(
+    tmp_path: Path,
+):
+    """Covers Codex review findings:
+    - Legacy policy validation preserved outside constitutional_sandbox
+    - Overlapping pending bills cannot bypass max_step_delta and record true predecessor
+    - Activation-order reconstruction when earlier-enacted revision activates later
+    - civic_city.permit_office_capacity updates persisted places.capacity
+    - Revised communications.unseal_lag_ticks applies to ordinary /communications/messages readers
+    - Linked policy_rules activate even when political_model.enabled is False
+    - Combined urban_development + constitutional_sandbox hashes under hash-contract-v11
+    """
+    # 1. Legacy non-sandbox validation still permits historical tax_rate_bps=5000.
+    legacy_cfg = _constitutional_config(seed=75, n_citizens=8)
+    legacy_cfg["engine_semantics_version"] = 7
+    legacy_cfg["city"]["enabled"] = False
+    legacy_cfg["living_world"]["enabled"] = False
+    legacy_cfg["cognition"]["enabled"] = False
+    legacy_cfg["political_model"]["constitutional_sandbox"] = False
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    lstore, lworld, _ = open_run(legacy_cfg, resume=None, replay=None, data_dir=legacy_dir)
+    try:
+        assert lworld.economy.politics._validate_policy_changes({"tax_rate_bps": 5000}) is None
+    finally:
+        lstore.close()
+
+    # 2. Overlapping step limits, activation ordering, places.capacity, revised unseal lag, and urban+constitutional hashing.
+    cfg = _constitutional_config(seed=76, n_citizens=12, unseal_lag_ticks=3)
+    cfg.setdefault("urban_development", {})["enabled"] = True
+    main_dir = tmp_path / "main"
+    main_dir.mkdir()
+    store, world, _ = open_run(cfg, resume=None, replay=None, data_dir=main_dir)
+    try:
+        sponsor = int(
+            store.scalar(
+                "SELECT agent_id FROM legislators WHERE chamber='house' AND active=1 ORDER BY seat_number LIMIT 1"
+            )
+        )
+        executive = int(
+            store.scalar("SELECT id FROM agents WHERE role='executive' AND alive=1 LIMIT 1")
+        )
+        comm = CommunicationService(store, cfg)
+        delivery = CommunicationDelivery(store, cfg)
+
+        # Overlapping tax bills both targeting tick 10 (initial 1500, max_step_delta=2500):
+        # Bill A -> 4000 (+2500 OK), then Bill B -> 0 (-4000 from 4000 -> MUST FAIL CLOSED!),
+        # then Bill C -> 3000 (-1000 from 4000 -> OK, records previous_value=4000!).
+        b_a = world.economy.politics.sponsor_bill(
+            1, sponsor,
+            {"title": "Tax Jump A", "topic": "finance", "policy_changes": {"tax_rate_bps": 4000}, "effective_lag_ticks": 9},
+        )
+        assert b_a["ok"] is True
+        _pass_bill_through_legislature(world, int(b_a["bill_id"]), tick=1)
+        assert world.economy.politics.executive_action(1, executive, int(b_a["bill_id"]), "sign")["ok"] is True
+
+        b_bad = world.economy.politics.sponsor_bill(
+            1, sponsor,
+            {"title": "Overlap Bypass B", "topic": "finance", "policy_changes": {"tax_rate_bps": 0}, "effective_lag_ticks": 9},
+        )
+        assert b_bad["ok"] is False
+        assert "max_step_delta" in b_bad["reason"]
+
+        b_c = world.economy.politics.sponsor_bill(
+            1, sponsor,
+            {"title": "Overlap Valid C", "topic": "finance", "policy_changes": {"tax_rate_bps": 3000}, "effective_lag_ticks": 9},
+        )
+        assert b_c["ok"] is True
+        _pass_bill_through_legislature(world, int(b_c["bill_id"]), tick=1)
+        assert world.economy.politics.executive_action(1, executive, int(b_c["bill_id"]), "sign")["ok"] is True
+
+        # Out-of-order enactment vs activation on banking.reserve_requirement_bps:
+        # Enacted tick 1 with lag 10 -> effective tick 11 (1800)
+        # Enacted tick 2 with lag 2  -> effective tick 4  (1400)
+        # Note: |1400 - 1000| = 400 <= 2000 and |1800 - 1400| = 400 <= 2000!
+        b_slow = world.economy.politics.sponsor_bill(
+            1, sponsor,
+            {
+                "title": "Slow Reserve",
+                "topic": "finance",
+                "policy_changes": {
+                    "banking.reserve_requirement_bps": 1800,
+                    "civic_city.permit_office_capacity": 12,
+                },
+                "effective_lag_ticks": 10,
+            },
+        )
+        assert b_slow["ok"] is True
+        _pass_bill_through_legislature(world, int(b_slow["bill_id"]), tick=1)
+        assert world.economy.politics.executive_action(1, executive, int(b_slow["bill_id"]), "sign")["ok"] is True
+
+        b_fast = world.economy.politics.sponsor_bill(
+            2, sponsor,
+            {
+                "title": "Fast Reserve & Longer Unseal Lag",
+                "topic": "finance",
+                "policy_changes": {
+                    "banking.reserve_requirement_bps": 1400,
+                    "communications.unseal_lag_ticks": 5,
+                },
+                "effective_lag_ticks": 2,
+            },
+        )
+        assert b_fast["ok"] is True
+        _pass_bill_through_legislature(world, int(b_fast["bill_id"]), tick=2)
+        assert world.economy.politics.executive_action(2, executive, int(b_fast["bill_id"]), "sign")["ok"] is True
+
+        # Send private DM at tick 2 (delivered at tick 3).
+        # Original unseal_lag_ticks=3 would unseal at tick 5, but revised lag=5 (effective tick 4)
+        # must keep it SEALED at tick 5 and tick 6, and unseal it at tick 7!
+        dm = comm.send(
+            2,
+            sponsor,
+            {
+                "audience": {"kind": "direct", "agent_ids": [executive]},
+                "subject": "Lag Test Secret",
+                "body": "Must stay sealed until tick 7 under revised lag 5.",
+            },
+            phase="EXECUTION",
+        )
+        assert dm["ok"] is True
+        dm_id = int(dm["message_id"])
+
+        for t in range(1, 12):
+            delivery.deliver_due(t)
+            world.economy.politics.run_nightly(t)
+        store.set_meta(tick=11, status="paused")
+        store.commit()
+
+        # Verify persisted places.capacity updated to 12 for licensing offices!
+        capacities = [
+            int(r["capacity"])
+            for r in store.query("SELECT capacity FROM places WHERE kind='licensing_office' AND active=1")
+        ]
+        assert capacities and all(cap == 12 for cap in capacities)
+
+        # Verify activation-order reconstruction at tick 11: slow revision (1800, enacted tick 1,
+        # effective tick 11) MUST be active, while fast revision (1400, enacted tick 2, effective tick 4)
+        # MUST be superseded!
+        revs_11 = [
+            r for r in list_rule_revisions(store, as_of_tick=11)
+            if r["rule_key"] == "banking.reserve_requirement_bps"
+        ]
+        status_by_val = {r["new_value"]: r["status"] for r in revs_11}
+        assert status_by_val == {1800: "active", 1400: "superseded"}
+
+        # Verify overlapping tax_rate_bps bill C recorded actual predecessor 4000!
+        tax_revs = [
+            r for r in list_rule_revisions(store, as_of_tick=11)
+            if r["rule_key"] == "tax_rate_bps"
+        ]
+        assert [(r["previous_value"], r["new_value"], r["status"]) for r in tax_revs] == [
+            (1500, 4000, "superseded"),
+            (4000, 3000, "active"),
+        ]
+
+        # Verify revised unseal_lag_ticks=5 is enforced on /api/v2/communications/messages/{id}!
+        app = FastAPI()
+        install_v2_routes(
+            app,
+            SimpleNamespace(store=store, config=cfg, economy=world.economy),
+            SimpleNamespace(hosted_safe=False),
+        )
+        try:
+            with TestClient(app) as client:
+                # At tick 5 (5 - 2 = 3 < revised lag 5): MUST return 404 (sealed!)
+                assert client.get(f"/api/v2/communications/messages/{dm_id}", params={"tick": 5}).status_code == 404
+                # At tick 6 (6 - 2 = 4 < revised lag 5): STILL 404!
+                assert client.get(f"/api/v2/communications/messages/{dm_id}", params={"tick": 6}).status_code == 404
+                # At tick 7 (7 - 2 = 5 >= revised lag 5): NOW unsealed and readable!
+                r7 = client.get(f"/api/v2/communications/messages/{dm_id}", params={"tick": 7})
+                assert r7.status_code == 200
+                assert "revised lag 5" in r7.json()["data"]["body_text"]
+        finally:
+            if hasattr(app.state, "operator_workspace"):
+                app.state.operator_workspace.close()
+
+        # Verify combined urban_development + constitutional_sandbox verifies under hash-contract-v11!
+        contract = verify_hash_contract(store)
+        assert contract["contract_id"] == "hash-contract-v11"
+        assert "urban_parcels" in contract["tables"]["authoritative"]
+        assert "rule_revisions" in contract["tables"]["authoritative"]
+    finally:
+        store.close()
+
+    # 3. With political_model.enabled=False, constitutional shocks still activate linked policy_rules rows!
+    nopol_cfg = _constitutional_config(
+        seed=77,
+        n_citizens=8,
+        shocks=[
+            {
+                "kind": "policy_rule_change",
+                "trigger": "shock",
+                "tick": 2,
+                "label": "Competition Tightening Shock",
+                "params": {
+                    "effective_lag_ticks": 2,
+                    "changes": {"competition.hhi_threshold": 1200.0},
+                },
+            }
+        ],
+    )
+    nopol_cfg["political_model"]["enabled"] = False
+    nopol_cfg["city"]["enabled"] = False
+    nopol_cfg["living_world"]["enabled"] = False
+    nopol_dir = tmp_path / "nopol"
+    nopol_dir.mkdir()
+    np_store, np_world, _ = open_run(nopol_cfg, resume=None, replay=None, data_dir=nopol_dir)
+    try:
+        async def _step4() -> None:
+            for _ in range(4):
+                await np_world.step()
+        asyncio.run(_step4())
+        assert np_world.economy.politics.active_policy("competition.hhi_threshold") == 1200.0
+    finally:
+        np_store.close()
+
+
+def test_multiverse_fork_overrides_win_over_inherited_active_rule_revisions(tmp_path: Path):
+    """Declared multiverse fork policy_overrides must not be clobbered by inherited active rule_revisions."""
+    from world.multiverse import fork_branch
+
+    cfg = _constitutional_config(seed=78, n_citizens=10)
+    cfg["city"]["enabled"] = False
+    cfg["living_world"]["enabled"] = False
+    cfg["checkpoint_every"] = 1
+    parent_dir = tmp_path / "runs"
+    parent_dir.mkdir()
+    store, world, _ = open_run(cfg, resume=None, replay=None, data_dir=parent_dir)
+    try:
+        sponsor = int(
+            store.scalar(
+                "SELECT agent_id FROM legislators WHERE chamber='house' AND active=1 ORDER BY seat_number LIMIT 1"
+            )
+        )
+        executive = int(
+            store.scalar("SELECT id FROM agents WHERE role='executive' AND alive=1 LIMIT 1")
+        )
+        bill = world.economy.politics.sponsor_bill(
+            1,
+            sponsor,
+            {
+                "title": "Parent Regime Shift",
+                "topic": "finance",
+                "policy_changes": {
+                    "cognition.flash_cost_cents": 8_000,
+                    "banking.reserve_requirement_bps": 1800,
+                },
+                "effective_lag_ticks": 2,
+            },
+        )
+        assert bill["ok"] is True
+        _pass_bill_through_legislature(world, int(bill["bill_id"]), tick=1)
+        assert world.economy.politics.executive_action(1, executive, int(bill["bill_id"]), "sign")["ok"] is True
+
+        async def _step4() -> None:
+            for _ in range(4):
+                await world.step()
+
+        asyncio.run(_step4())
+        store.set_meta(status="paused")
+        store.commit()
+        assert int(world.economy.cognition.p["flash_cost_cents"]) == 8_000
+        assert (
+            int(store.scalar("SELECT reserve_requirement_bps FROM banks WHERE status='open' ORDER BY id LIMIT 1"))
+            == 1800
+        )
+
+        fork_result = fork_branch(
+            store,
+            fork_tick=4,
+            label="Override Compute & Reserves",
+            policy_overrides={
+                "cognition": {"flash_cost_cents": 12_000},
+                "banks": {"reserve_requirement_bps": 1400},
+            },
+            advance_ticks=1,
+        )
+    finally:
+        store.close()
+
+    child_run_id = fork_result["run_id"]
+    child_store, child_world, _ = open_run(
+        cfg, resume=child_run_id, replay=None, data_dir=parent_dir
+    )
+    try:
+        assert int(child_world.economy.cognition.p["flash_cost_cents"]) == 12_000
+        assert (
+            int(
+                child_store.scalar(
+                    "SELECT reserve_requirement_bps FROM banks WHERE status='open' ORDER BY id LIMIT 1"
+                )
+            )
+            == 1400
+        )
+    finally:
+        child_store.close()

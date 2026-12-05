@@ -814,6 +814,10 @@ def _table_digest(
         # v029_memories_fts adds a derived FTS5 index; pre-v29 historical DBs
         # remain exact without upgrading the recorded source database.
         omitted.append("29")
+        # v030_constitutional_rule_revisions adds an additive table; pre-v30
+        # historical DBs remain exact without upgrading the recorded source database.
+        if not _constitutional_enabled(conn):
+            omitted.append("30")
         where = " WHERE version NOT IN (" + ",".join(omitted) + ")" if omitted else ""
     order = " ORDER BY id" if "id" in all_columns else ""
     selected = ",".join(f'"{column}"' for column in columns)
