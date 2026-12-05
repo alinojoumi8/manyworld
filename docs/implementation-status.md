@@ -1,8 +1,8 @@
 # Manyworld — Implementation Status & PRD Gap Assessment
 
-> **Current assessment date:** 2026-09-17
+> **Current assessment date:** 2026-12-05
 >
-> **Maintained maximum contract for new runs:** schema 27 / semantics 20
+> **Maintained maximum contract for new runs:** schema 30 / semantics 20
 >
 > **Status authority:** this file is the single maintained release-status
 > ledger. Root and World OS specifications define behavior and intended
@@ -11,8 +11,43 @@
 > “released,” “shipped,” or “provider-ready.”
 >
 > **Compatibility boundary:** stored historical runs retain their recorded
-> schema and semantics. Supporting schema 27 / semantics 20 for new runs does
+> schema and semantics. Supporting schema 30 / semantics 20 for new runs does
 > not rewrite or upgrade historical evidence.
+
+## Baseline reconciliation & Roadmap v2 Phases 1–3 — 2026-12-05 (`MW-8`)
+
+On 2026-12-05, integration PR `#155` landed the Starnet City UI redesign
+(`#145`) and the full Roadmap v2 Phases 1–3 stack (`#147`–`#154`) into `main`
+at merge commit `9b69525746d71635e5845deee355ea5d660b3309` (tree
+`1eb914c58ae103782403a772b19d3083da3ad027`, 28/28 GitHub Actions CI checks
+passing, 0 unresolved review threads, no force-push or rewrite of historical
+receipts). Schema migrations 28–30 are additive and remain replay-compatible
+with historical v1–v27 databases.
+
+### Current delivery map (Jira project `MW`)
+
+| Track / Jira | State on `main` (`9b69525`) | Evidence / rollout boundary |
+|---|---|---|
+| Starnet City UI (`#145`) & Phase 1 `v0.1.0` Unsealing Vault (`MW-39`, `#147`) | **Locally verified** (`Done`) | Implemented and verified locally + CI; separate from `production-v1` hosting gates |
+| Phase 2A Multiverse Fork, Split-Timeline Diff & 3D Delta Overlay (`MW-45`, `#148`) | **Locally verified** (`Done`) | Non-destructive checkpoint forks, per-branch `compare_tick` unsealing policy, 3D delta overlay |
+| Phase 2B In-Memory `WorldState`, Batched Commits, FTS5 & DuckDB (`MW-46`, `#149`) | **Locally verified** (`Done`) | Schema 28–29 additive surfaces; exact replay preserved |
+| Phase 2C Kernel v2 Domain Packs, Hard Ledger Invariants & Ratchet (`MW-47`, `#150`) | **Locally verified** (`Done`) | Modular Domain Packs + `ruff`/`pyright` CI ratchet |
+| Phase 2D Manyworld Arena SDK (Python/TS/MCP) & Offline `.world` Verifier (`MW-48`, `#151`) | **Locally verified** (`Done`) | Local SDK, benchmark tracks, offline verification |
+| Phase 3A Narrative Director, Public Spectator & `SeasonBroadcastView` (`MW-49`, `#152`) | **Rollout-gated** (`Review`) | Code and 14-day local rehearsal verified on `main`; live 24/7 hosted season deployment awaits separate hosting/spend approval |
+| Phase 3B Parallel Counterfactual Studio & Coupling-Gain Diagnostics (`MW-50`, `#153`) | **Locally verified** (`Done`) | Multi-seed worker pool, DuckDB/Parquet rollups, bootstrap & coupling-gain (`γ`) diagnostics |
+| Phase 3C Constitutional Sandbox (`MW-51`, `#154`) | **Locally verified** (`Done`) | Schema 30 `rule_revisions`, declarative Governable Parameter Registry, historical replay-gated |
+| Hardening & dependency verification (`MW-9`) | **Locally verified** (`Done`) | Fresh `pip-audit` (0 vulns), `npm audit` (0 vulns), hardening/replay suites, `gitleaks 8.30.1` (1,212 commits, 0 leaks) bound to `9b69525` |
+| Baseline reconciliation, candidate freeze & 9-gate `reproducibility-v1` (`MW-1`, `MW-8`, `MW-10`, `MW-11`) | **In Progress** | Next milestone: close `MW-8`, freeze clean candidate (`MW-10`), assemble offline 9-gate `reproducibility-v1` package (`MW-11`) |
+| City/Price Lab workflow & W9 scale validation (`MW-6`: `MW-32`, `MW-33`, `MW-35`, `MW-36`) | **In Progress** / **Planned** | Local/zero-spend validation tracks; paid arms remain separately gated |
+| Hosted deployment, independent connectors, paid LLM calibration & 365-day acceptance (`MW-2`, `MW-3`, `MW-4`, `MW-7`) | **Rollout-gated** | Held pending separate operational/spend approval per [release-readiness-go-no-go.md](release-readiness-go-no-go.md) |
+
+### Branch, worktree & open PR disposition (non-destructive)
+
+- **Preserved legacy branches & worktrees:** `JEV` (`09fd83f`, historical pre-v4 draft), `archive/builder-workspace-sink`, `archive/frontier-v1`, `archive/semantics-21-population-draft`, and all 30 existing local/Codex worktrees are preserved untouched (zero destructive branch or worktree deletions).
+- **Superseded PRs:** `#145` auto-merged via `#155`; `#147`–`#154` closed as landed in `#155` without deleting remote branches.
+- **Deferred for Milestone 2 (immediately after `MW-10`/`MW-11` baseline freeze):** The linear 22-commit draft stack `#132 → #138 → #139 → #140 → #141 → #142 → #143` (1000-tick buffer profile, replay memory bounding, runtime responsiveness, staged/incremental checkpoints, SQLite SIGBUS isolation, parallel initial-base writes; currently rooted on pre-PR `#155` `42805ff`) is scheduled for clean rebase/integration onto `main` immediately after `MW-10`/`MW-11` complete.
+- **Open Dependabot PRs (`#133`–`#137`, `#144`, `#146`):** Deferred past the `MW-10`/`MW-11` freeze; `#136` (`react-router 8.4.0`) is already superseded by `react-router 8.5.3` on `main`.
+- **Planning record:** Agreed milestone sequence is **(1)** close `MW-8` → freeze `MW-10` → pass all nine `reproducibility-v1` gates (`MW-11`), followed by **(2)** integrate the `#132`–`#143` incremental-checkpoint/scale stack onto `main`. Formal delivery assignees, effort estimates, and calendar target dates remain **undecided / pending planning**.
 
 ## Local `v0.1.0` vertical slice — Unsealing, flagship scenario & hardening
 
