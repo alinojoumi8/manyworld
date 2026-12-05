@@ -77,8 +77,6 @@ class DailyTime:
             "ON m.agent_id=a.id AND m.left_tick IS NULL LEFT JOIN guardianships g "
             "ON g.child_agent_id=a.id AND g.ended_tick IS NULL "
             "WHERE m.household_id=? AND a.alive=1 AND a.age<18 ORDER BY a.id", (member["household_id"],))
-        if self.e.engine_semantics_version >= 21:
-            rows = [row for row in rows if self.e.population.is_available(int(row['id']))]
         return [int(row["id"]) for row in rows if
                 (row["guardian_agent_id"] == agent_id if named is None else row["id"] in named)]
 
@@ -86,8 +84,6 @@ class DailyTime:
         if not self.enabled:
             raise TimeBudgetError("time plans require semantics 18")
         self._adult(agent_id)
-        if self.e.engine_semantics_version >= 21 and not self.e.population.is_local(agent_id, tick):
-            raise TimeBudgetError("outside people cannot submit a local time plan")
         key = action["request_key"]
         if not isinstance(key, str) or not key.strip() or len(key) > 96:
             raise TimeBudgetError("request_key must contain 1 to 96 characters")
@@ -162,8 +158,6 @@ class DailyTime:
             return
         with self.store.savepoint("prepare_person_day"):
             people = self.store.query("SELECT * FROM agents WHERE alive=1 ORDER BY id")
-            if self.e.engine_semantics_version >= 21:
-                people = [person for person in people if self.e.population.is_local(person["id"], tick)]
             for person in people:
                 plan = self.plan_at(person["id"], tick)
                 self.store.insert("time_days", tick=tick, agent_id=person["id"],
@@ -171,8 +165,6 @@ class DailyTime:
             for child in self.store.query(
                     "SELECT a.id,m.household_id FROM agents a JOIN household_memberships m ON m.agent_id=a.id "
                     "AND m.left_tick IS NULL WHERE a.alive=1 AND a.age<18 ORDER BY a.id"):
-                if self.e.engine_semantics_version >= 21 and not self.e.population.is_local(child["id"], tick):
-                    continue
                 self.store.insert("child_care_days", tick=tick, child_id=child["id"],
                     household_id=child["household_id"], required_minutes=self.e.households.p["care_minutes_per_child"])
             for move in self.store.query("SELECT * FROM migrations WHERE status='completed' AND completed_tick=? ORDER BY id", (tick,)):

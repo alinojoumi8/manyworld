@@ -28,3 +28,4 @@ runtime:
   writer_lease_seconds: 30
   snapshot_interval_ticks: 5
   shutdown_grace_seconds: 30
+  worker_mode: process

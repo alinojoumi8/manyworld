@@ -218,15 +218,21 @@ class Bank:
                 recovered += seize
 
         charged_off = outstanding - recovered
+        ledger_charged_off = charged_off
         if self.engine_semantics_version >= 7 and charged_off > 0:
             equity_acct = int(bank["equity_account_id"])
             currency_code = str(bank["currency_code"] or "USD").upper()
             loss_acct = self.ledger.system_account(
                 SYS_LOSS, currency_code=currency_code)
-            self.ledger.post(tick, "loan_loss_chargeoff", [
-                Leg(equity_acct, -charged_off, "unrecovered loan principal"),
-                Leg(loss_acct, charged_off, "loan principal written off"),
-            ], memo=f"charge off loan {loan_id}")
+            equity_debit = charged_off
+            if self.ledger.enforce_non_negative_balances and not self.ledger.allow_negative_equity:
+                equity_debit = min(charged_off, max(0, self.ledger.balance(equity_acct)))
+            ledger_charged_off = equity_debit
+            if equity_debit > 0:
+                self.ledger.post(tick, "loan_loss_chargeoff", [
+                    Leg(equity_acct, -equity_debit, "unrecovered loan principal"),
+                    Leg(loss_acct, equity_debit, "loan principal written off"),
+                ], memo=f"charge off loan {loan_id}")
         self.store.update("loans", loan_id, outstanding_cents=0, status="default")
         payload = {
             "loan_id": loan_id, "bank_id": int(loan["bank_id"]),
@@ -234,13 +240,52 @@ class Bank:
             "charged_off_cents": charged_off, "recovered_cents": recovered}
         if self.engine_semantics_version >= 7:
             payload["net_charged_off_cents"] = charged_off
+            if ledger_charged_off != charged_off:
+                payload["ledger_charged_off_cents"] = ledger_charged_off
         self.store.log_event(tick, "loan_default", payload,
             phase="NIGHT_CLOSE", subject_type=loan["borrower_type"],
             subject_id=int(loan["borrower_id"]), importance=3.0)
 
     # ── liquidity + failure (TECH-SPEC §9) ───────────────────────────────────
+    def clearing_overdraft_cents(self, bank_id: int) -> int:
+        row = self.store.query_one(
+            "SELECT balance_cents FROM accounts WHERE owner_type='bank' AND owner_id=? "
+            "AND kind='clearing_payable' ORDER BY id LIMIT 1",
+            (int(bank_id),),
+        )
+        if row is None:
+            return 0
+        return max(0, -int(row["balance_cents"]))
+
+    def settle_clearing_overdraft(self, tick: int, bank_id: int) -> int:
+        bank = self.get(bank_id)
+        if not bank:
+            return 0
+        row = self.store.query_one(
+            "SELECT id, balance_cents FROM accounts WHERE owner_type='bank' AND owner_id=? "
+            "AND kind='clearing_payable' AND balance_cents < 0 ORDER BY id LIMIT 1",
+            (int(bank_id),),
+        )
+        if row is None:
+            return 0
+        overdraft = -int(row["balance_cents"])
+        reserve_acct = int(bank["reserve_account_id"])
+        pay = min(overdraft, max(0, self.ledger.balance(reserve_acct)))
+        if pay <= 0:
+            return 0
+        self.ledger.post(
+            tick,
+            "clearing_settlement",
+            [
+                Leg(reserve_acct, -pay, "settle interbank clearing overdraft"),
+                Leg(int(row["id"]), pay, "interbank clearing settled"),
+            ],
+            memo=f"settle clearing overdraft bank {bank_id}",
+        )
+        return pay
+
     def can_settle_outflow(self, bank_id: int, amount_cents: int) -> bool:
-        return self.reserves(bank_id) >= amount_cents
+        return (self.reserves(bank_id) - self.clearing_overdraft_cents(bank_id)) >= amount_cents
 
     def attempt_liquidity_support(
             self, tick: int, bank_id: int, shortfall_cents: int,
@@ -288,6 +333,7 @@ class Bank:
             if lend > 0:
                 self.ledger.transfer(tick, int(ob["reserve_account_id"]), reserve_acct, lend,
                                      kind="interbank_loan", memo=f"interbank to bank {bank_id}")
+                self.settle_clearing_overdraft(tick, bank_id)
                 self.store.log_event(tick, "interbank_loan", {
                     "from_bank": int(ob["id"]), "to_bank": bank_id, "amount_cents": lend},
                     phase=phase, importance=2.0)
@@ -296,7 +342,8 @@ class Bank:
                 return True
 
         # 2) Central bank lender of last resort.
-        solvent = (self.reserves(bank_id) + self.outstanding_loans(bank_id)) >= self.deposits(bank_id)
+        net_reserves = self.reserves(bank_id) - self.clearing_overdraft_cents(bank_id)
+        solvent = (net_reserves + self.outstanding_loans(bank_id)) >= self.deposits(bank_id)
         if require_authorized_decision:
             request_event_id = self.request_liquidity_support(
                 tick, bank_id, shortfall_cents, phase=phase, source=source)
@@ -315,6 +362,7 @@ class Bank:
                 return False
             self.ledger.transfer(tick, central_bank_reserve_acct, reserve_acct, shortfall_cents,
                                  kind="lolr", memo=f"central bank LOLR to bank {bank_id}")
+            self.settle_clearing_overdraft(tick, bank_id)
             self.store.log_event(tick, "lolr_granted", {
                 "bank_id": bank_id, "amount_cents": shortfall_cents}, phase=phase,
                 subject_type="bank", subject_id=bank_id, importance=3.0)
@@ -338,7 +386,7 @@ class Bank:
         if not bank or bank["status"] != "open":
             raise ValueError("liquidity support requires an open bank")
         amount = max(1, int(shortfall_cents))
-        reserves = self.reserves(bank_id)
+        net_reserves = self.reserves(bank_id) - self.clearing_overdraft_cents(bank_id)
         deposits = self.deposits(bank_id)
         loan_assets = self.outstanding_loans(bank_id)
         with self.store.savepoint(f"liquidity_request_{tick}_{bank_id}"):
@@ -346,10 +394,10 @@ class Bank:
                 tick, "liquidity_support_requested", {
                     "bank_id": int(bank_id),
                     "shortfall_cents": amount,
-                    "reserves_cents": reserves,
+                    "reserves_cents": net_reserves,
                     "deposits_cents": deposits,
                     "loan_assets_cents": loan_assets,
-                    "solvent": (reserves + loan_assets) >= deposits,
+                    "solvent": (net_reserves + loan_assets) >= deposits,
                     "source": str(source)[:40],
                 }, phase=phase, subject_type="bank", subject_id=int(bank_id),
                 importance=4.0)
@@ -403,12 +451,6 @@ class Bank:
         return pending
 
     def _has_living_central_banker(self) -> bool:
-        if self.engine_semantics_version >= 21:
-            candidates = self.store.query(
-                "SELECT id FROM agents WHERE role='central_banker' AND alive=1 ORDER BY id")
-            # Evaluate all histories before accepting the first eligible actor.
-            available = [is_local(self, int(row["id"])) for row in candidates]
-            return any(available)
         return self.store.query_one(
             "SELECT 1 FROM agents WHERE role='central_banker' AND alive=1 "
             "ORDER BY id LIMIT 1") is not None
@@ -504,6 +546,7 @@ class Bank:
             self.ledger.transfer(
                 tick, int(central_bank_reserve_acct), int(bank["reserve_account_id"]), amount,
                 kind="lolr", memo="authorized central-bank LOLR")
+            self.settle_clearing_overdraft(tick, bank_id)
             event_id = self.store.log_event(
                 tick, "lolr_granted", provenance, phase=phase,
                 subject_type="bank", subject_id=bank_id, importance=4.0)

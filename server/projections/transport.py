@@ -10,6 +10,7 @@ from .envelope import (
     build_envelope,
     current_cursor,
     lineage,
+    ordinary_principal_for_store,
     semantics_version,
     view_key,
 )
@@ -23,6 +24,7 @@ ORDINARY_PRINCIPAL = Principal("ordinary-dashboard")
 def hello_message(store, *, status: str) -> dict:
     run_lineage = lineage(store)
     cursor = current_cursor(store)
+    principal = ordinary_principal_for_store(store)
     return {
         "type": "hello",
         "run_id": run_lineage["run_id"],
@@ -31,7 +33,7 @@ def hello_message(store, *, status: str) -> dict:
         "semantics_version": semantics_version(store),
         "projection_version": PROJECTION_VERSION,
         "policy_version": POLICY_VERSION,
-        "view_key": view_key(ORDINARY_PRINCIPAL),
+        "view_key": view_key(principal),
         "event_cursor": cursor,
         "status": str(status),
     }
@@ -57,10 +59,11 @@ def projection_delta_message(
         "SELECT COALESCE(MAX(cursor),0) FROM projection_commits WHERE tick<?",
         (int(tick),), default=0) or 0)
     snapshot_domains = ("summary", "alerts", "communications", "events")
+    principal = ordinary_principal_for_store(store)
     data = (
         projection_cache.snapshot(
             store,
-            ORDINARY_PRINCIPAL,
+            principal,
             as_of_tick=int(tick),
             domains=snapshot_domains,
             event_cursor=cursor,
@@ -68,13 +71,13 @@ def projection_delta_message(
         if projection_cache is not None
         else build_snapshot(
             store,
-            ORDINARY_PRINCIPAL,
+            principal,
             as_of_tick=int(tick),
             domains=snapshot_domains,
         )
     )
     envelope = build_envelope(
-        store, ORDINARY_PRINCIPAL, "world.snapshot", data,
+        store, principal, "world.snapshot", data,
         as_of_tick=int(tick), event_cursor=cursor)
     return {
         "type": "projection_delta",
@@ -106,7 +109,7 @@ def recovery_messages(store, *, after_cursor: int, limit: int = 250) -> list[dic
         }]
     run_lineage = lineage(store)
     semantics = semantics_version(store)
-    opaque_view = view_key(ORDINARY_PRINCIPAL)
+    opaque_view = view_key(ordinary_principal_for_store(store))
     return [
         {
             "type": "projection_delta",

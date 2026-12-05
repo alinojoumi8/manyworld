@@ -1,11 +1,96 @@
 """Bound anonymous OAuth registration and request bodies before persistence."""
 from collections import Counter, deque
+import ipaddress
 import math
 import threading
 import time
-from typing import Any
+from typing import Any, Iterable, Sequence
 
 from starlette.responses import JSONResponse
+
+
+_TrustedNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def parse_trusted_proxies(
+    proxies: Sequence[str] | Iterable[str] | str | None,
+) -> tuple[_TrustedNetwork, ...]:
+    """Parse trusted reverse-proxy IPs or CIDRs, rejecting malformed entries."""
+    if proxies is None:
+        return ()
+    if isinstance(proxies, str):
+        raw_items = [item.strip() for item in proxies.split(",") if item.strip()]
+    else:
+        raw_items = []
+        for item in proxies:
+            if isinstance(item, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+                raw_items.append(str(item))
+            else:
+                text = str(item).strip()
+                if text:
+                    raw_items.append(text)
+    networks: list[_TrustedNetwork] = []
+    for entry in raw_items:
+        networks.append(ipaddress.ip_network(entry, strict=False))
+    return tuple(networks)
+
+
+def _ip_in_trusted(
+    raw: str, trusted: tuple[_TrustedNetwork, ...],
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        address = ipaddress.ip_address(raw.strip())
+    except ValueError:
+        return None
+    if any(address in network for network in trusted):
+        return address
+    return None
+
+
+def client_ip_from_scope(
+    scope: dict[str, Any],
+    trusted_proxies: tuple[_TrustedNetwork, ...] = (),
+) -> str:
+    """Return the effective client IP for rate-limiting and throttle keying.
+
+    When ``trusted_proxies`` is empty, forwarded headers are never trusted and
+    the direct socket peer address is always returned. When the direct peer is
+    a configured trusted reverse proxy (for example Caddy on a Docker bridge),
+    the rightmost non-trusted valid IP in ``X-Forwarded-For`` is returned so
+    external clients cannot spoof earlier hops and all users do not collapse
+    into one reverse-proxy bucket.
+    """
+    peer = str((scope.get("client") or ("unknown",))[0]).strip() or "unknown"
+    if not trusted_proxies or _ip_in_trusted(peer, trusted_proxies) is None:
+        return peer
+    forwarded_values: list[str] = []
+    for name, value in scope.get("headers") or ():
+        header_name = (
+            name.decode("latin1") if isinstance(name, (bytes, bytearray)) else str(name)
+        ).lower()
+        if header_name == "x-forwarded-for":
+            header_val = (
+                value.decode("latin1")
+                if isinstance(value, (bytes, bytearray))
+                else str(value)
+            )
+            forwarded_values.append(header_val)
+    if not forwarded_values:
+        return peer
+    hops = [
+        hop.strip()
+        for entry in forwarded_values
+        for hop in entry.split(",")
+        if hop.strip()
+    ]
+    for hop in reversed(hops):
+        try:
+            address = ipaddress.ip_address(hop)
+        except ValueError:
+            return peer
+        if not any(address in network for network in trusted_proxies):
+            return str(address)
+    return peer
 
 
 class RequestBodyLimitMiddleware:
@@ -71,12 +156,14 @@ class OAuthRegistrationLimitMiddleware:
     protected_path = "/oauth/register"
 
     def __init__(self, app, *, global_limit=300, client_limit=20,
-                 window_seconds=3600, clock=time.monotonic):
+                 window_seconds=3600, clock=time.monotonic,
+                 trusted_proxies: Sequence[str] | Iterable[str] | str | None = ()):
         self.app = app
         self.global_limit = global_limit
         self.client_limit = client_limit
         self.window_seconds = window_seconds
         self.clock = clock
+        self.trusted_proxies = parse_trusted_proxies(trusted_proxies)
         self._requests = deque()
         self._clients = Counter()
         self._lock = threading.Lock()
@@ -89,8 +176,7 @@ class OAuthRegistrationLimitMiddleware:
         if scope.get("type") != "http" or not self._protected(scope):
             await self.app(scope, receive, send)
             return
-        # Use the server's peer address, never a client-supplied forwarded header.
-        client = str((scope.get("client") or ("unknown",))[0])
+        client = client_ip_from_scope(scope, self.trusted_proxies)
         with self._lock:
             now = self.clock()
             while self._requests and self._requests[0][0] <= now - self.window_seconds:
@@ -126,10 +212,30 @@ class LoginRateLimitMiddleware(OAuthRegistrationLimitMiddleware):
     protected_path = "/auth/login"
 
     def __init__(self, app, *, global_limit=600, client_limit=60,
-                 window_seconds=3600, clock=time.monotonic):
+                 window_seconds=3600, clock=time.monotonic,
+                 trusted_proxies: Sequence[str] | Iterable[str] | str | None = ()):
         super().__init__(
             app, global_limit=global_limit, client_limit=client_limit,
-            window_seconds=window_seconds, clock=clock)
+            window_seconds=window_seconds, clock=clock,
+            trusted_proxies=trusted_proxies)
+
+
+class SpectatorRateLimitMiddleware(OAuthRegistrationLimitMiddleware):
+    """Per-IP and global sliding-window rate limiter for unauthenticated /api/v2/public/* spectator routes."""
+
+    protected_prefix = "/api/v2/public/"
+
+    def __init__(self, app, *, global_limit=1200, client_limit=120,
+                 window_seconds=60, clock=time.monotonic,
+                 trusted_proxies: Sequence[str] | Iterable[str] | str | None = ()):
+        super().__init__(
+            app, global_limit=global_limit, client_limit=client_limit,
+            window_seconds=window_seconds, clock=clock,
+            trusted_proxies=trusted_proxies)
+
+    def _protected(self, scope) -> bool:
+        path = str(scope.get("path", ""))
+        return path.startswith(self.protected_prefix) or path == self.protected_prefix.rstrip("/")
 
 
 def same_origin(origin: str, url: Any) -> bool:

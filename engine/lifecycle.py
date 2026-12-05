@@ -83,22 +83,99 @@ class Lifecycle:
 
     # ── nightly driver ───────────────────────────────────────────────────────
     def run_nightly(self, tick: int) -> None:
-        if self.engine_semantics_version >= 21:
-            # Direct engine callers need the same all-or-nothing lifecycle
-            # boundary as World NIGHT_CLOSE, including new-person registration.
-            with self.store.savepoint("population_lifecycle_nightly"):
-                self._run_nightly(tick)
-            return
         self._run_nightly(tick)
 
     def _run_nightly(self, tick: int) -> None:
         if self.engine_semantics_version >= 15:
             self.households.register_new_people(tick)
-        if self.engine_semantics_version >= 21:
-            # A cancelled local service must not resume billing while its
-            # holder remains outside. Validate recorded endings before use.
-            self.households.e.population.commitments.check_invariants()
         self._collect_premiums(tick)
+        epidemic_multiplier = self.store.metric_latest("epidemic_multiplier", 1.0) or 1.0
+        if self.engine_semantics_version < 15:
+            # Tight tuple fast-path for Semantics 1-14: avoids allocating full
+            # 25-column sqlite3.Row objects and repeating per-age hazard math.
+            ret_age = int(self.p["retirement_age"])
+            sick_to_crit = float(self.p["sick_to_critical_per_tick"])
+            sick_rec = sick_to_crit + float(self.p["sick_recovery_per_tick"])
+            crit_death = float(self.p["critical_death_per_tick"])
+            crit_rec = crit_death + float(self.p["critical_recovery_per_tick"])
+            birth_min = int(self.p["birth_min_age"])
+            birth_max = int(self.p["birth_max_age"])
+            birth_daily = float(self.p["birth_annual_prob"]) / 365.0
+            prng_random = self.prng.random
+            mort_daily = [self._mortality_annual(age) / 365.0 for age in range(130)]
+            ill_daily = [
+                min(0.9, self._illness_onset_annual(age) / 365.0 * epidemic_multiplier)
+                for age in range(130)
+            ]
+            tick_mod_365 = tick % 365
+            for aid, age, retired, health, dependents in self.store.query_tuples(
+                "SELECT id, age, retired, health, dependents FROM agents WHERE alive=1 ORDER BY id"
+            ):
+                agent_id = int(aid)
+                age_i = int(age)
+                if tick > 0 and tick_mod_365 == (agent_id % 365):
+                    new_age = age_i + 1
+                    self.store.update("agents", agent_id, age=new_age)
+                    self.store.log_event(
+                        tick, "birthday", {"agent_id": agent_id, "age": new_age},
+                        phase="NIGHT_CLOSE", subject_type="agent", subject_id=agent_id,
+                        importance=0.5,
+                    )
+                    if new_age >= ret_age and not retired:
+                        self._retire(tick, agent_id)
+                # Note: matches original _run_nightly where `a` kept pre-birthday `age` for semantics < 15
+                m_prob = mort_daily[age_i] if 0 <= age_i < 130 else (self._mortality_annual(age_i) / 365.0)
+                if prng_random() < m_prob:
+                    self.settle_death(tick, agent_id, cause="natural")
+                elif health == "healthy":
+                    i_prob = ill_daily[age_i] if 0 <= age_i < 130 else min(
+                        0.9, self._illness_onset_annual(age_i) / 365.0 * epidemic_multiplier
+                    )
+                    if prng_random() < i_prob:
+                        self.store.update("agents", agent_id, health="sick", sick_since_tick=tick)
+                        self.store.log_event(
+                            tick, "illness_onset", {"agent_id": agent_id},
+                            phase="NIGHT_CLOSE", subject_type="agent",
+                            subject_id=agent_id, importance=1.5,
+                        )
+                        self._charge_medical(tick, agent_id)
+                elif health == "sick":
+                    self._charge_medical(tick, agent_id)
+                    roll = prng_random()
+                    if roll < sick_to_crit:
+                        self.store.update("agents", agent_id, health="critical")
+                        self.store.log_event(
+                            tick, "illness_critical", {"agent_id": agent_id},
+                            phase="NIGHT_CLOSE", subject_type="agent",
+                            subject_id=agent_id, importance=2.5,
+                        )
+                    elif roll < sick_rec:
+                        self.store.update("agents", agent_id, health="healthy", sick_since_tick=None)
+                        self.store.log_event(
+                            tick, "recovery", {"agent_id": agent_id},
+                            phase="NIGHT_CLOSE", subject_type="agent", subject_id=agent_id,
+                        )
+                elif health == "critical":
+                    self._charge_medical(tick, agent_id, multiplier=3)
+                    roll = prng_random()
+                    if roll < crit_death:
+                        self.settle_death(tick, agent_id, cause="illness")
+                    elif roll < crit_rec:
+                        self.store.update("agents", agent_id, health="healthy", sick_since_tick=None)
+                        self.store.log_event(
+                            tick, "recovery", {"agent_id": agent_id},
+                            phase="NIGHT_CLOSE", subject_type="agent", subject_id=agent_id,
+                        )
+                if birth_min <= age_i <= birth_max:
+                    if prng_random() < birth_daily:
+                        new_dep = int(dependents) + 1
+                        self.store.update("agents", agent_id, dependents=new_dep)
+                        self.store.log_event(
+                            tick, "birth", {"agent_id": agent_id, "dependents": new_dep},
+                            phase="NIGHT_CLOSE", subject_type="agent", subject_id=agent_id,
+                            importance=1.5,
+                        )
+            return
         agents = self.store.query(
             "SELECT * "
             "FROM agents WHERE alive=1 ORDER BY id")
@@ -106,7 +183,7 @@ class Lifecycle:
             self._age_and_retire(tick, a)
             if self.engine_semantics_version >= 15:
                 a = self.store.query_one("SELECT * FROM agents WHERE id=?", (a["id"],))
-            self._health_transition(tick, a)
+            self._health_transition(tick, a, epidemic_multiplier=epidemic_multiplier)
             self._maybe_birth(tick, a)
         if self.engine_semantics_version >= 15:
             self.households.scheduled_births(tick)
@@ -193,7 +270,7 @@ class Lifecycle:
         base = self.p["mortality_baseline_annual_50"]
         return base * (2 ** ((age - 50) / self.p["mortality_doubling_years"]))
 
-    def _health_transition(self, tick: int, a) -> None:
+    def _health_transition(self, tick: int, a, *, epidemic_multiplier: Optional[float] = None) -> None:
         agent_id = int(a["id"])
         age = int(a["age"])
         health = a["health"]
@@ -208,7 +285,14 @@ class Lifecycle:
         if health == "healthy":
             # Epidemic shocks scale the onset hazard (threshold only — the draw
             # sequence is untouched, so schedules stay comparable across arms).
-            epidemic = (self.store.metric_latest("epidemic_multiplier", 1.0) or 1.0) if local else 1.0
+            if local:
+                epidemic = (
+                    epidemic_multiplier
+                    if epidemic_multiplier is not None
+                    else (self.store.metric_latest("epidemic_multiplier", 1.0) or 1.0)
+                )
+            else:
+                epidemic = 1.0
             hazard = min(0.9, self._illness_onset_annual(age) / 365.0 * epidemic)
             if self._draw(tick, agent_id, "illness_onset") < hazard:
                 self.store.update("agents", agent_id, health="sick", sick_since_tick=tick)
@@ -368,8 +452,20 @@ class Lifecycle:
         if getattr(self, "urban", None):
             self.urban.founder_death(tick, agent_id)
 
+        use_estate_cases = bool(
+            self.engine_semantics_version >= 20
+            and getattr(self, "estate_cases", None) is not None
+            and getattr(self.estate_cases, "enabled", False)
+        )
+        use_cash_estates = bool(
+            self.engine_semantics_version == 19
+            and getattr(self, "cash_estates", None) is not None
+            and getattr(self.cash_estates, "enabled", False)
+        )
+        use_any_estates = use_estate_cases or use_cash_estates
+
         # 1) Settle debts via the creditor waterfall (dead agent's cash first).
-        loans = [] if self.engine_semantics_version >= 19 else self.store.query(
+        loans = [] if use_any_estates else self.store.query(
             "SELECT * FROM loans WHERE borrower_type='agent' AND borrower_id=? AND status='active'",
             (agent_id,))
         for loan in loans:
@@ -392,18 +488,18 @@ class Lifecycle:
 
         heir_id = self._find_heir(agent_id)
         cash_filter = " AND kind IN ('checking','savings','fx')" if self.engine_semantics_version >= 18 else ""
-        if 18 <= self.engine_semantics_version < 20:
+        if self.engine_semantics_version >= 18 and not use_estate_cases:
             self.earned_wages.inherit(tick, agent_id, heir_id)
-        if self.engine_semantics_version == 19:
+        if use_cash_estates:
             self.cash_estates.settle(tick, agent_id, heir_id)
         estate_id = None
-        if self.engine_semantics_version >= 20:
+        if use_estate_cases:
             estate_id = self.estate_cases.open(tick, agent_id)
             beneficiaries = self.store.query("SELECT agent_id FROM estate_beneficiaries WHERE estate_id=? ORDER BY id", (estate_id,))
             heir_id = beneficiaries[0]["agent_id"] if len(beneficiaries) == 1 else None
 
-        # 2) Legacy cash transfer; Semantics 19 records this inside the waterfall.
-        cash_accounts = [] if self.engine_semantics_version >= 19 else self.store.query(
+        # 2) Legacy cash transfer; active estate packs record this inside their waterfall.
+        cash_accounts = [] if use_any_estates else self.store.query(
                 "SELECT id, balance_cents, bank_id, currency_code FROM accounts "
                 "WHERE owner_type='agent' AND owner_id=? AND balance_cents>0" + cash_filter, (agent_id,))
         for acct in cash_accounts:
@@ -426,7 +522,7 @@ class Lifecycle:
                                  memo="escheat to government")
 
         # 3) Transfer share holdings to heir (or wind down sole-proprietor firms).
-        if self.engine_semantics_version < 20:
+        if not use_estate_cases:
             self._transfer_shares_on_death(tick, agent_id, heir_id)
 
         # 4) Terminate employment; clear roles.
@@ -443,11 +539,12 @@ class Lifecycle:
             "agent_id": agent_id, "name": agent["name"], "cause": cause,
             "occupation": agent["occupation"], "heir_id": heir_id,
             **({"residence": "outside", "outside_life_policy": OUTSIDE_LIFE_POLICY} if not local else {}),
-            **({"estate_id": estate_id} if self.engine_semantics_version >= 20 else {})}, phase="NIGHT_CLOSE",
+            **({"estate_id": estate_id} if use_estate_cases else {})}, phase="NIGHT_CLOSE",
             subject_type="agent", subject_id=agent_id, importance=4.0)
         if self.engine_semantics_version >= 20:
             self.business_control.on_death(tick, agent_id, death_event_id)
-            self.project_rights.refresh(tick)
+            if use_estate_cases:
+                self.project_rights.refresh(tick)
         if (self.p["population_mode"] == "stable"
                 and local
                 and (self.engine_semantics_version < 15 or int(agent["age"]) >= 18)):

@@ -7,13 +7,18 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from communications.policy import Principal
 from engine.actions import ActionExecutor
 from engine.store import load_json
 from operator_workspace import OperatorWorkspace, WorkspaceConflict, WorkspaceNotFound
+from world.narrative_director import (
+    build_daily_dossier,
+    build_season_broadcast,
+    render_dossier_html,
+)
 from server.projections import (
     build_causal_projection,
     build_envelope,
@@ -22,6 +27,7 @@ from server.projections import (
     build_search,
     build_snapshot,
     build_threads,
+    build_unsealing_feed,
     build_agent_journey,
     build_living_agents_workspace,
     build_construction_project_detail,
@@ -43,7 +49,13 @@ from server.projections import (
     SEARCH_KINDS,
 )
 from server.projections.cache import ProjectionSnapshotCache
-from server.projections.envelope import ProjectionRequestError, lineage, validate_fork, semantics_version
+from server.projections.envelope import (
+    ProjectionRequestError,
+    lineage,
+    ordinary_principal_for_store,
+    validate_fork,
+    semantics_version,
+)
 from server.projections.events import build_backfill
 from server.projections.price_lab import build_price_lab
 from server.projections.city_conversations import build_city_conversations
@@ -130,11 +142,25 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
     install_research_routes(app, world, controller, csrf_token=csrf_token, workspace_path=workspace_path)
     from server.household_finances_api import install_household_finance_routes
     install_household_finance_routes(app, world, controller, csrf_token=csrf_token)
+    from server.multiverse_api import install_multiverse_routes
+    install_multiverse_routes(app, world, controller, csrf_token=csrf_token)
 
     def projection_principal(
         *, agent_id: int | None = None, disclosure_case_id: int | None = None,
         truth: bool = False, owner_id: str = "local-operator",
+        as_of_tick: int | None = None,
     ) -> tuple[Principal, Any]:
+        if getattr(controller, "hosted_safe", False):
+            if truth:
+                raise HTTPException(
+                    status_code=403,
+                    detail="operator truth inspection is disabled in hosted mode",
+                )
+            if agent_id is not None or disclosure_case_id is not None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="agent-scoped inspection is disabled in hosted mode",
+                )
         if truth:
             principal = Principal(
                 f"operator:{owner_id}", operator_truth=True,
@@ -150,7 +176,9 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
             return Principal(
                 f"agent:{int(agent_id)}", agent_id=int(agent_id),
                 disclosure_case_id=disclosure_case_id), None
-        return Principal("ordinary-dashboard"), None
+        return ordinary_principal_for_store(
+            store, getattr(world, "config", None), as_of_tick=as_of_tick
+        ), None
 
     def projection_tick(tick: str | int | None, fork_id: str | None) -> int:
         try:
@@ -185,7 +213,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         agent_id: int | None = Query(default=None, gt=0),
     ):
         as_of_tick = projection_tick(tick, fork_id)
-        principal, _ = projection_principal(agent_id=agent_id)
+        principal, _ = projection_principal(agent_id=agent_id, as_of_tick=as_of_tick)
         selected = tuple(sorted({item.strip() for item in domains.split(",") if item.strip()}))
         data = projection_cache.snapshot(
             store, principal, as_of_tick=as_of_tick, domains=selected)
@@ -221,7 +249,8 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         data = build_city_activity(store, as_of_tick=as_of_tick, offset=offset,
                                    limit=limit, actor_id=actor_id, category=category,
                                    through_id=through_id)
-        return build_envelope(store, Principal("ordinary-dashboard"), "city.activity", data,
+        principal, _ = projection_principal()
+        return build_envelope(store, principal, "city.activity", data,
                               as_of_tick=as_of_tick)
 
     @router.get("/city/news")
@@ -230,8 +259,9 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         limit: int = Query(30, ge=1, le=100), before_id: int | None = Query(None, ge=1),
     ):
         as_of_tick = projection_tick(tick, fork_id)
+        principal, _ = projection_principal()
         data = build_city_news(store, as_of_tick=as_of_tick, limit=limit, before_id=before_id)
-        return build_envelope(store, Principal("ordinary-dashboard"), "city.news", data, as_of_tick=as_of_tick)
+        return build_envelope(store, principal, "city.news", data, as_of_tick=as_of_tick)
 
     @router.get("/search")
     async def search_projection(
@@ -250,7 +280,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
             raise HTTPException(status_code=422, detail="unsupported search kind")
         selected = tuple(kind for kind in SEARCH_KINDS if kind in set(requested))
         as_of_tick = projection_tick(tick, fork_id)
-        principal, _ = projection_principal()
+        principal, _ = projection_principal(as_of_tick=as_of_tick)
         data = build_search(
             store,
             principal,
@@ -267,12 +297,145 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         tick: str = Query("live"), fork_id: str | None = None,
     ):
         as_of_tick = projection_tick(tick, fork_id)
-        principal = Principal("ordinary-dashboard")
+        principal, _ = projection_principal(as_of_tick=as_of_tick)
         data = projection_cache.snapshot(
             store, principal, as_of_tick=as_of_tick, domains=("communications",))[
                 "communications"]
         return build_envelope(
             store, principal, "communications.summary", data, as_of_tick=as_of_tick)
+
+    from collections import OrderedDict
+    from copy import deepcopy
+    from threading import RLock
+
+    unsealing_cache: OrderedDict[tuple, dict] = OrderedDict()
+    unsealing_cache_lock = RLock()
+
+    @router.get("/communications/unsealing")
+    async def communication_unsealing(
+        tick: str = Query("live"), fork_id: str | None = None,
+        limit: int = Query(50, ge=1, le=100),
+        before_id: int | None = Query(default=None, ge=1),
+        truth: bool = False,
+        agent_id: int | None = Query(default=None, gt=0),
+        disclosure_case_id: int | None = Query(default=None, gt=0),
+    ):
+        if truth or agent_id is not None or disclosure_case_id is not None:
+            raise HTTPException(
+                status_code=403,
+                detail="unsealing feed only serves lag-authorized public disclosures",
+            )
+        as_of_tick = projection_tick(tick, fork_id)
+        principal, _ = projection_principal(as_of_tick=as_of_tick)
+        run_lineage = lineage(store)
+        cache_key = (
+            run_lineage["run_id"],
+            run_lineage["fork_id"],
+            int(as_of_tick),
+            int(limit),
+            before_id,
+            principal.unseal_lag_ticks,
+            int(store.conn.total_changes),
+        )
+        with unsealing_cache_lock:
+            cached = unsealing_cache.get(cache_key)
+            if cached is not None:
+                unsealing_cache.move_to_end(cache_key)
+                return deepcopy(cached)
+        data = build_unsealing_feed(
+            store, principal, as_of_tick=as_of_tick, limit=limit, before_id=before_id)
+        envelope = build_envelope(
+            store, principal, "communications.unsealing", data, as_of_tick=as_of_tick)
+        if int(store.conn.total_changes) == cache_key[-1]:
+            with unsealing_cache_lock:
+                unsealing_cache[cache_key] = deepcopy(envelope)
+                unsealing_cache.move_to_end(cache_key)
+                while len(unsealing_cache) > 32:
+                    unsealing_cache.popitem(last=False)
+        return envelope
+
+    season_cache: OrderedDict[tuple, dict] = OrderedDict()
+    season_cache_lock = RLock()
+
+    @router.get("/season/broadcast")
+    async def season_broadcast(
+        tick: str = Query("live"),
+        fork_id: str | None = None,
+        story_limit: int = Query(12, ge=1, le=50),
+        leaderboard_limit: int = Query(50, ge=1, le=100),
+        truth: bool = False,
+        agent_id: int | None = Query(default=None, gt=0),
+        disclosure_case_id: int | None = Query(default=None, gt=0),
+    ):
+        if truth or agent_id is not None or disclosure_case_id is not None:
+            raise HTTPException(
+                status_code=403,
+                detail="season broadcast only serves lag-authorized public observer data",
+            )
+        as_of_tick = projection_tick(tick, fork_id)
+        principal, _ = projection_principal(as_of_tick=as_of_tick)
+        run_lineage = lineage(store)
+        cache_key = (
+            "broadcast",
+            run_lineage["run_id"],
+            run_lineage["fork_id"],
+            int(as_of_tick),
+            int(story_limit),
+            int(leaderboard_limit),
+            principal.unseal_lag_ticks,
+            int(store.conn.total_changes),
+        )
+        with season_cache_lock:
+            cached = season_cache.get(cache_key)
+            if cached is not None:
+                season_cache.move_to_end(cache_key)
+                return deepcopy(cached)
+        data = build_season_broadcast(
+            store,
+            as_of_tick=as_of_tick,
+            unseal_lag_ticks=principal.unseal_lag_ticks,
+            story_limit=story_limit,
+            leaderboard_limit=leaderboard_limit,
+        )
+        envelope = build_envelope(
+            store, principal, "season.broadcast", data, as_of_tick=as_of_tick
+        )
+        if int(store.conn.total_changes) == cache_key[-1]:
+            with season_cache_lock:
+                season_cache[cache_key] = deepcopy(envelope)
+                season_cache.move_to_end(cache_key)
+                while len(season_cache) > 32:
+                    season_cache.popitem(last=False)
+        return envelope
+
+    @router.get("/season/dossier")
+    async def season_dossier(
+        tick: str = Query("live"),
+        fork_id: str | None = None,
+        limit: int = Query(12, ge=1, le=50),
+        format: Literal["json", "html"] = Query("json"),
+        truth: bool = False,
+        agent_id: int | None = Query(default=None, gt=0),
+        disclosure_case_id: int | None = Query(default=None, gt=0),
+    ):
+        if truth or agent_id is not None or disclosure_case_id is not None:
+            raise HTTPException(
+                status_code=403,
+                detail="daily unsealing dossier only serves lag-authorized public disclosures",
+            )
+        as_of_tick = projection_tick(tick, fork_id)
+        principal, _ = projection_principal(as_of_tick=as_of_tick)
+        data = build_daily_dossier(
+            store,
+            as_of_tick=as_of_tick,
+            unseal_lag_ticks=principal.unseal_lag_ticks,
+            limit=limit,
+        )
+        if format == "html":
+            return HTMLResponse(content=render_dossier_html(data))
+        return build_envelope(
+            store, principal, "season.dossier", data, as_of_tick=as_of_tick
+        )
 
     @router.get("/communications/threads")
     async def communication_threads(
@@ -286,7 +449,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         as_of_tick = projection_tick(tick, fork_id)
         principal, audit = projection_principal(
             agent_id=agent_id, disclosure_case_id=disclosure_case_id,
-            truth=truth, owner_id=x_operator_id)
+            truth=truth, owner_id=x_operator_id, as_of_tick=as_of_tick)
         data = build_threads(
             store, principal, as_of_tick=as_of_tick,
             after_thread_id=after, limit=limit, truth_audit=audit)
@@ -303,7 +466,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         as_of_tick = projection_tick(tick, fork_id)
         principal, audit = projection_principal(
             agent_id=agent_id, disclosure_case_id=disclosure_case_id,
-            truth=truth, owner_id=x_operator_id)
+            truth=truth, owner_id=x_operator_id, as_of_tick=as_of_tick)
         data = build_message(
             store, principal, int(message_id), as_of_tick=as_of_tick,
             include_body=True, truth_audit=audit)
@@ -322,7 +485,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
     ):
         as_of_tick = projection_tick(tick, fork_id)
         principal, audit = projection_principal(
-            agent_id=agent_id, truth=truth, owner_id=x_operator_id)
+            agent_id=agent_id, truth=truth, owner_id=x_operator_id, as_of_tick=as_of_tick)
         try:
             data = build_causal_projection(
                 store, principal, kind, object_id, as_of_tick=as_of_tick, depth=depth,
@@ -353,7 +516,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         fork_id: str | None = None,
     ):
         as_of_tick = projection_tick(tick, fork_id)
-        principal = Principal("ordinary-dashboard")
+        principal, _ = projection_principal()
         if kind == "place":
             data = world.economy.city.place_detail(object_id, as_of_tick)
             if data is None:
@@ -380,6 +543,14 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         definition = table_and_fields.get(kind)
         if definition is None:
             raise HTTPException(status_code=404, detail="entity not found")
+        if as_of_tick != store.tick:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"historical entity detail for '{kind}' at tick {as_of_tick} is "
+                    f"unavailable from mutable live tables (current tick is {store.tick})"
+                ),
+            )
         row = store.query_one(
             f"SELECT {definition[1]} FROM {definition[0]} WHERE id=?", (int(object_id),))
         if row is None:
@@ -396,7 +567,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         population: Literal["core", "all", "clusters"] = Query("core"),
     ):
         as_of_tick = projection_tick(tick, fork_id)
-        principal = Principal("ordinary-dashboard")
+        principal, _ = projection_principal()
         selected = {item.strip() for item in layers.split(",") if item.strip()}
         data: dict[str, Any] = {}
         visible_construction = construction_projects_as_of(store, as_of_tick=as_of_tick)
@@ -565,8 +736,9 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
             store, principal, "world.map", data, as_of_tick=as_of_tick)
 
     def workspace_envelope(slug: str, data: dict[str, Any], as_of_tick: int):
+        principal, _ = projection_principal()
         return build_envelope(
-            store, Principal("ordinary-dashboard"), f"workspace.{slug}", data,
+            store, principal, f"workspace.{slug}", data,
             as_of_tick=as_of_tick)
 
     @router.get("/workspaces/world")
@@ -732,15 +904,17 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         before_id: int | None = Query(None, ge=1),
     ):
         as_of_tick = projection_tick(tick, fork_id)
+        principal, _ = projection_principal()
         return build_envelope(
-            store, Principal("ordinary-dashboard"), "city.conversations",
+            store, principal, "city.conversations",
             build_city_conversations(store, as_of_tick=as_of_tick, limit=limit, before_id=before_id),
             as_of_tick=as_of_tick,
         )
     @router.get("/urban-development")
     async def urban_development(tick: str = Query("live"), fork_id: str | None = None):
         as_of_tick = projection_tick(tick, fork_id)
-        return build_envelope(store, Principal("ordinary-dashboard"), "urban.development",
+        principal, _ = projection_principal()
+        return build_envelope(store, principal, "urban.development",
                               world.economy.urban.projection(as_of_tick), as_of_tick=as_of_tick)
 
 
@@ -749,7 +923,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         tick: str = Query("live"), fork_id: str | None = None,
     ):
         as_of_tick = projection_tick(tick, fork_id)
-        principal = Principal("ordinary-dashboard")
+        principal, _ = projection_principal()
         return build_envelope(
             store,
             principal,
@@ -879,17 +1053,6 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
 
     @router.get("/map")
     async def economic_map():
-        if semantics_version(store) >= 21:
-            # Keep the classic observer on the same committed population and
-            # privacy boundary as the canonical map.
-            envelope = await world_map_projection(tick='live', fork_id=None,
-                layers='regions,agents,organizations,places,presence,flows', population='core')
-            data = envelope['data']
-            return dict(enabled=bool(world.economy.regions.enabled), regions=data['regions'],
-                        core_agents=data['agents'], firms=data['organizations'], flows=data['flows'],
-                        places=data['places'], presence=data['presence'],
-                        population_summary=data['population_summary'],
-                        civic=world.economy.city.public_summary(store.tick))
         regions = world.economy.regions.region_state()
         hidden_homes = hidden_home_place_ids(store, store.tick)
         core_agents = [dict(row) for row in store.query(
@@ -978,7 +1141,17 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
 
     @router.get("/politics")
     async def political_projection(after_id: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
+        from server.projections.workspaces import filter_public_bill_metadata
+
         state = world.economy.politics.state()
+        current_tick = int(store.tick or 0)
+        for bill in state.get("bills") or []:
+            raw_meta = load_json(bill.get("metadata_json"), {})
+            if isinstance(raw_meta, dict) and "lobbying_message_ids" in raw_meta:
+                filtered = filter_public_bill_metadata(
+                    store, raw_meta, config=getattr(world, "config", None), as_of_tick=current_tick
+                )
+                bill["metadata_json"] = json.dumps(filtered, sort_keys=True)
         activities = store.query(
             "SELECT * FROM lobbying_activities WHERE id>? ORDER BY id LIMIT ?", (after_id, limit))
         state["lobbying"] = _page(activities, limit)
@@ -990,6 +1163,40 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
             world.config.get("llm", {}).get("institutional_role_purposes", False)
         )
         return state
+
+    @router.get("/constitutional/revisions")
+    async def constitutional_revisions_projection(
+        tick: str = Query("live"),
+        fork_id: str | None = None,
+    ):
+        from engine.packs.constitutional_rules import (
+            GovernableParameterRegistry,
+            build_rule_revision_markers,
+        )
+        from server.projections.workspaces import build_public_rule_revisions
+
+        as_of_tick = projection_tick(tick, fork_id)
+        principal, _ = projection_principal(as_of_tick=as_of_tick)
+        revisions = build_public_rule_revisions(
+            store,
+            config=getattr(world, "config", None),
+            as_of_tick=as_of_tick,
+            principal=principal,
+        )
+        markers = build_rule_revision_markers(revisions)
+        registry = GovernableParameterRegistry().describe()
+        pol_cfg = (getattr(world, "config", None) or {}).get("political_model") or {}
+        data = {
+            "constitutional_sandbox_enabled": bool(
+                pol_cfg.get("constitutional_sandbox", False) or bool(revisions)
+            ),
+            "revisions": revisions,
+            "markers": markers,
+            "registry": registry,
+        }
+        return build_envelope(
+            store, principal, "constitutional.revisions", data, as_of_tick=as_of_tick
+        )
 
     @router.get("/information")
     async def information_projection(after_id: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
@@ -1099,18 +1306,31 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
 
     @router.post("/god/action")
     async def god_action(body: GodActionBody):
-        controller._require_mutable("God-mode action")
-        if controller.is_running():
-            raise HTTPException(status_code=409, detail="pause the run before injecting an action")
-        if body.expected_tick != store.tick:
-            raise HTTPException(status_code=409, detail=f"tick advanced to {store.tick}")
-        action = dict(body.action)
-        if body.rationale_summary:
-            action["rationale_summary"] = body.rationale_summary[:500]
-        result = ActionExecutor(world.economy).execute_action(
-            store.tick, body.actor_id, action, phase="GOD_MODE")
-        store.commit()
-        return {"tick": store.tick, "result": result}
+        async with controller._control_lock:
+            controller._require_mutable("God-mode action")
+            if controller.is_running():
+                raise HTTPException(status_code=409, detail="pause the run before injecting an action")
+            if body.expected_tick != store.tick:
+                raise HTTPException(status_code=409, detail=f"tick advanced to {store.tick}")
+            action = dict(body.action)
+            if body.rationale_summary:
+                action["rationale_summary"] = body.rationale_summary[:500]
+            executor = (
+                getattr(getattr(world, "runtime", None), "executor", None)
+                or ActionExecutor(world.economy)
+            )
+            try:
+                with store.savepoint("god_mode_action"):
+                    result = executor.execute_action(
+                        store.tick, body.actor_id, action, phase="GOD_MODE")
+                    ok, diag = world.economy.ledger.reconcile()
+                    if not ok:
+                        raise RuntimeError(f"god-mode action failed reconciliation: {diag}")
+            except RuntimeError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from None
+            store.commit()
+            controller.projection_cache.clear()
+            return {"tick": store.tick, "result": result}
 
     @router.post("/god/fork")
     async def god_fork(body: ForkBody):
@@ -1120,7 +1340,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         checkpoint = await world.checkpoint_async(store.tick, reason="god_mode_fork")
         if not checkpoint:
             raise HTTPException(status_code=500, detail="checkpoint failed")
-        from run import fork_run
+        from world.bootstrap import fork_run
         run_id = fork_run(str(checkpoint), data_dir=Path(store.path).parent)
         return {"parent_run_id": store.get_meta()["run_id"], "fork_tick": store.tick,
                 "run_id": run_id, "checkpoint": checkpoint}

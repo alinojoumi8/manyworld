@@ -95,8 +95,6 @@ class ProjectRights:
         actor = self.store.query_one("SELECT * FROM agents WHERE id=?", (agent_id,))
         if actor is None or not actor["alive"]:
             return False
-        if self.e.engine_semantics_version >= 21 and not self.e.population.is_available(agent_id):
-            return False
         steward = steward_at(self.store, project["id"], enabled=True)
         current = self._successor(project["id"])
         return bool(actor and actor["alive"] and actor["age"] >= 18 and actor["region_id"] == project["region_id"]
@@ -195,13 +193,6 @@ class ProjectRights:
             return
         with self.store.savepoint("project_custody_refresh"):
             self.e.estate_administration.reconcile(tick)
-            if self.e.engine_semantics_version >= 21:
-                # An original owner's departure also needs a historical control
-                # interval, even when the property has never been inherited.
-                for project in self.store.query("SELECT p.* FROM construction_projects p "
-                        "WHERE p.owner_type='agent' AND p.status<>'cancelled' AND NOT EXISTS "
-                        "(SELECT 1 FROM project_stewardships s WHERE s.project_id=p.id) ORDER BY p.id"):
-                    self._seed(project)
             for previous in self.store.query("SELECT * FROM project_stewardships WHERE ended_tick IS NULL ORDER BY project_id"):
                 successor = self._successor(previous["project_id"])
                 if successor == (previous["steward_agent_id"], previous["capacity"], previous["beneficiary_id"], previous["estate_id"], previous["administration_id"]):

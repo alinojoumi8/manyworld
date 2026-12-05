@@ -76,6 +76,11 @@ class AgentEconomyClient:
     def identity(self) -> dict[str, Any]:
         return self._request("GET", "/api/v2/agent/me")
 
+    def renew_turn(self, *, target_tick: int) -> dict[str, Any]:
+        return self._request(
+            "POST", "/api/v2/agent/turn/renew", json={"target_tick": int(target_tick)}
+        )
+
     def turn(self, *, after_tick: int | None = None,
              wait_seconds: float = 0) -> dict[str, Any]:
         params: dict[str, Any] = {"wait_seconds": wait_seconds}

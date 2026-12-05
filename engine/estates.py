@@ -23,10 +23,11 @@ class CashEstates:
         self.e = economy
         self.store = economy.store
         self.ledger = economy.ledger
+        self.enabled = bool(economy.engine_semantics_version >= 19)
 
     def settle(self, tick: int, agent_id: int, heir_id: int | None) -> int:
         """Called inside the death savepoint after collectible wages arrive."""
-        if self.e.engine_semantics_version < 19:
+        if not self.enabled or self.e.engine_semantics_version < 19:
             raise EstateError("cash estate receipts require Semantics 19")
         existing = self.store.query_one("SELECT * FROM cash_estates WHERE deceased_agent_id=?", (agent_id,))
         if existing:
@@ -176,15 +177,7 @@ class CashEstates:
                     raise EstateError("estate inheritance has the wrong beneficiary")
                 legs = self._transaction_legs(transfer["transaction_id"], estate["tick"], transfer["currency_code"])
                 amount = transfer["amount_cents"]
-                expected = {source["id"]: -amount, target["id"]: amount}
-                if (source["bank_id"] and target["bank_id"] and source["bank_id"] != target["bank_id"]
-                        and source["kind"] in ("checking", "savings") and target["kind"] in ("checking", "savings")):
-                    from_reserve = self.ledger._bank_reserve(source["bank_id"])
-                    to_reserve = self.ledger._bank_reserve(target["bank_id"])
-                    if from_reserve and to_reserve:
-                        expected[from_reserve] = expected.get(from_reserve, 0) - amount
-                        expected[to_reserve] = expected.get(to_reserve, 0) + amount
-                if legs != expected:
+                if not self.ledger.transfer_matches_legs(legs, source, target, amount):
                     raise EstateError("estate transfer receipt and ledger disagree")
             for asset in assets:
                 account = self.store.query_one("SELECT * FROM accounts WHERE id=?", (asset["account_id"],))

@@ -649,28 +649,37 @@ def create_app(world: World, *, served_ticks: int | None = None,
 
     @app.post("/api/participant/control")
     async def participant_control(body: ParticipantControlBody):
-        try:
-            return controller.participant.acquire(
-                body.agent_id, body.expected_tick, running=controller.is_running())
-        except ParticipantError as exc:
-            participant_error(exc)
+        async with controller._control_lock:
+            try:
+                result = controller.participant.acquire(
+                    body.agent_id, body.expected_tick, running=controller.is_running())
+                controller.projection_cache.clear()
+                return result
+            except ParticipantError as exc:
+                participant_error(exc)
 
     @app.post("/api/participant/action")
     async def participant_action(body: ParticipantActionBody):
-        try:
-            return controller.participant.queue_action(
-                body.expected_tick, body.action, body.reasoning,
-                running=controller.is_running())
-        except ParticipantError as exc:
-            participant_error(exc)
+        async with controller._control_lock:
+            try:
+                result = controller.participant.queue_action(
+                    body.expected_tick, body.action, body.reasoning,
+                    running=controller.is_running())
+                controller.projection_cache.clear()
+                return result
+            except ParticipantError as exc:
+                participant_error(exc)
 
     @app.post("/api/participant/release")
     async def participant_release(body: ParticipantReleaseBody):
-        try:
-            return controller.participant.release(
-                body.expected_tick, running=controller.is_running())
-        except ParticipantError as exc:
-            participant_error(exc)
+        async with controller._control_lock:
+            try:
+                result = controller.participant.release(
+                    body.expected_tick, running=controller.is_running())
+                controller.projection_cache.clear()
+                return result
+            except ParticipantError as exc:
+                participant_error(exc)
 
     # ── world queries (dashboard panels, PRD R8) ─────────────────────────────
     @app.get("/api/metrics")
@@ -805,18 +814,48 @@ def create_app(world: World, *, served_ticks: int | None = None,
             rows = store.query(
                 "SELECT * FROM action_proposals WHERE actor_id=?" + cursor_clause
                 + " ORDER BY id DESC LIMIT ?", params)
-            items = [{
-                "id": int(row["id"]),
-                "tick": int(row["tick"]),
-                "action_type": row["action_type"],
-                "validation_status": row["validation_status"],
-                "model_call_id": row["model_call_id"],
-                "rationale": row["rationale_summary"],
-                "payload": load_json(row["payload_json"], {}),
-                "evidence_event_ids": load_json(
-                    row["evidence_event_ids_json"], []),
-                "result": load_json(row["result_json"], None),
-            } for row in rows[:limit]]
+            comm_policy = None
+            comm_principal = None
+            current_tick = int(store.tick)
+            if hosted_safe:
+                from communications.policy import CommunicationPolicy, MessageField
+                from server.projections.envelope import ordinary_principal_for_store
+                comm_policy = CommunicationPolicy(store)
+                comm_principal = ordinary_principal_for_store(store, getattr(world, "config", None))
+            items = []
+            for row in rows[:limit]:
+                payload = load_json(row["payload_json"], {})
+                result = load_json(row["result_json"], None)
+                rationale = None if hosted_safe else row["rationale_summary"]
+                if hosted_safe and isinstance(payload, dict):
+                    payload = dict(payload)
+                    payload.pop("rationale_summary", None)
+                    if str(row["action_type"] or "") in {"send_message", "reply_message", "forward_message"}:
+                        msg_id = result.get("message_id") if isinstance(result, dict) else None
+                        body_ok = (
+                            msg_id is not None
+                            and comm_policy is not None
+                            and comm_principal is not None
+                            and comm_policy.can_read_field(
+                                comm_principal, int(msg_id), MessageField.BODY, current_tick,
+                            ).allowed
+                        )
+                        if not body_ok:
+                            payload.pop("body", None)
+                            payload.pop("subject", None)
+                            payload.pop("audience", None)
+                items.append({
+                    "id": int(row["id"]),
+                    "tick": int(row["tick"]),
+                    "action_type": row["action_type"],
+                    "validation_status": row["validation_status"],
+                    "model_call_id": row["model_call_id"],
+                    "rationale": rationale,
+                    "payload": payload,
+                    "evidence_event_ids": load_json(
+                        row["evidence_event_ids_json"], []),
+                    "result": result,
+                })
         return {
             "kind": kind,
             "items": items,
@@ -866,9 +905,42 @@ def create_app(world: World, *, served_ticks: int | None = None,
                 "WHERE subject_type='agent' AND subject_id=? AND kind IN "
                 "('belief_updated','belief_update_normalized','belief_update_rejected') "
                 "ORDER BY id DESC LIMIT 100", (agent_id,))]
-        memories = [dict(r) for r in store.query(
-            "SELECT tick, kind, text, importance FROM memories WHERE agent_id=? "
-            "ORDER BY id DESC LIMIT 30", (agent_id,))]
+        from communications.policy import CommunicationPolicy, MessageField
+        from server.projections.envelope import ordinary_principal_for_store
+
+        hosted_safe = bool(getattr(controller, "hosted_safe", False))
+        comm_policy = CommunicationPolicy(store)
+        comm_principal = ordinary_principal_for_store(store, getattr(world, "config", None))
+        current_tick = int(store.tick)
+        raw_memories = store.query(
+            "SELECT id, tick, kind, text, importance FROM memories WHERE agent_id=? "
+            "ORDER BY id DESC LIMIT 60", (agent_id,))
+        memories = []
+        for r in raw_memories:
+            kind = str(r["kind"] or "")
+            text = str(r["text"] or "")
+            if kind == "communication":
+                msg_id = store.scalar(
+                    "SELECT message_id FROM comm_deliveries WHERE memory_id=?",
+                    (int(r["id"]),),
+                    default=None,
+                )
+                if msg_id is None or not comm_policy.can_read_field(
+                    comm_principal, int(msg_id), MessageField.BODY, current_tick,
+                ).allowed:
+                    continue
+            if hosted_safe and (
+                text.startswith("I decided:") or kind in {"summary", "weekly_summary"}
+            ):
+                continue
+            memories.append({
+                "tick": int(r["tick"]),
+                "kind": kind,
+                "text": text,
+                "importance": float(r["importance"]),
+            })
+            if len(memories) >= 30:
+                break
         shares = [dict(r) for r in store.query(
             "SELECT firm_id, qty FROM shares WHERE holder_type='agent' AND holder_id=?", (agent_id,))]
         model_outputs = agent_output_page(agent_id, "model", 20)
@@ -1040,10 +1112,22 @@ def create_app(world: World, *, served_ticks: int | None = None,
         limit: int = Query(default=80, ge=1, le=500),
         min_importance: float = Query(default=0.0, ge=0.0, le=1.0),
     ):
+        from server.projections.decisions import observer_event_payload
         rows = store.recent_events(limit=limit, min_importance=min_importance)
-        return [{"id": int(r["id"]), "tick": int(r["tick"]), "phase": r["phase"],
-                 "kind": r["kind"], "importance": r["importance"],
-                 "payload": load_json(r["payload_json"], {})} for r in rows]
+        out = []
+        for r in rows:
+            raw_payload = load_json(r["payload_json"], {})
+            payload = (
+                observer_event_payload(r["kind"], raw_payload if isinstance(raw_payload, dict) else {})
+                if hosted_safe
+                else raw_payload
+            )
+            out.append({
+                "id": int(r["id"]), "tick": int(r["tick"]), "phase": r["phase"],
+                "kind": r["kind"], "importance": r["importance"],
+                "payload": payload,
+            })
+        return out
 
     @app.get("/api/trades")
     async def trades(limit: int = Query(default=50, ge=1, le=500)):
@@ -1181,42 +1265,44 @@ def create_app(world: World, *, served_ticks: int | None = None,
 
     @app.post("/api/shocks")
     async def fire_shock(body: ShockBody):
-        controller._require_mutable("shock scheduling")
-        if body.kind not in SHOCK_KINDS:
-            operational_log(logger, logging.WARNING, "shock.rejected",
+        async with controller._control_lock:
+            controller._require_mutable("shock scheduling")
+            if body.kind not in SHOCK_KINDS:
+                operational_log(logger, logging.WARNING, "shock.rejected",
+                                run_id=world.gateway.run_id, tick=store.tick,
+                                kind=body.kind, reason="unknown_kind")
+                return JSONResponse({"error": f"unknown kind {body.kind}"}, status_code=400)
+            if body.trigger_type not in TRIGGER_TYPES:
+                operational_log(logger, logging.WARNING, "shock.rejected",
+                                run_id=world.gateway.run_id, tick=store.tick,
+                                kind=body.kind, trigger_type=body.trigger_type,
+                                reason="unknown_trigger_type")
+                return JSONResponse(
+                    {"error": f"unknown trigger type {body.trigger_type}"}, status_code=400)
+            if body.duration_ticks < 0:
+                operational_log(logger, logging.WARNING, "shock.rejected",
+                                run_id=world.gateway.run_id, tick=store.tick,
+                                kind=body.kind, duration_ticks=body.duration_ticks,
+                                reason="negative_duration")
+                return JSONResponse(
+                    {"error": "duration_ticks must be non-negative"}, status_code=400)
+            trigger = body.trigger or {"tick": store.tick + 1}
+            try:
+                sid = world.shocks.schedule(body.kind, body.trigger_type, trigger,
+                                            duration_ticks=body.duration_ticks, params=body.params,
+                                            label=body.label)
+            except ValueError as exc:
+                operational_log(logger, logging.WARNING, "shock.rejected",
+                                run_id=world.gateway.run_id, tick=store.tick,
+                                kind=body.kind, trigger_type=body.trigger_type,
+                                reason="invalid_fields")
+                return JSONResponse({"error": str(exc)[:300]}, status_code=400)
+            controller.projection_cache.clear()
+            operational_log(logger, logging.INFO, "shock.scheduled",
                             run_id=world.gateway.run_id, tick=store.tick,
-                            kind=body.kind, reason="unknown_kind")
-            return JSONResponse({"error": f"unknown kind {body.kind}"}, status_code=400)
-        if body.trigger_type not in TRIGGER_TYPES:
-            operational_log(logger, logging.WARNING, "shock.rejected",
-                            run_id=world.gateway.run_id, tick=store.tick,
-                            kind=body.kind, trigger_type=body.trigger_type,
-                            reason="unknown_trigger_type")
-            return JSONResponse(
-                {"error": f"unknown trigger type {body.trigger_type}"}, status_code=400)
-        if body.duration_ticks < 0:
-            operational_log(logger, logging.WARNING, "shock.rejected",
-                            run_id=world.gateway.run_id, tick=store.tick,
-                            kind=body.kind, duration_ticks=body.duration_ticks,
-                            reason="negative_duration")
-            return JSONResponse(
-                {"error": "duration_ticks must be non-negative"}, status_code=400)
-        trigger = body.trigger or {"tick": store.tick + 1}
-        try:
-            sid = world.shocks.schedule(body.kind, body.trigger_type, trigger,
-                                        duration_ticks=body.duration_ticks, params=body.params,
-                                        label=body.label)
-        except ValueError as exc:
-            operational_log(logger, logging.WARNING, "shock.rejected",
-                            run_id=world.gateway.run_id, tick=store.tick,
-                            kind=body.kind, trigger_type=body.trigger_type,
-                            reason="invalid_fields")
-            return JSONResponse({"error": str(exc)[:300]}, status_code=400)
-        operational_log(logger, logging.INFO, "shock.scheduled",
-                        run_id=world.gateway.run_id, tick=store.tick,
-                        shock_id=sid, kind=body.kind,
-                        trigger_type=body.trigger_type)
-        return {"shock_id": sid, "scheduled": True}
+                            shock_id=sid, kind=body.kind,
+                            trigger_type=body.trigger_type)
+            return {"shock_id": sid, "scheduled": True}
 
     # ── report (PRD R10) ─────────────────────────────────────────────────────
     @app.post("/api/report")
@@ -1282,9 +1368,18 @@ def create_app(world: World, *, served_ticks: int | None = None,
 
     # ── static dashboard + generated reports ────────────────────────────────
     if not hosted_safe:
+        @app.middleware("http")
+        async def sandbox_generated_reports(request: Request, call_next):
+            response = await call_next(request)
+            if request.url.path == "/reports" or request.url.path.startswith("/reports/"):
+                response.headers["Content-Security-Policy"] = "sandbox"
+                response.headers["X-Content-Type-Options"] = "nosniff"
+            return response
+
         static_dir = Path(__file__).parent / "static"
         if static_dir.exists():
             @app.get("/")
+            @app.get("/observatory", include_in_schema=False)
             @app.get("/runs/{run_id}", include_in_schema=False)
             @app.get("/runs/{run_id}/{workspace_path:path}", include_in_schema=False)
             @app.get("/commons", include_in_schema=False)

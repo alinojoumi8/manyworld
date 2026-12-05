@@ -9,6 +9,7 @@ overspend is realistic behaviour), never a crash.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import logging
 
@@ -23,8 +24,6 @@ from .ledger import Leg
 from .semantics import semantics_version
 from .types import ActionEnvelope, ValidationError, positive_integer_id
 from .commands import CommandValidationError, default_registry
-from .commands.registry import POPULATION_MODELS
-from .commands.frontier import FRONTIER_MODELS
 from causal import CausalLinkService
 from communications.handlers import CommunicationRejected, CommunicationService
 from communications.privacy import safe_action_for_diagnostic, safe_command_metadata
@@ -79,8 +78,6 @@ ESTATE_BID_TYPES = {
     "place_estate_unlisted_bid", "accept_estate_unlisted_bid", "withdraw_estate_unlisted_bid",
 }
 VALID_TYPES |= ESTATE_BID_TYPES
-VALID_TYPES |= set(POPULATION_MODELS)
-VALID_TYPES |= set(FRONTIER_MODELS)
 
 COMMUNICATION_TYPES = {"send_message", "reply_message", "forward_message"}
 _ACTION_PROVENANCE_FIELDS = {
@@ -103,17 +100,6 @@ def _authorization_payload(action: dict) -> str | None:
 class ActionExecutor:
     def _do_cast_election_vote(self, tick, actor_id, action, phase):
         return self.e.ballots.cast(tick, actor_id, action["ballot_key"], action["choice"])
-
-    def _do_propose_population_movement(self, tick, actor_id, action, phase):
-        result = self.e.population.propose(
-            tick, actor_id, action["cause"], action["member_ids"], action["request_key"],
-            due_tick=action["due_tick"], destination_region_id=action.get("destination_region_id"),
-            care_plan=action.get("care_plan", []), phase=phase)
-        return {'ok': True, **result}
-
-    def _do_respond_population_movement(self, tick, actor_id, action, phase):
-        result = self.e.population.respond(tick, actor_id, action["movement_id"], action["decision"], phase=phase)
-        return {'ok': True, **result}
 
     def _do_place_estate_unlisted_bid(self, tick, actor_id, action, phase):
         return self.e.estate_unlisted_sales.place_bid(tick, actor_id, action)
@@ -249,11 +235,25 @@ class ActionExecutor:
             return self._reject(tick, actor_id, action, f"invalid action envelope: {exc}", phase)
         action = envelope.engine_action()
         atype = envelope.action_type
+        pack_spec = self.e.packs.action_spec(atype) if getattr(self.e, "packs", None) is not None else None
         definition = None
-        if (self.engine_semantics_version >= 8 and atype in VALID_TYPES
+        if pack_spec is not None and pack_spec.validator is not None:
+            try:
+                validated = pack_spec.validator(dict(envelope.payload))
+            except (TypeError, ValueError) as exc:
+                return self._reject(
+                    tick, actor_id, action, f"invalid {atype} pack command: {exc}", phase)
+            action = {**validated, "type": atype}
+            if envelope.evidence_event_ids:
+                action["evidence_event_ids"] = list(envelope.evidence_event_ids)
+            if envelope.model_call_id is not None:
+                action["model_call_id"] = envelope.model_call_id
+            if envelope.rationale_summary:
+                action["rationale_summary"] = envelope.rationale_summary
+        elif (self.engine_semantics_version >= 8 and atype in VALID_TYPES
                 and not (atype in ESTATE_BID_TYPES
-                         and self.engine_semantics_version < 20)
-                and not (atype in POPULATION_MODELS and self.engine_semantics_version < 21)):
+                         and (self.engine_semantics_version < 20
+                              or not self.e.packs.is_enabled("estates")))):
             try:
                 definition, payload = self.command_registry.validate(
                     atype, envelope.payload, self.engine_semantics_version)
@@ -272,8 +272,14 @@ class ActionExecutor:
             if atype in COMMUNICATION_TYPES else envelope.payload)
         proposal_id = self.store.insert(
             "action_proposals", tick=tick, actor_id=actor_id, action_type=atype,
-            payload_json=json.dumps(proposal_payload, sort_keys=True, default=str),
-            evidence_event_ids_json=json.dumps(list(envelope.evidence_event_ids)),
+            payload_json=(
+                "{}" if not proposal_payload
+                else json.dumps(proposal_payload, sort_keys=True, default=str)
+            ),
+            evidence_event_ids_json=(
+                json.dumps(list(envelope.evidence_event_ids))
+                if envelope.evidence_event_ids else "[]"
+            ),
             model_call_id=envelope.model_call_id,
             rationale_summary=envelope.rationale_summary,
             validation_status="pending")
@@ -281,7 +287,8 @@ class ActionExecutor:
         # the exact legacy unknown-action rejection so stored 1-6 runs cannot
         # acquire a new result/event payload merely because the v7 handler is
         # now present in this binary.
-        if (atype not in VALID_TYPES
+        if pack_spec is None and (
+                atype not in VALID_TYPES
                 or (atype in COMMUNICATION_TYPES and self.engine_semantics_version < 8)
                 or (atype == "withdraw_savings" and self.engine_semantics_version < 7)
                 or (atype in {"buy_compute_plan", "cancel_compute_plan",
@@ -301,9 +308,9 @@ class ActionExecutor:
                     and self.engine_semantics_version < 17)
                 or (atype == "set_time_plan" and self.engine_semantics_version < 18)
                 or (atype in ESTATE_BID_TYPES
-                    and self.engine_semantics_version < 20)
-                or (atype in {"construct_building", "cancel_urban_construction", "demolish_building"} and self.engine_semantics_version < 13)
-                or (atype in POPULATION_MODELS and self.engine_semantics_version < 21)):
+                    and (self.engine_semantics_version < 20
+                         or not self.e.packs.is_enabled("estates")))
+                or (atype in {"construct_building", "cancel_urban_construction", "demolish_building"} and self.engine_semantics_version < 13)):
             result = self._reject(tick, actor_id, action, f"unknown action type: {atype}", phase)
             self.store.update("action_proposals", proposal_id, validation_status="rejected",
                               result_json=json.dumps(result, sort_keys=True))
@@ -319,29 +326,16 @@ class ActionExecutor:
             self.store.update("action_proposals", proposal_id, validation_status="rejected",
                               result_json=json.dumps(result, sort_keys=True))
             return result
-        if (self.engine_semantics_version >= 21 and not self.e.population.is_local(actor_id, tick)
-                and not self.e.population.outside_action_allowed(actor_id, action, tick=tick)):
-            result = self._reject(tick, actor_id, action, "actor is outside the modeled population", phase)
-            self.store.update("action_proposals", proposal_id, validation_status="rejected",
-                              result_json=json.dumps(result, sort_keys=True))
-            return result
         if self.engine_semantics_version >= 15 and int(actor["age"]) < 18 and atype != "do_nothing":
             result = self._reject(tick, actor_id, action, "minor is not eligible for independent actions", phase)
             self.store.update("action_proposals", proposal_id, validation_status="rejected",
                               result_json=json.dumps(result, sort_keys=True))
             return result
-        # Communications-only and historical executors do not load this opt-in
-        # service. Consult it only when the run enables frontier mechanics.
-        if (self.e.config.get("frontier", {}).get("version") == 1
-                and self.e.frontier.active(tick) and self.e.frontier.busy(actor_id)
-                and atype != "do_nothing"
-                and not (atype == "cast_election_vote" and self.e.ballots.active(tick))):
-            result = self._reject(tick, actor_id, action, "citizen is occupied by a frontier task", phase)
-            self.store.update("action_proposals", proposal_id, validation_status="rejected",
-                              result_json=json.dumps(result, sort_keys=True))
-            return result
-        handler_name = definition.handler_name if definition is not None else f"_do_{atype}"
-        handler = getattr(self, handler_name, None)
+        if pack_spec is not None:
+            handler = lambda t, aid, act, ph, _spec=pack_spec: _spec.handler(self.e, t, aid, act, ph)
+        else:
+            handler_name = definition.handler_name if definition is not None else f"_do_{atype}"
+            handler = getattr(self, handler_name, None)
         if handler is None:
             result = self._reject(tick, actor_id, action, f"unhandled action: {atype}", phase)
             self.store.update("action_proposals", proposal_id, validation_status="rejected",
@@ -384,12 +378,25 @@ class ActionExecutor:
         try:
             # A handler may perform several writes before an unexpected error.
             # Keep the tick alive, but never retain a partially-applied action.
-            with self.store.savepoint(
-                    f"action_{tick}_{actor_id}_{phase}_{seq}"):
-                last_event_id = int(self.store.scalar(
-                    "SELECT COALESCE(MAX(id),0) FROM events", default=0))
-                last_transaction_id = int(self.store.scalar(
-                    "SELECT COALESCE(MAX(id),0) FROM transactions", default=0))
+            # Pure no-op `do_nothing` in semantics < 8 performs zero DB writes.
+            need_sp = not (
+                atype == "do_nothing"
+                and self.engine_semantics_version < 8
+                and handler == self._do_do_nothing
+            )
+            sp_ctx = (
+                self.store.savepoint(f"action_{tick}_{actor_id}_{phase}_{seq}")
+                if need_sp else nullcontext()
+            )
+            with sp_ctx:
+                if self.engine_semantics_version >= 8:
+                    last_event_id = int(self.store.scalar(
+                        "SELECT COALESCE(MAX(id),0) FROM events", default=0))
+                    last_transaction_id = int(self.store.scalar(
+                        "SELECT COALESCE(MAX(id),0) FROM transactions", default=0))
+                else:
+                    last_event_id = 0
+                    last_transaction_id = 0
                 if atype == "study_skill":
                     action = {**action, "_proposal_id": proposal_id}
                 purchase_audit = self.e.firms.inventory_audit if atype == "buy_goods" else None
@@ -397,7 +404,13 @@ class ActionExecutor:
                     purchase_audit.record_purchase(
                         proposal_id, tick, actor_id, int(action.get("firm_id", 0)),
                         int(action.get("qty", 0)), self.e.firms)
-                result = handler(tick, actor_id, action, phase)
+                phase_scope = (
+                    self.store.event_phase_override(phase)
+                    if self.engine_semantics_version >= 20
+                    else nullcontext()
+                )
+                with phase_scope:
+                    result = handler(tick, actor_id, action, phase)
                 if purchase_audit is not None:
                     purchase_audit.complete_purchase(proposal_id, result)
                 # Only the new construction contract has durable accepted receipts.
@@ -411,12 +424,6 @@ class ActionExecutor:
                         and not idempotent_retry):
                     self.e.cognition.record_accepted_action(
                         tick, actor_id, atype, proposal_id=proposal_id)
-                if self.engine_semantics_version >= 20 and result.get("ok"):
-                    # Estate receipts can settle claims and replace stewards
-                    # inside this action. Their nightly defaults must describe
-                    # the triggering action's phase before causal edges bind.
-                    self.store.execute("UPDATE events SET phase=? WHERE id>? AND phase='NIGHT_CLOSE'",
-                                       (phase, last_event_id))
                 if self.engine_semantics_version >= 8 and result.get("ok") and not idempotent_retry:
                     events = self.store.query(
                         "SELECT id FROM events WHERE id>? ORDER BY id", (last_event_id,))
@@ -470,6 +477,10 @@ class ActionExecutor:
                                 },
                             )
         except Exception as exc:  # never let a bad action crash the tick
+            self._invalidate_agent_cache()
+            firms = getattr(self.e, "firms", None)
+            if firms is not None:
+                firms._invalidate_firm_cache()
             operational_log(logger, logging.ERROR, "action.execution.failed",
                             tick=tick, actor_id=actor_id, action_type=atype,
                             phase=phase, error_type=type(exc).__name__, error=str(exc))
@@ -477,6 +488,29 @@ class ActionExecutor:
             self.store.update("action_proposals", proposal_id, validation_status="rejected",
                               result_json=json.dumps(result, sort_keys=True))
             return result
+        if result.get("ok") and atype not in {
+            "do_nothing", "buy_goods", "set_price", "place_order",
+            "cancel_order", "say_public", "apply_job", "apply_loan",
+            "buy_insurance", "post_job", "make_job_offer", "counter_job_offer",
+            "reject_job_offer", "approve_loan", "deny_loan", "pitch_vc",
+            "fund_pitch", "decline_pitch", "run_due_diligence",
+            "offer_term_sheet", "accept_term_sheet", "decline_term_sheet",
+            "set_policy_rate", "withdraw_savings",
+        }:
+            self._invalidate_agent_cache()
+        if result.get("ok") and atype not in {
+            "do_nothing", "buy_goods", "set_price", "place_order",
+            "cancel_order", "say_public", "apply_job", "apply_loan",
+            "buy_insurance", "post_job", "make_job_offer", "counter_job_offer",
+            "reject_job_offer", "approve_loan", "deny_loan", "pitch_vc",
+            "decline_pitch", "run_due_diligence",
+            "offer_term_sheet", "accept_term_sheet", "decline_term_sheet",
+            "set_policy_rate", "withdraw_savings", "hire", "quit_job", "fire",
+            "accept_job_offer", "move_deposits", "transfer",
+        }:
+            firms = getattr(self.e, "firms", None)
+            if firms is not None:
+                firms._invalidate_firm_cache()
         if not result.get("ok"):
             self._reject(tick, actor_id, action, result.get("reason", "rejected"), phase)
         self.store.update(
@@ -511,7 +545,45 @@ class ActionExecutor:
         return {"ok": False, "reason": reason}
 
     # ── helpers ──────────────────────────────────────────────────────────────
+    def batch_cache(self, agent_ids: list[int] | None = None):
+        """Preload immutable-during-execution agent lookup rows for one EXECUTION batch."""
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _ctx():
+            cache: dict[int, Any] = {}
+            if agent_ids is None:
+                for row in self.store.query("SELECT * FROM agents"):
+                    cache[int(row["id"])] = row
+            else:
+                unique_ids = sorted({int(aid) for aid in agent_ids})
+                for start in range(0, len(unique_ids), 500):
+                    chunk = unique_ids[start:start + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    for row in self.store.query(
+                        f"SELECT * FROM agents WHERE id IN ({marks})", chunk
+                    ):
+                        cache[int(row["id"])] = row
+            prev = getattr(self, "_agent_batch_cache", None)
+            self._agent_batch_cache = cache
+            with self.e.firms.firm_batch_cache():
+                try:
+                    yield
+                finally:
+                    self._agent_batch_cache = prev
+
+        return _ctx()
+
+    def _invalidate_agent_cache(self) -> None:
+        if getattr(self, "_agent_batch_cache", None) is not None:
+            self._agent_batch_cache = None
+
     def _agent(self, agent_id: int):
+        cache = getattr(self, "_agent_batch_cache", None)
+        if cache is not None:
+            cached = cache.get(int(agent_id))
+            if cached is not None:
+                return cached
         return self.store.query_one("SELECT * FROM agents WHERE id=?", (agent_id,))
 
     def _alive(self, agent_id: int) -> bool:
@@ -519,9 +591,6 @@ class ActionExecutor:
         return bool(v)
 
     # ── household / firm actions ─────────────────────────────────────────────
-    def _do_frontier(self, tick, actor_id, action, phase):
-        return self.e.frontier.execute(tick, actor_id, action, phase)
-
     def _do_do_nothing(self, tick, actor_id, action, phase) -> dict:
         return {"ok": True}
 
@@ -945,9 +1014,6 @@ class ActionExecutor:
         lawyer = self._agent(lawyer_id) if lawyer_id else None
         if not lawyer or not lawyer["alive"] or (lawyer["occupation"] or "").lower() != "lawyer":
             return "a living lawyer is required to incorporate"
-        if self.engine_semantics_version >= 21 and (
-                int(lawyer["age"]) < 18 or not self.e.population.is_available(lawyer_id)):
-            return "a locally available adult lawyer is required to incorporate"
         name = str(action.get("name", "")).strip()[:60]
         if not name:
             return "company needs a name"
@@ -1462,9 +1528,16 @@ class ActionExecutor:
             tick, actor_id, int(action.get("bill_id", 0)), str(action.get("vote", "abstain")))
 
     def _do_executive_bill_action(self, tick, actor_id, action, phase) -> dict:
+        raw_delay = action.get("effective_delay_ticks")
+        if raw_delay is None:
+            delay = None
+        elif isinstance(raw_delay, bool) or not isinstance(raw_delay, int):
+            return {"ok": False, "reason": "effective_delay_ticks must be an integer"}
+        else:
+            delay = int(raw_delay)
         return self.e.politics.executive_action(
             tick, actor_id, int(action.get("bill_id", 0)), str(action.get("action", "")),
-            int(action.get("effective_delay_ticks", 1)))
+            effective_delay_ticks=delay)
 
     def _do_override_veto(self, tick, actor_id, action, phase) -> dict:
         return self.e.politics.override_veto(

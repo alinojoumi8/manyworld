@@ -20,8 +20,6 @@ from .models import (CancelHouseholdProposal, ProposeHouseholdMove,
                      ProposePartnership, RespondHousehold, SeparateHousehold, SetTimePlan)
 from .models import AcceptEstatePropertyBid, PlaceEstatePropertyBid, WithdrawEstatePropertyBid
 from .models import AcceptEstateUnlistedBid, PlaceEstateUnlistedBid, WithdrawEstateUnlistedBid
-from .models import ProposePopulationMovement, RespondPopulationMovement
-from .frontier import FRONTIER_MODELS
 from .models import CastElectionVote
 
 
@@ -123,19 +121,12 @@ ESTATE_BID_MODELS = {
 }
 
 
-POPULATION_MODELS = {
-    "propose_population_movement": ProposePopulationMovement,
-    "respond_population_movement": RespondPopulationMovement,
-}
-
-
 def default_registry(known_types: Iterable[str]) -> CommandRegistry:
     registry = CommandRegistry()
     legal_mandates = {"request_legal_counsel", "respond_legal_counsel", "end_legal_counsel"}
     strict_types = (
         set(COMMUNICATION_MODELS)
         | set(COGNITION_MODELS)
-        | set(FRONTIER_MODELS)
         | set(CIVIC_MODELS)
         | set(CONSTRUCTION_MODELS)
         | set(HOUSEHOLD_MODELS)
@@ -143,9 +134,7 @@ def default_registry(known_types: Iterable[str]) -> CommandRegistry:
         | {"cast_election_vote"}
         | legal_mandates
         | set(ESTATE_BID_MODELS)
-        | set(POPULATION_MODELS)
         | set(URBAN_MODELS)
-
     )
     for command_type in sorted(set(known_types) - strict_types):
         registry.register(CommandDefinition(
@@ -161,8 +150,6 @@ def default_registry(known_types: Iterable[str]) -> CommandRegistry:
             handler_name=f"_do_{command_type}",
             introduced_in_semantics=8,
         ))
-    for command_type, model in FRONTIER_MODELS.items():
-        registry.register(CommandDefinition(command_type, model, "_do_frontier", 11))
     for command_type, model in COGNITION_MODELS.items():
         registry.register(CommandDefinition(
             command_type=command_type,
@@ -198,9 +185,6 @@ def default_registry(known_types: Iterable[str]) -> CommandRegistry:
     for command_type, model in ESTATE_BID_MODELS.items():
         registry.register(CommandDefinition(command_type=command_type, model=model,
             handler_name=f"_do_{command_type}", introduced_in_semantics=20))
-    for command_type, model in POPULATION_MODELS.items():
-        registry.register(CommandDefinition(command_type=command_type, model=model,
-            handler_name=f"_do_{command_type}", introduced_in_semantics=21))
     for command_type, model in URBAN_MODELS.items():
         registry.register(CommandDefinition(command_type, model, f"_do_{command_type}", 13))
 

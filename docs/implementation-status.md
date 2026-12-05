@@ -14,6 +14,32 @@
 > schema and semantics. Supporting schema 27 / semantics 20 for new runs does
 > not rewrite or upgrade historical evidence.
 
+## Local `v0.1.0` vertical slice — Unsealing, flagship scenario & hardening
+
+Separate from the 16-gate hosted `production-v1` sheet in
+[release-readiness-go-no-go.md](release-readiness-go-no-go.md), the local
+`v0.1.0` simulator profile ([local-release-v0.1.md](local-release-v0.1.md))
+ships on top of the existing Semantics 13–20 runtime without altering historical
+replay semantics:
+
+- **Pure projection-layer Unsealing & Causal Receipts:** Config-gated
+  `communications.unseal_lag_ticks` unlocks private messages via
+  `AccessBasis.PUBLIC_UNSEALING` strictly for external observers after the lag,
+  paired with enriched causal receipt chains (`GET /api/v2/communications/unsealing`)
+  and the Civic Weather Room **Unsealing Vault** UI. Default-deny behavior and
+  Semantics 1–20 replay hashes remain unchanged.
+- **Flagship zero-API-key scenario:** `runs/flagship-unsealing.yaml` (plus
+  optional `$5`-capped live overlay `runs/flagship-unsealing-live.yaml`) combines
+  60 citizens in the 3D Civic City, autonomous scripted private backchannels
+  with 3-day unsealing, Day 6 Bank 1 rumor shock, and Pay-to-Think compute tiers.
+- **Branch security & concurrency hardening:** Strict allowlist worker env
+  isolation (`hosted/worker.py`), per-instance `Store` `RLock` concurrency
+  safety (`engine/store.py`), multi-loop worker client cleanup
+  (`hosted/worker_client.py`), fail-closed `403` lockdown on hosted
+  `?truth=true`/`?agent_id`/`?disclosure_case_id` (`server/v2_api.py`), and
+  hosted UI operator/participant query gating. The unused `builder_workspace/`
+  sink remains archived on `archive/builder-workspace-sink` (commit `de7e67e`).
+
 ## City UI consolidation — 2026-09-18
 
 The local entry point is City. Pulse, duplicate primary navigation and the

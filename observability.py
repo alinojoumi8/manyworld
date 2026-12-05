@@ -138,6 +138,8 @@ def get_logger(component: str) -> logging.Logger:
 
 def log_event(logger: logging.Logger, level: int, event_name: str, **fields: Any) -> None:
     """Emit a stable event name plus safe structured context."""
+    if not logger.isEnabledFor(level):
+        return
     logger.log(
         level,
         event_name,

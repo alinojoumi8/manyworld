@@ -1,165 +1,63 @@
 """Economy facade — wires the deterministic engine modules over one Store.
 
 This is the object the world loop and the executor talk to. It owns the engine
-PRNG and a separate lifecycle PRNG for historical runs. Semantics 15 isolates
-demographic draws; Semantics 16 isolates daily mechanisms and policy calls by
-seed, day and semantic identity. Every version retains its replay contract.
+PRNG, a separate lifecycle PRNG for historical runs, and a composable
+``PackRegistry`` (``self.packs``) that wires built-in domains (including the
+opt-in ``estates`` pack) as well as third-party ``DomainPack`` extensions.
 """
 from __future__ import annotations
 
 import random
-from typing import Optional
+from typing import Optional, Sequence
 
-from .credit import Bank
-from .business_control import BusinessControl
-from .city import City
-from .civic_authority import CivicAuthority
-from .urban_development import UrbanDevelopment
-from .cognition import CognitionEconomy
-from .construction import ConstructionEconomy
-from .daily_time import DailyTime
-from .earned_wages import EarnedWages
-from .estate_cases import EstateCases
-from .estate_securities import EstateSecurities
-from .estate_property import EstateProperty
-from .estate_property_sales import EstatePropertySales
-from .estate_unlisted_sales import EstateUnlistedSales
-from .estate_administration import EstateAdministration
-from .legal_awards import LegalAwards
-from .legal_authority import LegalDecisionAuthority
-from .legal_representation import LegalRepresentation
-from .estate_legal_work import EstateLegalWork
-from .wage_awards import WageAwards
-from .estate_disputes import EstateDisputes
-from .estates import CashEstates
-from .exchange import Exchange
-from .firms import Firms
-from .families import HouseholdDecisions
-from .government import Government
-from .households import Households
-from .information import InformationEconomy
-from .labor import Labor
-from .legal import LegalInstitution
-from .ledger import (Ledger, SYS_COMMODITY, SYS_COMPUTE, SYS_CONSTRUCTION, SYS_EDUCATION,
+from .ledger import (SYS_COMMODITY, SYS_COMPUTE, SYS_CONSTRUCTION, SYS_EDUCATION,
                      SYS_EXTERNAL, SYS_GOV, SYS_INFLOW, SYS_HOUSING, SYS_LOSS,
                      SYS_MEDICAL)
-from .lifecycle import Lifecycle
+from .packs import DomainPack, PackRegistry, default_domain_packs
+from .semantics import is_kernel_v2, semantics_version
 from .store import Store
-from .startups import StartupLifecycle
-from .politics import PoliticalEconomy
-from .population import PopulationBoundary
-from .project_rights import ProjectRights
-from .regions import RegionalEconomy
-from .semantics import semantics_version
-from .vc import VentureCapital
+from .world_state import WorldState
+from .wiring import (
+    bind_cross_subsystem_hooks,
+    wire_civic_and_estate_services,
+    wire_core_institutions,
+)
 
 
 class Economy:
-    def __init__(self, store: Store, config: dict, engine_prng: random.Random,
-                 lifecycle_prng: random.Random):
+    def __init__(
+        self,
+        store: Store,
+        config: dict,
+        engine_prng: random.Random,
+        lifecycle_prng: random.Random,
+        *,
+        extra_packs: Sequence[DomainPack] = (),
+    ):
         self.store = store
         self.config = config
         self.prng = engine_prng
+        self.kernel_v2 = is_kernel_v2(config)
         self.engine_semantics_version = semantics_version(config, default=2)
-        self.business_control = BusinessControl(self)
-        local_currency_action_surfaces = bool(
-            config.get("llm", {}).get("local_currency_action_surfaces", False))
-        self.ledger = Ledger(store)
-        cb = config.get("exchange", {}).get("circuit_breaker_drop")
-        self.exchange = Exchange(store, self.ledger,
-                                 circuit_breaker_drop=float(cb) if cb else None)
-        self.bank = Bank(
-            store, self.ledger,
-            local_currency_action_surfaces=local_currency_action_surfaces,
-            engine_semantics_version=self.engine_semantics_version)
-        city_enabled = (
-            self.engine_semantics_version >= 12
-            and bool(config.get("city", {}).get("enabled", False))
+        ws_cfg = (config or {}).get("world_state") or {}
+        self.world_state: Optional[WorldState] = (
+            WorldState(store, config) if bool(ws_cfg.get("enabled", True)) else None
         )
-        self.firms = Firms(
-            store,
-            self.ledger,
-            engine_semantics_version=self.engine_semantics_version,
-            city_enabled=city_enabled,
-        )
-        self.labor = Labor(
-            store,
-            engine_semantics_version=self.engine_semantics_version,
-        )
-        self.households = Households(self, config.get("households"))
-        self.families = HouseholdDecisions(self, config.get("family_decisions"))
-        self.lifecycle = Lifecycle(store, self.ledger, self.bank, self.firms,
-                                   lifecycle_prng, config.get("lifecycle", {}),
-                                   health_cfg=config.get("health", {}),
-                                   engine_semantics_version=self.engine_semantics_version,
-                                   households=self.households, seed=int(config.get("seed", 42)))
-        self.gov = Government(store, self.ledger, config.get("government"),
-                              engine_semantics_version=self.engine_semantics_version)
-        self.vc = VentureCapital(store, self.ledger)
-        self.legal = LegalInstitution(store, self.ledger, config.get("legal"))
-        self.regions = RegionalEconomy(store, self.ledger, self.legal, engine_prng,
-                                       config.get("living_world"),
-                                       local_currency_action_surfaces=local_currency_action_surfaces,
-                                       engine_semantics_version=self.engine_semantics_version)
-        self.startups = StartupLifecycle(store, self.ledger, self.legal, config.get("startup"))
-        self.information = InformationEconomy(store, config.get("information_economy"),
-                                              engine_semantics_version=self.engine_semantics_version)
-        self.politics = PoliticalEconomy(store, self.ledger, self.legal, config.get("political_model"),
-                                        engine_semantics_version=self.engine_semantics_version)
-        self.cognition = CognitionEconomy(
-            store, self.ledger, config.get("cognition"),
-            engine_semantics_version=self.engine_semantics_version,
-            seed=int(config.get("seed", 42)),
-        )
-        self.city = City(self, config.get("city"))
-        self.construction = ConstructionEconomy(self, config.get("construction"))
-        self.daily_time = DailyTime(self, config.get("daily_time"))
-        self.earned_wages = EarnedWages(self, self.daily_time.p["normal_workday_minutes"])
-        self.firms.daily_time = self.daily_time
-        self.firms.earned_wages = self.earned_wages
-        self.lifecycle.earned_wages = self.earned_wages
-        self.cash_estates = CashEstates(self)
-        self.lifecycle.cash_estates = self.cash_estates
-        self.project_rights = ProjectRights(self)
-        self.lifecycle.project_rights = self.project_rights
-        self.estate_cases = EstateCases(self)
-        self.lifecycle.estate_cases = self.estate_cases
-        self.civic_authority = CivicAuthority(self)
-        self.legal_awards = LegalAwards(self)
-        self.wage_awards = WageAwards(self)
-        self.legal.awards = self.legal_awards
-        self.estate_disputes = EstateDisputes(self)
-        self.estate_securities = EstateSecurities(self)
-        self.estate_property = EstateProperty(self)
-        self.estate_property_sales = EstatePropertySales(self)
-        self.estate_unlisted_sales = EstateUnlistedSales(self)
-        self.estate_administration = EstateAdministration(self)
-        self.legal_representation = LegalRepresentation(self)
-        self.estate_legal_work = EstateLegalWork(self)
-        self.legal.representation = self.legal_representation
-        self.legal_authority = LegalDecisionAuthority(self)
-        self.legal.authority = self.legal_authority
-        self.exchange.estate_securities = self.estate_securities
-        if self.estate_cases.enabled:
-            self.ledger.cash_receipt_hook = self.estate_cases.cash_received
-        for institution in (self.firms, self.labor, self.legal, self.cognition, self.gov, self.regions):
-            institution.business_control = self.business_control
-        self.lifecycle.business_control = self.business_control
-        self.cognition.daily_time = self.daily_time
-        self.population = PopulationBoundary(self)
-        self.labor.population = self.population
-        self.gov.population = self.population
-        for institution in (self.bank, self.politics, self.cognition, self.information, self.regions):
-            institution.population = self.population
-        self.urban = UrbanDevelopment(self)
-        self.firms.urban = self.urban
-        from .frontier import Frontier
-        self.frontier = Frontier(self)
-        self.lifecycle.urban = self.urban
-        from .ballots import RecordedBallots
-        self.ballots = RecordedBallots(self)
-        self.gov.ballots = self.ballots
-        self.politics.ballots = self.ballots
+        wire_core_institutions(self, store, config, engine_prng, lifecycle_prng)
+        wire_civic_and_estate_services(self, config)
+        bind_cross_subsystem_hooks(self)
+
+        self.packs = PackRegistry(config, self.engine_semantics_version)
+        self.packs.register_many(default_domain_packs())
+        configured_extra = tuple(extra_packs)
+        if not configured_extra and isinstance(config, dict):
+            raw_extra = config.get("_extra_packs")
+            if raw_extra:
+                configured_extra = tuple(raw_extra)
+        if configured_extra:
+            self.packs.register_many(configured_extra)
+        self.packs.apply_migrations(store)
+        self.packs.wire_all(self)
 
     # ── system accounts (created once at genesis) ────────────────────────────
     def ensure_system_accounts(self) -> None:

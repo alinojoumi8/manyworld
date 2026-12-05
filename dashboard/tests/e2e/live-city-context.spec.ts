@@ -548,14 +548,11 @@ test("follow survives renderer switches and reload; zoom preserves it and select
   await page.goto("/runs/run-demo/world?tick=3&agent=1&follow=1");
   await page.getByRole("button", { name: "Zoom into city", exact: true }).click();
   await expect(page).toHaveURL(/follow=1/);
-  // Legacy Diorama bookmarks remain valid although the redundant menu is retired.
+  // Legacy Diorama bookmarks resolve cleanly to Atlas without Deck.gl.
   const legacy=new URL(page.url());legacy.searchParams.set('view','diorama');await page.goto(legacy.href);
-  await expect(page.getByTestId("civic-diorama")).toHaveAttribute("data-camera", "20,20,3.4");
-  await page.getByTestId("civic-diorama").scrollIntoViewIfNeeded();
-  const field = (await page.getByTestId("civic-diorama").boundingBox())!;
-  await page.mouse.move(field.x + field.width * .4, field.y + field.height * .3);
-  await page.mouse.wheel(0, -80);
-  await expect.poll(async () => Number((await page.getByTestId("civic-diorama").getAttribute("data-camera"))!.split(",")[2])).toBeGreaterThan(3.4);
+  await expect(page.getByTestId("city-atlas-viewport")).toHaveAttribute("data-camera", "20,20,3.4");
+  await page.getByRole("button", { name: "Zoom into city", exact: true }).click();
+  await expect.poll(async () => Number((await page.getByTestId("city-atlas-viewport").getAttribute("data-camera"))!.split(",")[2])).toBeGreaterThan(3.4);
   await expect(page).toHaveURL(/follow=1/);
   await page.getByRole("button", { name: "Recorded day", exact: true }).click();
   await expect(page.locator(".recorded-day__follow-status")).toContainText("Following person #1");

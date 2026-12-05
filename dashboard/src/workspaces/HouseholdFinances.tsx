@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useId, useState } from "react";
 import type { ProjectionEnvelope } from "../generated/worldOs";
 import { workspaceApi } from "../app/api";
+import { useHostedSession } from "../app/hostedContext";
 import { cashGiniLabel, financeMoney, householdFinanceFrameMatches } from "./householdFinancesModel";
 
 type Identity = { type: string; id: number | null; name: string };
@@ -52,6 +53,7 @@ function Position({ row }: { row: Instrument }) {
 export function HouseholdFinances({ runId, fork, agentId, asOfTick }: {
   runId: string; fork: string | null; agentId: number; asOfTick: number;
 }) {
+  const hosted = Boolean(useHostedSession());
   const [expanded, setExpanded] = useState(false);
   const [chosenCurrency, setCurrency] = useState("");
   const [pageState, setPage] = useState({ identity: "", index: 0 });
@@ -59,14 +61,14 @@ export function HouseholdFinances({ runId, fork, agentId, asOfTick }: {
   const scope = { runId, fork, tick: asOfTick, agentId };
   const session = useQuery({ queryKey: ["world-os", runId, "household-operator-session"],
     queryFn: ({ signal }) => workspaceApi<{ csrf_token: string }>("/api/v2/operator/session", { signal }),
-    enabled: expanded, retry: false, refetchOnWindowFocus: false });
+    enabled: expanded && !hosted, retry: false, refetchOnWindowFocus: false });
   const token = session.data?.csrf_token;
   const params = new URLSearchParams({ run_id: runId, tick: String(asOfTick) });
   if (fork) params.set("fork_id", fork);
   const query = useQuery({ queryKey: ["household-finances", runId, fork, asOfTick, agentId],
     queryFn: ({ signal }) => workspaceApi<ProjectionEnvelope<Finances>>(
       `/api/v2/operator/household-finances/${agentId}?${params}`, { signal, headers: { "X-CSRF-Token": token || "" } }),
-    enabled: expanded && Boolean(token) && !session.error, retry: false, refetchOnWindowFocus: false, gcTime: 0 });
+    enabled: expanded && !hosted && Boolean(token) && !session.error, retry: false, refetchOnWindowFocus: false, gcTime: 0 });
   const data = expanded && token && !session.error && !query.error && !query.isFetching
     && householdFinanceFrameMatches(query.data, scope) ? query.data?.data : undefined;
   const currencies = data ? [...new Set([...Object.keys(data.by_currency), ...Object.keys(data.cash_inequality),
@@ -80,6 +82,7 @@ export function HouseholdFinances({ runId, fork, agentId, asOfTick }: {
   const lastPage = Math.max(0, Math.ceil(rows.length / 20) - 1);
   const page = pageState.identity === identity ? Math.min(lastPage, pageState.index) : 0;
   const error = session.error || query.error;
+  if (hosted) return null;
   return <article className="world-os-panel world-os-household-finances" aria-label="Household finances">
     <header><div><p className="world-os-kicker">Local operator · tick {asOfTick}</p><h3>Household finances</h3></div>
       <button type="button" aria-expanded={expanded} aria-controls={panelId} onClick={() => setExpanded(value => !value)}>

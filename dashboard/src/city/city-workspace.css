@@ -16,6 +16,9 @@
 .city-context-actions { display:flex; gap:8px; flex-wrap:wrap; padding:0 0 16px; }
 .city-context-actions a { padding:8px 12px; font-size:12px; color:var(--ae-text); background:var(--ae-surface-1); border:1px solid var(--ae-border-soft); border-radius:5px; }
 .city-context-actions a:hover { border-color:#2457d6; color:#2457d6; }
+.city-context-actions a.city-vault-pill { display:inline-flex; align-items:center; gap:8px; font-family:var(--ae-font-mono); color:var(--ae-text-hi); background:var(--ae-wash-caution); border-color:var(--ae-caution); }
+.city-context-actions a.city-vault-pill:hover { border-color:var(--ae-accent); color:var(--ae-text-hi); }
+.city-vault-pill__dot { width:7px; height:7px; border-radius:999px; background:var(--ae-caution); flex:none; }
 .city-stage { display:grid; grid-template-columns:minmax(0,1fr) 340px; align-items:start; gap:18px; }
 .city-stage > * { min-width:0; }
 .city-stage .civic-city { margin:0; grid-column:auto; }

@@ -459,6 +459,7 @@ class HostedCatalog:
                 "max_auth_attempts_per_tenant must be an integer from 100 to 1000000")
         self.auth_attempt_retention = auth_attempt_retention
         self.max_auth_attempts_per_tenant = max_auth_attempts_per_tenant
+        self.oauth_client_ttl = timedelta(days=30)
 
     @staticmethod
     def _default_connect(dsn: str, *, connect_timeout_seconds: int = 10) -> Any:
@@ -1432,6 +1433,7 @@ class HostedCatalog:
         object_key: str,
         sha256: str,
         size_bytes: int,
+        schema_version: int | None = None,
     ) -> bool:
         tenant = _uuid(tenant_id, label="tenant id")
         run = _uuid(run_id, label="run id")
@@ -1441,16 +1443,54 @@ class HostedCatalog:
         if size_bytes < 0:
             raise ValueError("snapshot size must not be negative")
         with self.tenant_transaction(tenant) as connection:
+            if schema_version is not None:
+                cursor = connection.execute(
+                    "UPDATE runs SET snapshot_object_key = %s, snapshot_sha256 = %s, "
+                    "snapshot_size_bytes = %s, schema_version = GREATEST(schema_version, %s), "
+                    "snapshot_updated_at = clock_timestamp(), "
+                    "updated_at = clock_timestamp() "
+                    "WHERE tenant_id = %s AND id = %s AND writer_lease_token = %s "
+                    "AND writer_lease_expires_at > clock_timestamp()",
+                    (
+                        object_key.strip(), _hash(sha256, label="snapshot SHA-256"),
+                        int(size_bytes), int(schema_version),
+                        str(tenant), str(run), str(lease),
+                    ),
+                )
+            else:
+                cursor = connection.execute(
+                    "UPDATE runs SET snapshot_object_key = %s, snapshot_sha256 = %s, "
+                    "snapshot_size_bytes = %s, snapshot_updated_at = clock_timestamp(), "
+                    "updated_at = clock_timestamp() "
+                    "WHERE tenant_id = %s AND id = %s AND writer_lease_token = %s "
+                    "AND writer_lease_expires_at > clock_timestamp()",
+                    (
+                        object_key.strip(), _hash(sha256, label="snapshot SHA-256"), int(size_bytes),
+                        str(tenant), str(run), str(lease),
+                    ),
+                )
+            return int(cursor.rowcount) == 1
+
+    def update_run_schema_version(
+        self,
+        tenant_id: UUID | str,
+        run_id: UUID | str,
+        *,
+        lease_token: UUID | str,
+        schema_version: int,
+    ) -> bool:
+        tenant = _uuid(tenant_id, label="tenant id")
+        run = _uuid(run_id, label="run id")
+        lease = _uuid(lease_token, label="writer lease token")
+        if isinstance(schema_version, bool) or int(schema_version) < 1:
+            raise ValueError("schema_version must be a positive integer")
+        with self.tenant_transaction(tenant) as connection:
             cursor = connection.execute(
-                "UPDATE runs SET snapshot_object_key = %s, snapshot_sha256 = %s, "
-                "snapshot_size_bytes = %s, snapshot_updated_at = clock_timestamp(), "
+                "UPDATE runs SET schema_version = GREATEST(schema_version, %s), "
                 "updated_at = clock_timestamp() "
                 "WHERE tenant_id = %s AND id = %s AND writer_lease_token = %s "
                 "AND writer_lease_expires_at > clock_timestamp()",
-                (
-                    object_key.strip(), _hash(sha256, label="snapshot SHA-256"), int(size_bytes),
-                    str(tenant), str(run), str(lease),
-                ),
+                (int(schema_version), str(tenant), str(run), str(lease)),
             )
             return int(cursor.rowcount) == 1
 
@@ -1570,8 +1610,18 @@ class HostedCatalog:
                 # Serialize anonymous registration admission across app workers.
                 # A fixed advisory namespace avoids per-client durable lock rows.
                 connection.execute("SELECT pg_advisory_xact_lock(1095062081, 7591)")
+                # Reclaim expired dynamic client registrations and compute the
+                # live count atomically in one statement so stale rows cannot
+                # permanently exhaust DCR.
                 count = _one(connection.execute(
-                    "SELECT COUNT(*) AS total FROM external_oauth_clients"))
+                    "WITH pruned AS ("
+                    " DELETE FROM external_oauth_clients"
+                    " WHERE created_at < clock_timestamp() - (%s * interval '1 second')"
+                    " RETURNING 1"
+                    ") SELECT (SELECT COUNT(*) FROM external_oauth_clients)"
+                    " - (SELECT COUNT(*) FROM pruned) AS total",
+                    (int(self.oauth_client_ttl.total_seconds()),),
+                ))
                 if count is None or int(_row_value(count, "total", 0)) >= MAX_OAUTH_CLIENTS:
                     raise CatalogError("OAuth client registration capacity reached")
                 row = _one(connection.execute(
@@ -1679,6 +1729,27 @@ class HostedCatalog:
             return None
         return self.get_external_agent(
             _uuid(tenant_value, label="tenant id"), agent)
+
+    def has_active_external_personal_credential(
+        self,
+        tenant_id: UUID | str,
+        external_agent_id: UUID | str,
+        *,
+        token_hash: str,
+    ) -> bool:
+        """Verify an active PAT hash in Postgres before booting a cold run."""
+        tenant = _uuid(tenant_id, label="tenant id")
+        agent = _uuid(external_agent_id, label="external agent id")
+        digest = _hash(token_hash, label="external credential hash")
+        with self.tenant_transaction(tenant) as connection:
+            row = _one(connection.execute(
+                "SELECT 1 FROM external_agent_credentials "
+                "WHERE tenant_id=%s AND external_agent_id=%s AND kind='personal' "
+                "AND token_hash=%s AND revoked_at IS NULL "
+                "AND expires_at > clock_timestamp() LIMIT 1",
+                (str(tenant), str(agent), digest),
+            ))
+        return row is not None
 
     def list_external_agents(
         self, tenant_id: UUID | str, *, owner_user_id: UUID | str | None = None,

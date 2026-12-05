@@ -5,7 +5,16 @@ import { Route, Routes } from "react-router";
 import { WorldOSApp } from "./app/WorldOSApp";
 import { LocalCityHome } from "./app/LocalCityHome";
 
-export default function App() {
+export function LocalRoutes() {
+  return <Routes>
+    <Route path="/runs/:runId/*" element={<WorldOSApp />} />
+    <Route path="/commons/*" element={<LocalCityHome destination="commons" />} />
+    <Route path="/observatory" element={<LocalCityHome />} />
+    <Route path="*" element={<LocalCityHome />} />
+  </Routes>;
+}
+
+export default function App({ localRouter = null, renderLocalRouter = null } = {}) {
   const mode = useHostedMode();
   // Hosted mode is only ever entered on a confirmed, valid hosted config, so its
   // shell and API routing can never be reached by presumption alone.
@@ -18,10 +27,5 @@ export default function App() {
   // proves nothing about "/": mounting the local observatory there would put the
   // wrong app on a hosted origin, so the boot chrome stays and says why.
   if (mode.error && mode.presumed !== "local") return <BootShell error={mode.error} />;
-  return <Routes>
-    <Route path="/runs/:runId/*" element={<WorldOSApp />} />
-    <Route path="/commons/*" element={<LocalCityHome destination="commons" />} />
-    <Route path="/observatory" element={<LocalCityHome />} />
-    <Route path="*" element={<LocalCityHome />} />
-  </Routes>;
+  return localRouter && renderLocalRouter ? renderLocalRouter(localRouter) : <LocalRoutes />;
 }

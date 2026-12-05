@@ -91,12 +91,16 @@ absent runtime produces missed attendance while the engine applies
 event, or ledger evidence. See
 [the Semantics 14 guide](semantics14-external-turn-attendance.md).
 
-`builder_workspace/` exposes only a deterministic immutable
-`proposal.create` sink. It validates an allowlisted patch and fixed check
-evidence, stores a tenant-scoped proposal bundle, and returns a receipt. It has
-no apply, Git, deployment, network, secret, engine, ledger, replay, or
-`ActionExecutor` authority. No Civic Builder runtime or mandate facade is
-implemented.
+The proposal-only `builder_workspace/` sink was archived on
+`archive/builder-workspace-sink` (commit `de7e67e`) while no Civic Builder
+runtime or mandate facade is wired on this branch.
+
+Delayed disclosure (**The Unsealing**) operates strictly in the projection
+layer via `AccessBasis.PUBLIC_UNSEALING` when `communications.unseal_lag_ticks`
+is configured on a profile. Private messages remain inaccessible before the lag
+or while queued, unlock with policy-filtered causal receipts for external
+observers once the lag passes, and never enter in-world agent knowledge or alter
+simulation replay hashes.
 
 Hosted administrative audit rows use a tenant-local SHA-256 chain after hosted
 migration 003. This detects supplied-row modification, middle deletion,
@@ -141,7 +145,6 @@ if a provider interruption occurs mid-tick.
 | `server/` | REST/WebSocket API and committed production dashboard bundle |
 | `dashboard/` | React/Vite/Tailwind/Recharts observatory source |
 | `hosted/` | PostgreSQL catalog/RLS, auth, supervisor, artifact adapters, hosted API, operations, and CLI |
-| `builder_workspace/` | Deterministic allowlisted proposal bundles; no patch application or deployment authority |
 | `deploy/` | Compose reference stack, Caddy TLS, Prometheus, and PostgreSQL role initialization |
 
 ## Information and belief model

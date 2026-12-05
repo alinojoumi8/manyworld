@@ -4,6 +4,7 @@ import {
   useBeforeUnload, useBlocker, useLocation, useNavigate, useParams, useSearchParams,
 } from "react-router";
 import { projectionApi, workspaceApi, WorkspaceApiError } from "../app/api";
+import { useHostedSession } from "../app/hostedContext";
 import { parseObserverViewState, projectionScopeParams } from "../app/observerViewState";
 import { FreshnessBadge, useWorkspaceOutletContext } from "../components/FreshnessBadge";
 import { InvestigationTitleEditor } from "../components/InvestigationTitleEditor";
@@ -53,6 +54,7 @@ function refKey(ref: StableReference | null): string | null {
 }
 
 export function InvestigationsWorkspace() {
+  const hosted = Boolean(useHostedSession());
   const { runId = "run", investigationId } = useParams();
   const [search, setSearch] = useSearchParams();
   const navigate = useNavigate();
@@ -111,11 +113,11 @@ export function InvestigationsWorkspace() {
   const rootKind: string = root.kind;
   const rootId: number = root.id;
   const causal = useQuery({
-    queryKey: ["world-os", runId, observerState.fork, "causal", rootKind, rootId, tick, relation, authority],
+    queryKey: ["world-os", runId, observerState.fork, "causal", rootKind, rootId, tick, relation, authority, hosted],
     queryFn: ({ signal }) => {
       const params = projectionScopeParams(observerState);
       params.set("depth", "5");
-      params.set("truth", "true");
+      if (!hosted) params.set("truth", "true");
       params.set("relations", relation);
       params.set("authority", authority);
       return projectionApi<CausalData>(
@@ -141,6 +143,7 @@ export function InvestigationsWorkspace() {
   const session = useQuery({
     queryKey: ["world-os", "operator-session"],
     queryFn: () => workspaceApi<{ owner_id: string; csrf_token: string }>("/api/v2/operator/session"),
+    enabled: !hosted,
     retry: false,
   });
   const canMutate = Boolean(session.data?.csrf_token);
@@ -153,6 +156,7 @@ export function InvestigationsWorkspace() {
   const investigations = useQuery({
     queryKey: ["world-os", runId, "investigations"],
     queryFn: () => workspaceApi<{ items: Investigation[] }>("/api/v2/operator/investigations"),
+    enabled: !hosted,
     retry: false,
   });
   const currentInvestigation = investigations.data?.items.find(
@@ -299,8 +303,8 @@ export function InvestigationsWorkspace() {
       <div className="world-os-heading-actions">
         <FreshnessBadge transport={transport} tick={tick} envelope={causal.data || events.data} sourceLabel="Causal evidence projection" />
         <div className="world-os-investigation-actions">
-          {!currentInvestigation && <button className="button" disabled={!canMutate || !rootId || createInvestigation.isPending} onClick={() => createInvestigation.mutate()}>Create investigation</button>}
-          {currentInvestigation && <button className="button" disabled={!canMutate || !selectedKey || pinEvidence.isPending} onClick={() => pinEvidence.mutate()}>Pin selected evidence</button>}
+          {!hosted && !currentInvestigation && <button className="button" disabled={!canMutate || !rootId || createInvestigation.isPending} onClick={() => createInvestigation.mutate()}>Create investigation</button>}
+          {!hosted && currentInvestigation && <button className="button" disabled={!canMutate || !selectedKey || pinEvidence.isPending} onClick={() => pinEvidence.mutate()}>Pin selected evidence</button>}
           {pinEvidence.error && <p className="world-os-error" role="alert">
             {pinEvidence.error instanceof Error ? pinEvidence.error.message : "Evidence pin failed."}
           </p>}
@@ -317,10 +321,13 @@ export function InvestigationsWorkspace() {
         setSearch(rootEventSearch(search, event.target.value));
       }} /></label>
     </div>
-    {session.error && <div className="world-os-error" role="alert">
+    {hosted && <p className="world-os-policy-note">
+      Saved operator dossiers are local-only; causal evidence below reflects public and unsealed records.
+    </p>}
+    {!hosted && session.error && <div className="world-os-error" role="alert">
       Operator authorization is unavailable: {session.error instanceof Error ? session.error.message : "request failed"}
     </div>}
-    {investigations.error && <div className="world-os-error" role="alert">
+    {!hosted && investigations.error && <div className="world-os-error" role="alert">
       Saved investigations could not be loaded: {investigations.error instanceof Error ? investigations.error.message : "request failed"}
     </div>}
     {events.error && <div className="world-os-error" role="alert">
@@ -356,7 +363,9 @@ export function InvestigationsWorkspace() {
         <p className="world-os-kicker">Evidence inspector</p><h3>{selectedKey || "Select evidence"}</h3>
         {selectedRow && <pre>{JSON.stringify(selectedRow, null, 2)}</pre>}
         {selectedEdges.map(edge => <div className="world-os-edge-card" key={edge.id}><strong>{edge.relation}</strong><span>{edge.authority} · confidence {edge.confidence}</span><small>{edge.method || "engine-recorded"}</small></div>)}
-        <p className="world-os-policy-note">Truth-mode message reads are audit-gated. Analyst notes remain in the separate operator workspace and never mutate replay truth.</p>
+        <p className="world-os-policy-note">{hosted
+          ? "Hosted evidence view is read-only and policy-filtered; private communications appear only when released or unsealed."
+          : "Truth-mode message reads are audit-gated. Analyst notes remain in the separate operator workspace and never mutate replay truth."}</p>
       </aside>
     </div>}
     {currentInvestigation && <article className="world-os-panel world-os-hypotheses">

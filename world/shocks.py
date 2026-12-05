@@ -109,6 +109,10 @@ def validate_shock_params(kind: str, params) -> dict:
     elif kind == "policy_rule_change":
         if not isinstance(out.get("changes", {}), dict):
             raise ValueError("policy_rule_change shock requires a changes object")
+        if "effective_lag_ticks" in out and out["effective_lag_ticks"] is not None:
+            out["effective_lag_ticks"] = _shock_int(
+                out["effective_lag_ticks"], "effective_lag_ticks", minimum=1
+            )
     elif kind == "oil":
         out["multiplier"] = _shock_float(
             out.get("multiplier", 1.5), "multiplier", minimum=0.0, exclusive=True)
@@ -177,7 +181,12 @@ class Shocks:
             politics = getattr(self.e, "politics", None)
             validator = getattr(politics, "_validate_policy_changes", None)
             if callable(validator):
-                error = validator(dict(normalized.get("changes", {})))
+                lag = normalized.get("effective_lag_ticks")
+                error = validator(
+                    dict(normalized.get("changes", {})),
+                    effective_lag_ticks=lag,
+                    enforce_step_delta=False,
+                )
                 if error:
                     raise ValueError(str(error))
 
@@ -251,11 +260,67 @@ class Shocks:
             "via": "shock"}, phase="NIGHT_CLOSE", importance=3.0)
 
     def _apply_policy_rule_change(self, tick: int, s, params: dict, initial: bool) -> None:
-        """Apply validated typed rules; used by paired policy scenarios."""
+        """Apply validated typed rules; used by paired policy scenarios and multi-regime tests."""
         changes = dict(params.get("changes", {}))
-        error = self.e.politics._validate_policy_changes(changes)
+        explicit_lag = (
+            _shock_int(params["effective_lag_ticks"], "effective_lag_ticks", minimum=1)
+            if params.get("effective_lag_ticks") is not None
+            else None
+        )
+        use_sandbox = bool(changes) and self.e.politics._uses_constitutional_sandbox(
+            changes, effective_lag_ticks=explicit_lag
+        )
+        lag = (
+            explicit_lag
+            if explicit_lag is not None
+            else (
+                self.e.politics.constitutional_sandbox.registry.required_lag_for(
+                    changes.keys(), requested_lag=1
+                )
+                if use_sandbox
+                else None
+            )
+        )
+        error = self.e.politics._validate_policy_changes(
+            changes,
+            effective_lag_ticks=explicit_lag,
+            effective_tick=(tick + lag) if (use_sandbox and lag is not None) else None,
+        )
         if error:
             raise ValueError(error)
+        if use_sandbox:
+            assert lag is not None
+            effective_tick = tick + lag
+            policy_rule_ids: dict[str, int] = {}
+            for key, value in sorted(changes.items()):
+                pr_id = self.store.insert(
+                    "policy_rules", bill_id=None, rule_key=key,
+                    value_json=json.dumps(value, sort_keys=True), enacted_tick=tick,
+                    effective_tick=effective_tick, status="pending")
+                policy_rule_ids[key] = pr_id
+            enacted_event_id = self.store.log_event(
+                tick, "policy_rule_change",
+                {
+                    "changes": changes,
+                    "via": "scenario_shock",
+                    "effective_lag_ticks": lag,
+                    "effective_tick": effective_tick,
+                },
+                phase="NIGHT_CLOSE", subject_type="government", subject_id=1, importance=4.0,
+            )
+            self.e.politics.constitutional_sandbox.record_enacted_revisions(
+                self.store,
+                tick=tick,
+                bill_id=None,
+                policy_changes=changes,
+                policy_rule_ids=policy_rule_ids,
+                effective_lag_ticks=lag,
+                action_type="constitutional_shock",
+                actor_id=None,
+                enacted_event_id=enacted_event_id,
+                economy=self.e,
+            )
+            return
         for key, value in sorted(changes.items()):
             self.store.execute(
                 "UPDATE policy_rules SET status='superseded' WHERE rule_key=? AND status='active'",
@@ -348,8 +413,6 @@ class Shocks:
         }
         if research_targeting:
             event_payload.update({"bank_selector": selector, "audience": audience})
-        if self.e.engine_semantics_version >= 21:
-            event_payload["population_scope"] = "resident_citizens"
         self.store.log_event(tick, "rumor", event_payload,
             phase="NIGHT_CLOSE", subject_type="bank", subject_id=bank_id, importance=3.5)
 

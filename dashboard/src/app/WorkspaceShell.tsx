@@ -9,6 +9,7 @@ import { FreshnessBadge, type ProjectionTransport } from "../components/Freshnes
 import { useModalFocus } from "../components/useModalFocus";
 import { projectionApi, workspaceApi } from "./api";
 import { searchResultPath, workspacePath, type SearchResultItem, type SearchResultKind } from "./commandNavigation";
+import { useHostedSession } from "./hostedContext";
 import { parseObserverViewState, projectionScopeParams } from "./observerViewState";
 import { useProjectionSocket } from "./useProjectionSocket";
 import { workspaceRouteSegment } from "./worldOSRouting.js";
@@ -66,6 +67,7 @@ type CommandGroup = {
 const routeGroups: Array<{ label: string; items: RouteItem[] }> = [
   { label: "Civic Atlas", items: [
     { path: "world", label: "City", caption: "Explore places, recorded days, and evidence", icon: "street" },
+    { path: "season", label: "Season Broadcast", caption: "Live AgentsCity dossiers & leaderboard", icon: "world" },
     { path: "people", label: "People", caption: "Living Agents, projects, and evidence", icon: "people" },
     { path: "commons", label: "Commons", caption: "The public information economy", icon: "commons" },
     { path: "investigations", label: "Evidence Lab", caption: "Trace cause and inspect proof", icon: "investigations" },
@@ -113,6 +115,9 @@ function Glyph({ name }: { name: GlyphName }) {
 }
 
 export function WorkspaceShell() {
+  const hostedSession = useHostedSession();
+  const hosted = Boolean(hostedSession);
+  const canControl = !hosted || hostedSession?.role === "admin";
   const { runId: routeRunId } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
@@ -262,9 +267,11 @@ export function WorkspaceShell() {
 
   const workspaceUrl = (path: string) => (runId === null ? null : workspacePath(runId, path, activeSegment === "world" ? cityEvidenceParams(observerState) : search));
   const setTick = (value: string | null) => {
-    const next = new URLSearchParams(search);
-    if (value) next.set("tick", value); else next.delete("tick");
-    setSearch(next);
+    setSearch(prev => {
+      const next = new URLSearchParams(prev);
+      if (value) next.set("tick", value); else next.delete("tick");
+      return next;
+    });
   };
   const submitTick = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -293,19 +300,19 @@ export function WorkspaceShell() {
 
 
     <section className="world-os-workbench">
-      <header className="world-os-topbar" inert={activeSegment && activeSegment !== "world" ? true : undefined}>
+      <header className="world-os-topbar" inert={activeSegment && activeSegment !== "world" && activeSegment !== "overview" ? true : undefined}>
         <div className="world-os-context city-brand">
           <img src={worldOsEmblem} alt="" />
           <div><p className="world-os-kicker">Manyworld</p><h1>City</h1><small>{runId ? 'Run '+runId : 'Identifying run…'}</small></div>
         </div>
         <details className="city-tools-menu"><summary>Tools</summary><nav aria-label="City tools">
-          {['operations','experiments','commons','investigations'].map(path => {const to=workspaceUrl(path);return to?<Link key={path} to={to} onClick={e=>e.currentTarget.closest('details')?.removeAttribute('open')}>{path==='operations'?'Oracle & diagnostics':path==='experiments'?'Research & experiments':path==='commons'?'Public commons':'Evidence search'}</Link>:null;})}
+          {(hosted ? ['commons'] : ['operations','experiments','commons','investigations']).map(path => {const to=workspaceUrl(path);return to?<Link key={path} to={to} onClick={e=>e.currentTarget.closest('details')?.removeAttribute('open')}>{path==='operations'?'Oracle & diagnostics':path==='experiments'?'Research & experiments':path==='commons'?'Public commons':'Evidence search'}</Link>:null;})}
         </nav></details>
-        <CitizenMenu
+        {!hosted && <CitizenMenu
           runId={runId ?? ""}
           navigation={modeQuery.data?.navigation ?? null}
           variant="connections"
-        />
+        />}
         <div className="world-os-top-actions">
           <form className="world-os-tick-control" onSubmit={submitTick} aria-label="Simulation tick travel">
             <button type="button" className={tick === "live" ? "active" : ""} onClick={() => setTick(null)} aria-pressed={tick === "live"}>Live</button>
@@ -344,7 +351,7 @@ export function WorkspaceShell() {
             placement="global"
           />
         </div>
-        {runId && tick === "live" && <CityRunControls runId={runId} stale={transport.status !== "live"} />}
+        {runId && tick === "live" && <CityRunControls runId={runId} stale={transport.status !== "live"} hosted={hosted} canControl={canControl} />}
       </header>
       {/*
         * The one thing the disclosure above cannot do: interrupt.

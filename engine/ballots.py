@@ -207,6 +207,28 @@ class RecordedBallots:
                 status = "executive" if other_passed else "floor_" + other
                 label = stage + "_passed"
             self.e.politics._bill_action(bill["id"], tick, label, None, {"version": c["version"], "yes": counts["yes"], "electorate": len(c["electorate"])})
+            if stage in {"house", "senate"} and self.e.politics._bill_uses_constitutional_sandbox(bill):
+                vote_eid = self.store.log_event(
+                    tick,
+                    "bill_vote_passed",
+                    {
+                        "bill_id": int(bill["id"]),
+                        "chamber": stage,
+                        "yes": int(counts["yes"]),
+                        "electorate": len(c["electorate"]),
+                        "next_status": status,
+                    },
+                    phase="FINALIZE",
+                    subject_type="bill",
+                    subject_id=int(bill["id"]),
+                    importance=3.2,
+                )
+                meta = self.e.politics._bill_metadata(bill)
+                vote_ids = list(meta.get("vote_event_ids") or [])
+                vote_ids.append(vote_eid)
+                self.e.politics._merge_bill_metadata(
+                    int(bill["id"]), {"vote_event_id": vote_eid, "vote_event_ids": vote_ids}
+                )
         self.store.update("bills", bill["id"], status=status)
         result.update(status=status, bill_id=bill["id"], version=c["version"])
 

@@ -8,7 +8,9 @@ heard become observations → memory → beliefs. This is the rumor medium.
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import deque
+from itertools import accumulate
 import json
 import math
 import re
@@ -46,6 +48,31 @@ DEFAULT_CONVERSATION_THEMES = [
     "health costs and financial resilience",
     "how market moves affect ordinary households",
 ]
+_LINE_KEY_RE = re.compile(r"[^a-z0-9]+")
+_UNGROUNDED_DETAIL_RES = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"\b(linkedin|attorneys?|arbitration|non[- ]?compete|lawsuits?|litigat\w*|"
+        r"legal team|client list|discovery)\b",
+        r"\b(last (?:week|month|year)|years? ago|yesterday|next term|two miles|"
+        r"since we last)\b",
+        r"\b(?:i|we) (?:know|heard|saw|started|kept|have|had|used to|work at|"
+        r"spoke to|sat down)\b",
+        r"\bmy (?:contract|employer|school|shop|clients?|suppliers?|books?|receipts?|"
+        r"coworkers?|manager|neighbou?r|family|friends?|portfolio|pipeline)\b",
+        r"\b(?:people|someone) (?:i know|over at|on the inside)\b",
+        r"\b(?:the school|the shop|the office|the factory)\b",
+        r"\b(?:had to know|knew those|welcome mat|paperwork)\b",
+    )
+)
+_FIRST_PERSON_RE = re.compile(
+    r"\b(i|i'm|i've|i'd|i'll|me|my|mine|we|we're|we've|we'd|we'll|"
+    r"us|our|ours)\b"
+)
+_CAUTIOUS_MODAL_RE = re.compile(
+    r"\?|\b(may|might|could|seems?|appears?|perhaps|possibly|uncertain|"
+    r"risk|worry|wonder|likely)\b"
+)
 
 
 def _output_budget(config: dict, key: str, historical_default: int, tick: int) -> int:
@@ -165,14 +192,6 @@ class Newsroom:
 
     async def publish(self, tick: int) -> list[dict]:
         desks = None
-        if self.e.engine_semantics_version >= 21:
-            # Admit the complete pending desk cohort before any model or event
-            # effects. Existing articles remain untouched on an exact retry.
-            desks = {int(outlet['id']): {
-                role: self._desk_agent(role, int(outlet['id']), tick=tick)
-                for role in ('reporter', 'editor')}
-                for outlet in self.outlets if not self.store.query_one(
-                    'SELECT id FROM news_articles WHERE tick=? AND outlet_id=?', (tick, outlet['id']))}
         events = self._salient_events(tick)
         if not events and self.daily_news_required:
             events = self._daily_events(tick)
@@ -515,13 +534,6 @@ class Newsroom:
         return out
 
     def _desk_agent(self, role: str, outlet_id: int, *, tick: int | None = None) -> Optional[int]:
-        if self.e.engine_semantics_version >= 21:
-            for row in self.store.query(
-                    "SELECT id FROM agents WHERE role=? AND alive=1 "
-                    "AND json_extract(personality_json,'$.outlet_id')=? ORDER BY id", (role, outlet_id)):
-                if is_local(self.e, int(row['id']), tick=tick):
-                    return int(row['id'])
-            return None
         row = self.store.query_one(
             "SELECT id FROM agents WHERE role=? AND alive=1 "
             "AND json_extract(personality_json,'$.outlet_id')=?", (role, outlet_id))
@@ -530,8 +542,6 @@ class Newsroom:
     async def _report_stories(self, tick: int, outlet: dict, events: list[dict]) -> list[dict]:
         """Reporter stage: draft 2–4 candidate stories from the day's true events."""
         desk_agent = self._desk_agent('reporter', outlet['id'], tick=tick)
-        if self.e.engine_semantics_version >= 21 and desk_agent is None:
-            return []
         context = {"tick": tick, "outlet": outlet, "salient_events": events,
                    "rng_seed": tick * 37 + outlet["id"]}
         if self.e.engine_semantics_version >= 16:
@@ -564,8 +574,6 @@ class Newsroom:
         Falls back to composing directly from events when the reporter came back
         empty (robustness with real LLMs)."""
         desk_agent = self._desk_agent('editor', outlet['id'], tick=tick)
-        if self.e.engine_semantics_version >= 21 and desk_agent is None:
-            return None
         context = {"tick": tick, "outlet": outlet, "salient_events": events,
                    "drafts": drafts or [], "directive": directive,
                    "rng_seed": tick * 31 + outlet["id"]}
@@ -616,6 +624,32 @@ class Conversations:
         self._recent_by_agent: dict[int, deque[str]] = {}
         self._recent_by_topic: dict[str, deque[str]] = {}
         self._used_line_keys: set[str] = set()
+        self._similarity_cache: dict[str, tuple[str, frozenset[str], frozenset[tuple[str, str, str]]]] = {}
+        self._prior_index_cache: dict[tuple[str, ...], tuple[
+            set[str],
+            list[frozenset[str]],
+            list[int],
+            dict[str, list[int]],
+            list[int],
+            dict[tuple[str, str, str], list[int]],
+        ]] = {}
+        self._shared_topic_cache_tick: tuple | None = None
+        self._shared_topic_cache_pool: list[str] = []
+        self._ties_cache_key: tuple[int, int] | None = None
+        self._ties_cache_edges: list[tuple[int, int, float]] = []
+        self._base_pool_sig: tuple | None = None
+        self._base_pool: list[tuple[float, int, int]] = []
+        self._base_pool_raw: list[tuple[float, bool]] = []
+        self._base_pool_adj: dict[int, list[int]] = {}
+        self.reload_history()
+
+    def reload_history(self) -> None:
+        """Rebuild in-memory utterance caches from committed SQLite rows."""
+        self._recent_global.clear()
+        self._recent_by_agent.clear()
+        self._recent_by_topic.clear()
+        self._used_line_keys.clear()
+        self._prior_index_cache.clear()
         for row in self.store.query(
                 "SELECT m.agent_id, m.text, c.topic FROM messages m "
                 "JOIN conversations c ON c.id=m.conv_id ORDER BY m.id"):
@@ -627,16 +661,8 @@ class Conversations:
     async def evening(self, tick: int,
                       pairs: Optional[list[tuple[int, int]]] = None) -> int:
         pairs = self.plan_pairs(tick) if pairs is None else pairs
-        eligible = None
-        if self.e.engine_semantics_version >= 21:
-            # Validate every restored participant before the first model call.
-            # Keep original topic slots when an unavailable pair is skipped.
-            eligible = {aid: is_local(self.e, aid, tick=tick)
-                        for aid in sorted({aid for pair in pairs for aid in pair})}
         count = 0
         for topic_slot, (a, b) in enumerate(pairs):
-            if eligible is not None and not (eligible[a] and eligible[b]):
-                continue
             await self._converse(tick, a, b, topic_slot=topic_slot)
             count += 1
         return count
@@ -648,10 +674,11 @@ class Conversations:
             int(self.config.get("engine_semantics_version", 1)) >= 12
             and bool(self.config.get("city", {}).get("enabled", False))
         )
+        sem_ver = int(self.config.get("engine_semantics_version", 1))
         if civic_presence:
-            ties = self.store.query(
+            ties = self.store.query_tuples(
                 "SELECT t.agent_a,t.agent_b,t.weight,"
-                "x.retired AS a_retired,y.retired AS b_retired "
+                "x.retired,y.retired "
                 "FROM social_ties t "
                 "JOIN agents x ON x.id=t.agent_a "
                 "JOIN agents y ON y.id=t.agent_b "
@@ -663,46 +690,132 @@ class Conversations:
                 "WHERE x.alive=1 AND y.alive=1",
                 (int(tick),),
             )
-        else:
-            ties = self.store.query(
-                "SELECT t.agent_a, t.agent_b, t.weight,"
-                "x.retired AS a_retired,y.retired AS b_retired "
-                "FROM social_ties t "
-                "JOIN agents x ON x.id=t.agent_a JOIN agents y ON y.id=t.agent_b "
-                "WHERE x.alive=1 AND y.alive=1")
-        if not ties:
-            return []
-        if int(self.config.get("engine_semantics_version", 1)) >= 15:
-            minors = {int(row["id"]) for row in self.store.query("SELECT id FROM agents WHERE age<18")}
-            ties = [tie for tie in ties if int(tie["agent_a"]) not in minors and int(tie["agent_b"]) not in minors]
-        if self.e.engine_semantics_version >= 21:
-            eligible = {aid: is_local(self.e, aid, tick=tick)
-                        for aid in sorted({int(tie[key]) for tie in ties for key in ('agent_a', 'agent_b')})}
-            ties = [tie for tie in ties if eligible[int(tie['agent_a'])] and eligible[int(tie['agent_b'])]]
-        # Weight by tie strength + event salience (agents touched by big events talk).
-        salient = {int(r["agent_id"]) for r in self.store.query(
-            "SELECT agent_id FROM memories WHERE tick>=? AND importance>=2.5", (tick - 1,))}
+            if not ties:
+                return []
+            if sem_ver >= 15:
+                minors = {int(aid) for (aid,) in self.store.query_tuples("SELECT id FROM agents WHERE age<18")}
+                ties = [tie for tie in ties if int(tie[0]) not in minors and int(tie[1]) not in minors]
         weighted = []
-        for t in ties:
-            w = float(t["weight"])
-            if int(t["agent_a"]) in salient or int(t["agent_b"]) in salient:
-                w *= 3.0
-            if (int(self.config.get("engine_semantics_version", 1)) >= 7
-                    and (bool(t["a_retired"]) or bool(t["b_retired"]))):
-                w *= max(1.0, float(self.config.get("conversations", {}).get(
-                    "retiree_pair_weight", 1.75)))
-            weighted.append((w, int(t["agent_a"]), int(t["agent_b"])))
         participation: dict[int, int] = {}
         if self.coverage_first:
-            for row in self.store.query(
+            for (raw_pids,) in self.store.query_tuples(
                     "SELECT participant_ids FROM conversations ORDER BY id"):
-                for agent_id in load_json(row["participant_ids"], []):
+                for agent_id in load_json(raw_pids, []):
                     aid = int(agent_id)
                     participation[aid] = participation.get(aid, 0) + 1
+        keyed = self.e.engine_semantics_version >= 16
+        retiree_mult = (
+            max(1.0, float(self.config.get("conversations", {}).get("retiree_pair_weight", 1.75)))
+            if sem_ver >= 7 else 1.0
+        )
+        salient = {int(aid) for (aid,) in self.store.query_tuples(
+            "SELECT DISTINCT agent_id FROM memories WHERE tick>=? AND importance>=2.5", (tick - 1,))}
+        if not civic_presence:
+            skip_minors = sem_ver >= 15
+            tie_meta = self.store.query_tuples(
+                "SELECT COALESCE(MAX(id),0), COUNT(*), "
+                "COALESCE(SUM(weight),0.0), COALESCE(SUM(weight * id),0.0) "
+                "FROM social_ties"
+            )[0]
+            pop_sig = self.store.query_tuples(
+                "SELECT COUNT(*), COALESCE(SUM(id),0), COALESCE(SUM(retired),0), "
+                "COALESCE(SUM(CASE WHEN age < 18 THEN 1 ELSE 0 END),0) "
+                "FROM agents WHERE alive=1"
+            )[0]
+            full_sig = (
+                (int(tie_meta[0]), int(tie_meta[1]), float(tie_meta[2]), float(tie_meta[3])),
+                pop_sig,
+                retiree_mult,
+                skip_minors,
+            )
+            if self._base_pool_sig != full_sig:
+                # Match the exact canonical JOIN scan order (agent_a ASC,
+                # social_ties.id ASC via ix_agents_alive + ix_ties_a) while
+                # avoiding the slow 3-way SQLite nested-loop join.
+                alive_retired: dict[int, bool] = {}
+                minors: set[int] = set()
+                for aid, a_ret, a_age in self.store.query_tuples(
+                    "SELECT id, retired, age FROM agents WHERE alive=1"
+                ):
+                    aid_i = int(aid)
+                    alive_retired[aid_i] = bool(a_ret)
+                    if skip_minors and a_age is not None and int(a_age) < 18:
+                        minors.add(aid_i)
+                raw_ties = self.store.query_tuples(
+                    "SELECT agent_a, id, agent_b, weight FROM social_ties"
+                )
+                raw_ties.sort()
+                base_pool: list[tuple[float, int, int]] = []
+                base_raw: list[tuple[float, bool]] = []
+                adj: dict[int, list[int]] = {}
+                for a_id, _tid, b_id, w_raw in raw_ties:
+                    a_int = int(a_id)
+                    b_int = int(b_id)
+                    a_ret_b = alive_retired.get(a_int)
+                    if a_ret_b is None:
+                        continue
+                    b_ret_b = alive_retired.get(b_int)
+                    if b_ret_b is None:
+                        continue
+                    if skip_minors and (a_int in minors or b_int in minors):
+                        continue
+                    w = float(w_raw)
+                    has_retiree = retiree_mult != 1.0 and (a_ret_b or b_ret_b)
+                    bw = w * retiree_mult if has_retiree else w
+                    idx = len(base_pool)
+                    base_pool.append((bw, a_int, b_int))
+                    base_raw.append((w, has_retiree))
+                    lst_a = adj.get(a_int)
+                    if lst_a is None:
+                        adj[a_int] = [idx]
+                    else:
+                        lst_a.append(idx)
+                    if b_int != a_int:
+                        lst_b = adj.get(b_int)
+                        if lst_b is None:
+                            adj[b_int] = [idx]
+                        else:
+                            lst_b.append(idx)
+                self._base_pool = base_pool
+                self._base_pool_raw = base_raw
+                self._base_pool_adj = adj
+                self._base_pool_sig = full_sig
+            if not self._base_pool:
+                return []
+            if not salient:
+                weighted = self._base_pool
+            else:
+                weighted = self._base_pool.copy()
+                base_raw = self._base_pool_raw
+                touched: set[int] = set()
+                adj = self._base_pool_adj
+                for aid in salient:
+                    idxs = adj.get(aid)
+                    if idxs:
+                        touched.update(idxs)
+                for idx in touched:
+                    _, a_id, b_id = weighted[idx]
+                    raw_w, has_retiree = base_raw[idx]
+                    # Match original order: salient (*3.0) before retiree_mult.
+                    nw = raw_w * 3.0
+                    if has_retiree:
+                        nw *= retiree_mult
+                    weighted[idx] = (nw, a_id, b_id)
+            precomputed_total: float | None = None
+        else:
+            for agent_a, agent_b, weight_raw, a_ret, b_ret in ties:
+                a_int = int(agent_a)
+                b_int = int(agent_b)
+                w = float(weight_raw)
+                if a_int in salient or b_int in salient:
+                    w *= 3.0
+                if retiree_mult != 1.0 and (a_ret or b_ret):
+                    w *= retiree_mult
+                weighted.append((w, a_int, b_int))
+            precomputed_total = None
         # Deterministic weighted sample without replacement via engine PRNG.
         chosen: list[tuple[int, int]] = []
-        pool = weighted[:]
-        keyed = self.e.engine_semantics_version >= 16
+        pool = weighted
         if keyed:
             # A fixed exponential priority per edge, then the existing
             # coverage/disjointness constraints. Weights and eligibility may
@@ -715,37 +828,115 @@ class Conversations:
                 u = daily_draw(int(self.config.get("seed", 42)), "conversation.pair", tick, *pair_key)
                 priorities[(a, b)] = (-math.log1p(-u) / weight, pair_key)
         used: set[int] = set()
-        while pool and len(chosen) < k:
-            # Without coverage-first pairing the draw stays over the whole
-            # remaining pool, so stored runs keep their original PRNG stream.
-            candidates = pool
-            if self.coverage_first:
-                candidates = [
-                    item for item in pool
-                    if item[1] not in used and item[2] not in used
-                ]
+        if not keyed and not self.coverage_first:
+            # Fast path preserving exact pool-order PRNG draws and IEEE-754
+            # sequential prefix sums via C-level accumulate + bisect_left.
+            n_pool = len(pool)
+            weights = [item[0] for item in pool]
+            removed_idx: set[int] = set()
+            remaining = n_pool
+            while remaining > 0 and len(chosen) < k:
+                total = sum(weights)
+                r = self.e.prng.random() * total
+                prefix = list(accumulate(weights))
+                pick_idx = bisect_left(prefix, r)
+                while pick_idx < n_pool and pick_idx in removed_idx:
+                    pick_idx += 1
+                if pick_idx >= n_pool:
+                    for idx in range(n_pool - 1, -1, -1):
+                        if idx not in removed_idx:
+                            pick_idx = idx
+                            break
+                removed_idx.add(pick_idx)
+                weights[pick_idx] = 0.0
+                remaining -= 1
+                _, a, b = pool[pick_idx]
+                if a in used or b in used:
+                    continue
+                used.add(a); used.add(b)
+                chosen.append((a, b))
+            return chosen
+        if self.coverage_first:
+            if not keyed:
+                # Bucket (0, 0) satisfies almost all picks when population >> k;
+                # build only the zero-participation bucket first, preserving
+                # exact pool order and exact float summation, then fall back to
+                # higher buckets only if (0, 0) runs dry.
+                pget = participation.get
+                if not participation:
+                    zero_bucket = pool
+                else:
+                    zero_bucket = [
+                        item for item in pool
+                        if not pget(item[1]) and not pget(item[2])
+                    ]
+                candidates = zero_bucket
+                while candidates and len(chosen) < k:
+                    if used:
+                        candidates = [
+                            item for item in candidates
+                            if item[1] not in used and item[2] not in used
+                        ]
+                        if not candidates:
+                            break
+                    total = sum(w for w, _, _ in candidates)
+                    r = self.e.prng.random() * total
+                    acc = 0.0
+                    pick = candidates[-1]
+                    for item in candidates:
+                        acc += item[0]
+                        if r <= acc:
+                            pick = item
+                            break
+                    _, a, b = pick
+                    used.add(a); used.add(b)
+                    chosen.append((a, b))
+                if len(chosen) >= k:
+                    return chosen
+            # Group remaining edges by static coverage key (min_cov, max_cov)
+            # while preserving exact pool order within every bucket.
+            buckets: dict[tuple[int, int], list[tuple[float, int, int]]] = {}
+            for item in pool:
+                if item[1] in used or item[2] in used:
+                    continue
+                pa = participation.get(item[1], 0)
+                pb = participation.get(item[2], 0)
+                cov_key = (pa, pb) if pa <= pb else (pb, pa)
+                buckets.setdefault(cov_key, []).append(item)
+            ordered_buckets = [buckets[k_cov] for k_cov in sorted(buckets)]
+            bucket_idx = 0
+            while bucket_idx < len(ordered_buckets) and len(chosen) < k:
+                candidates = None
+                while bucket_idx < len(ordered_buckets):
+                    live = [
+                        item for item in ordered_buckets[bucket_idx]
+                        if item[1] not in used and item[2] not in used
+                    ]
+                    if live:
+                        ordered_buckets[bucket_idx] = live
+                        candidates = live
+                        break
+                    bucket_idx += 1
                 if not candidates:
                     break
-                least_covered = min(
-                    (
-                        min(participation.get(a, 0), participation.get(b, 0)),
-                        max(participation.get(a, 0), participation.get(b, 0)),
-                    )
-                    for _, a, b in candidates
-                )
-                candidates = [
-                    item for item in candidates
-                    if (
-                        min(
-                            participation.get(item[1], 0),
-                            participation.get(item[2], 0),
-                        ),
-                        max(
-                            participation.get(item[1], 0),
-                            participation.get(item[2], 0),
-                        ),
-                    ) == least_covered
-                ]
+                if keyed:
+                    pick = min(candidates, key=lambda item: priorities[(item[1], item[2])])
+                else:
+                    total = sum(w for w, _, _ in candidates)
+                    r = self.e.prng.random() * total
+                    acc = 0.0
+                    pick = candidates[-1]
+                    for item in candidates:
+                        acc += item[0]
+                        if r <= acc:
+                            pick = item
+                            break
+                _, a, b = pick
+                used.add(a); used.add(b)
+                chosen.append(tuple(sorted((a, b), key=lambda aid: keys[aid])) if keyed else (a, b))
+            return chosen
+        while pool and len(chosen) < k:
+            candidates = pool
             if keyed:
                 pick = min(candidates, key=lambda item: priorities[(item[1], item[2])])
             else:
@@ -771,10 +962,6 @@ class Conversations:
 
     async def _converse(self, tick: int, a_id: int, b_id: int,
                         *, topic_slot: int = 0) -> None:
-        if self.e.engine_semantics_version >= 21:
-            eligible = [is_local(self.e, aid, tick=tick) for aid in (a_id, b_id)]
-            if not all(eligible):
-                return
         participant_ids = json.dumps([a_id, b_id])
         if self.store.query_one(
                 "SELECT id FROM conversations WHERE tick=? AND participant_ids=?",
@@ -807,33 +994,6 @@ class Conversations:
                        "rng_seed": tick * 1009 + speaker * 13 + turn}
             context["rng_seed"] = policy_seed(self.e, "policy.conversation", tick, speaker,
                 context["rng_seed"], person_key(self.store, listener), turn)
-            schema = '{"text":"brief natural sentence","rumor_bank":null}'
-            req = LLMRequest(
-                role="citizen", purpose="conversation",
-                system=(
-                    "Continue a natural in-world conversation with one brief sentence from "
-                    "the speaker to the named partner. Use the shared topic when present, "
-                    "and treat the supplied JSON context as the entire factual world. Do not "
-                    "invent laws, websites, contracts, lawsuits, investigations, client lists, "
-                    "relationships, institutions, or off-screen events. Facts not present in "
-                    "the context are unknown; express uncertainty instead of filling gaps. "
-                    "Use a cautious modal statement (may, might, could, seems) or a question. "
-                    "Do not use first-person pronouns or narrate anecdotes, employer details, "
-                    "possessions, private contacts, or past experiences. A general concern based "
-                    "on the supplied occupation is allowed, but an unsupported backstory is not. "
-                    "Do not repeat or closely paraphrase conversation_so_far, "
-                    "recent_utterances, or avoid_texts. If the previous line asked a "
-                    "question, respond to it instead of asking the same question again. "
-                    "A question is optional; prefer a concrete reaction or personal impact. "
-                    "Respond ONLY with JSON matching " + schema
-                    + ". Set rumor_bank to an integer from speaker_rumor_bank only when "
-                    "the speaker shares that rumor; otherwise use null."),
-                user=json.dumps({
-                    key: value for key, value in context.items()
-                    if key != "avoid_texts"
-                })[:2400], context=context,
-                agent_id=speaker, tick=tick, max_tokens=_output_budget(
-                    self.config, "conversation_max_tokens", 120, tick))
             if (int(self.config.get("engine_semantics_version", 1)) >= 5
                     and profiles[speaker].get("population_tier") != "core"):
                 # Peripheral dialogue is generated directly by the bounded,
@@ -842,6 +1002,33 @@ class Conversations:
                 env = conversation_turn(context)
                 model_authored = False
             else:
+                schema = '{"text":"brief natural sentence","rumor_bank":null}'
+                req = LLMRequest(
+                    role="citizen", purpose="conversation",
+                    system=(
+                        "Continue a natural in-world conversation with one brief sentence from "
+                        "the speaker to the named partner. Use the shared topic when present, "
+                        "and treat the supplied JSON context as the entire factual world. Do not "
+                        "invent laws, websites, contracts, lawsuits, investigations, client lists, "
+                        "relationships, institutions, or off-screen events. Facts not present in "
+                        "the context are unknown; express uncertainty instead of filling gaps. "
+                        "Use a cautious modal statement (may, might, could, seems) or a question. "
+                        "Do not use first-person pronouns or narrate anecdotes, employer details, "
+                        "possessions, private contacts, or past experiences. A general concern based "
+                        "on the supplied occupation is allowed, but an unsupported backstory is not. "
+                        "Do not repeat or closely paraphrase conversation_so_far, "
+                        "recent_utterances, or avoid_texts. If the previous line asked a "
+                        "question, respond to it instead of asking the same question again. "
+                        "A question is optional; prefer a concrete reaction or personal impact. "
+                        "Respond ONLY with JSON matching " + schema
+                        + ". Set rumor_bank to an integer from speaker_rumor_bank only when "
+                        "the speaker shares that rumor; otherwise use null."),
+                    user=json.dumps({
+                        key: value for key, value in context.items()
+                        if key != "avoid_texts"
+                    })[:2400], context=context,
+                    agent_id=speaker, tick=tick, max_tokens=_output_budget(
+                        self.config, "conversation_max_tokens", 120, tick))
                 resp = await self.gw.complete(req, schema_hint=schema)
                 env = resp.parsed if isinstance(resp.parsed, dict) else {}
                 model_authored = True
@@ -876,8 +1063,12 @@ class Conversations:
                 "?" in text and bool(conversation_so_far)
                 and "?" in conversation_so_far[-1]
             )
+            prior_index = (
+                self._prior_similarity_index(avoid_texts)
+                if len(avoid_texts) > 24 else None
+            )
             if (repeats_question or self._has_ungrounded_detail(text)
-                    or self._previously_said(text, avoid_texts)):
+                    or self._previously_said(text, avoid_texts, _prior_index=prior_index)):
                 fallback_context = dict(context)
                 fallback_context["avoid_texts"] = list(avoid_texts)
                 rejected_candidates: list[str] = []
@@ -889,7 +1080,7 @@ class Conversations:
                             tick, speaker, 0, person_key(self.store, listener), turn, attempt)
                     fallback = conversation_turn(fallback_context)
                     candidate = str(fallback.get("text", "")).strip()[:300]
-                    if not self._previously_said(candidate, avoid_texts):
+                    if not self._previously_said(candidate, avoid_texts, _prior_index=prior_index):
                         text = candidate
                         env = fallback
                         break
@@ -953,12 +1144,16 @@ class Conversations:
             texts.extend(reversed(self._recent_by_topic.get(topic.lower(), ())))
         unique: list[str] = []
         seen: set[str] = set()
+        limit = self._recent_limit
+        sim_features = self._similarity_features
         for text in texts:
-            key = self._line_key(text)
+            key = sim_features(text)[0]
             if key and key not in seen:
                 seen.add(key)
                 unique.append(text)
-        return unique[:self._recent_limit]
+                if len(unique) >= limit:
+                    break
+        return unique
 
     def _remember_line(self, agent_id: int, topic: Optional[str], text: str) -> None:
         self._used_line_keys.add(self._line_key(text))
@@ -973,10 +1168,77 @@ class Conversations:
 
     @staticmethod
     def _line_key(text: str) -> str:
-        return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+        return _LINE_KEY_RE.sub(" ", text.lower()).strip()
 
-    def _too_similar(self, text: str, prior_lines: list[str]) -> bool:
+    def _similarity_features(
+        self, text: str
+    ) -> tuple[str, frozenset[str], frozenset[tuple[str, str, str]]]:
+        cached = self._similarity_cache.get(text)
+        if cached is not None:
+            return cached
         key = self._line_key(text)
+        if not key:
+            features = ("", frozenset(), frozenset())
+        else:
+            tokens = key.split()
+            token_set = frozenset(tokens)
+            shingles = (
+                frozenset(zip(tokens, tokens[1:], tokens[2:]))
+                if len(tokens) >= 3
+                else frozenset()
+            )
+            features = (key, token_set, shingles)
+        if len(self._similarity_cache) >= 4096:
+            self._similarity_cache.clear()
+        self._similarity_cache[text] = features
+        return features
+
+    def _prior_similarity_index(self, prior_lines: list[str]):
+        cache_key = tuple(prior_lines)
+        cached = self._prior_index_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        prior_keys: set[str] = set()
+        prior_sets: list[frozenset[str]] = []
+        prior_token_lens: list[int] = []
+        token_postings: dict[str, list[int]] = {}
+        prior_shingle_lens: list[int] = []
+        shingle_postings: dict[tuple[str, str, str], list[int]] = {}
+        for idx, prior in enumerate(prior_lines):
+            pkey, pset, pshingles = self._similarity_features(prior)
+            prior_keys.add(pkey)
+            prior_sets.append(pset)
+            prior_token_lens.append(len(pset))
+            for tok in pset:
+                plist = token_postings.get(tok)
+                if plist is None:
+                    token_postings[tok] = [idx]
+                else:
+                    plist.append(idx)
+            prior_shingle_lens.append(len(pshingles))
+            for sh in pshingles:
+                slist = shingle_postings.get(sh)
+                if slist is None:
+                    shingle_postings[sh] = [idx]
+                else:
+                    slist.append(idx)
+        built = (
+            prior_keys,
+            prior_sets,
+            prior_token_lens,
+            token_postings,
+            prior_shingle_lens,
+            shingle_postings,
+        )
+        if len(self._prior_index_cache) >= 16:
+            self._prior_index_cache.clear()
+        self._prior_index_cache[cache_key] = built
+        return built
+
+    def _too_similar(self, text: str, prior_lines: list[str], *, _prior_index=None) -> bool:
+        if not prior_lines:
+            return False
+        key, token_set, shingles = self._similarity_features(text)
         if not key:
             return False
         conversation_config = self.config.get("conversations", {})
@@ -984,27 +1246,84 @@ class Conversations:
             "similarity_jaccard_threshold", 0.82))
         shingle_threshold = float(conversation_config.get(
             "similarity_shingle_threshold", 0.80))
-        tokens = key.split()
-        token_set = set(tokens)
-        shingles = set(zip(tokens, tokens[1:], tokens[2:])) if len(tokens) >= 3 else set()
-        for prior in prior_lines:
-            prior_key = self._line_key(prior)
-            if key == prior_key:
-                return True
-            prior_tokens = prior_key.split()
-            prior_set = set(prior_tokens)
-            if token_set and prior_set:
-                intersection = len(token_set & prior_set)
-                union = len(token_set | prior_set)
-                if union and intersection / union >= token_threshold:
+        if _prior_index is None and len(prior_lines) <= 24:
+            # Small-window fast path: avoid building an inverted index for <=24 lines.
+            n_tokens = len(token_set)
+            n_shingles = len(shingles)
+            sim_features = self._similarity_features
+            for prior in prior_lines:
+                pkey, pset, pshingles = sim_features(prior)
+                if key == pkey:
                     return True
-            if shingles and len(prior_tokens) >= 3:
-                prior_shingles = set(zip(
-                    prior_tokens, prior_tokens[1:], prior_tokens[2:]))
-                overlap = len(shingles & prior_shingles)
-                smaller = min(len(shingles), len(prior_shingles))
-                if smaller and overlap / smaller >= shingle_threshold:
+                if n_tokens and pset:
+                    inter = len(token_set & pset)
+                    union = n_tokens + len(pset) - inter
+                    if union and inter / union >= token_threshold:
+                        return True
+                if n_shingles and pshingles:
+                    overlap = len(shingles & pshingles)
+                    smaller = n_shingles if n_shingles < len(pshingles) else len(pshingles)
+                    if smaller and overlap / smaller >= shingle_threshold:
+                        return True
+            return False
+        (
+            prior_keys,
+            prior_sets,
+            prior_token_lens,
+            token_postings,
+            prior_shingle_lens,
+            shingle_postings,
+        ) = (
+            _prior_index
+            if _prior_index is not None
+            else self._prior_similarity_index(prior_lines)
+        )
+        if key in prior_keys:
+            return True
+        n_tokens = len(token_set)
+        if n_tokens:
+            if token_threshold <= 0.0:
+                if any(prior_token_lens):
                     return True
+            else:
+                min_overlap = max(1, int(token_threshold * n_tokens))
+                prefix_len = max(1, n_tokens - min_overlap + 1)
+                if prefix_len >= n_tokens:
+                    probe_tokens = token_set
+                else:
+                    probe_tokens = sorted(
+                        token_set,
+                        key=lambda t: len(token_postings.get(t, ())),
+                    )[:prefix_len]
+                cand_idxs: set[int] = set()
+                for tok in probe_tokens:
+                    plist = token_postings.get(tok)
+                    if plist:
+                        cand_idxs.update(plist)
+                for idx in cand_idxs:
+                    inter = len(token_set & prior_sets[idx])
+                    union = n_tokens + prior_token_lens[idx] - inter
+                    if union and inter / union >= token_threshold:
+                        return True
+        n_shingles = len(shingles)
+        if n_shingles:
+            if shingle_threshold <= 0.0:
+                if any(prior_shingle_lens):
+                    return True
+            else:
+                counts: dict[int, int] = {}
+                cget = counts.get
+                sget = shingle_postings.get
+                for sh in shingles:
+                    slist = sget(sh)
+                    if slist:
+                        for idx in slist:
+                            counts[idx] = cget(idx, 0) + 1
+                for idx, overlap in counts.items():
+                    plen = prior_shingle_lens[idx]
+                    smaller = n_shingles if n_shingles < plen else plen
+                    if smaller and overlap / smaller >= shingle_threshold:
+                        return True
         return False
 
     def _unique_fallback_line(
@@ -1045,6 +1364,7 @@ class Conversations:
         )
         total = len(openings) * len(effects) * len(endings)
         start = (tick * 1009 + speaker * 13) % total
+        prior_index = self._prior_similarity_index(avoid_texts) if avoid_texts else None
         for offset in range(total):
             index = (start + offset) % total
             opening_index, remainder = divmod(
@@ -1054,7 +1374,7 @@ class Conversations:
                 f"{partner_name}, {openings[opening_index]} "
                 f"{effects[effect_index]} {endings[ending_index]}"
             )[:300]
-            if (not self._previously_said(candidate, avoid_texts)
+            if (not self._previously_said(candidate, avoid_texts, _prior_index=prior_index)
                     and not self._has_ungrounded_detail(candidate)):
                 return candidate
         return (
@@ -1065,74 +1385,71 @@ class Conversations:
     @staticmethod
     def _has_ungrounded_detail(text: str) -> bool:
         """Allow only cautious, impersonal provider lines grounded in supplied state."""
-        patterns = (
-            r"\b(linkedin|attorneys?|arbitration|non[- ]?compete|lawsuits?|litigat\w*|"
-            r"legal team|client list|discovery)\b",
-            r"\b(last (?:week|month|year)|years? ago|yesterday|next term|two miles|"
-            r"since we last)\b",
-            r"\b(?:i|we) (?:know|heard|saw|started|kept|have|had|used to|work at|"
-            r"spoke to|sat down)\b",
-            r"\bmy (?:contract|employer|school|shop|clients?|suppliers?|books?|receipts?|"
-            r"coworkers?|manager|neighbou?r|family|friends?|portfolio|pipeline)\b",
-            r"\b(?:people|someone) (?:i know|over at|on the inside)\b",
-            r"\b(?:the school|the shop|the office|the factory)\b",
-            r"\b(?:had to know|knew those|welcome mat|paperwork)\b",
-        )
         lowered = text.lower()
-        if any(re.search(pattern, lowered) for pattern in patterns):
+        if any(pattern.search(lowered) for pattern in _UNGROUNDED_DETAIL_RES):
             return True
-        if re.search(
-                r"\b(i|i'm|i've|i'd|i'll|me|my|mine|we|we're|we've|we'd|we'll|"
-                r"us|our|ours)\b", lowered):
+        if _FIRST_PERSON_RE.search(lowered):
             return True
-        return not bool(re.search(
-            r"\?|\b(may|might|could|seems?|appears?|perhaps|possibly|uncertain|"
-            r"risk|worry|wonder|likely)\b", lowered))
+        return not bool(_CAUTIOUS_MODAL_RE.search(lowered))
 
-    def _previously_said(self, text: str, prior_lines: list[str]) -> bool:
-        if self._too_similar(text, prior_lines):
+    def _previously_said(self, text: str, prior_lines: list[str], *, _prior_index=None) -> bool:
+        if self._similarity_features(text)[0] in self._used_line_keys:
             return True
-        return self._line_key(text) in self._used_line_keys
+        return self._too_similar(text, prior_lines, _prior_index=_prior_index)
 
     def _shared_topic(self, tick: int, a_id: int | None = None,
                       b_id: int | None = None, *, topic_slot: int = 0) -> Optional[str]:
         """Rotate recent headlines across pairs instead of saturating a day with one topic."""
         cfg = self.config.get("conversations", {})
         lookback = max(1, int(cfg.get("topic_lookback_ticks", 3)))
-        limit = max(2, int(cfg.get("topic_pool_size", 12)))
-        rows = self.store.query(
-            "SELECT * FROM news_articles WHERE tick>=? "
-            "ORDER BY tick DESC, id DESC LIMIT ?",
-            (tick - lookback + 1, limit))
-        topics: list[str] = []
-        seen: set[str] = set()
-        seen_sources: set[tuple[int, ...]] = set()
-        for row in rows:
-            public_article = _public_article_projection(
-                self.store, self.config, row, enforcement_tick=tick)
-            topic = str(public_article["headline"] or "").strip()
-            key = topic.lower()
-            source_key = tuple(sorted(public_article["source_event_ids"]))
-            if source_key and source_key in seen_sources:
-                continue
-            if topic and key not in seen:
-                seen.add(key)
-                if source_key:
-                    seen_sources.add(source_key)
-                topics.append(topic)
-        themes = cfg.get("themes", DEFAULT_CONVERSATION_THEMES)
-        theme_topics: list[str] = []
-        for theme_value in themes:
-            theme = str(theme_value or "").strip()
-            key = theme.lower()
-            if theme and key not in seen:
-                seen.add(key)
-                theme_topics.append(theme)
-        if theme_topics:
-            daily_advance = max(1, int(
-                self.config.get("budget", {}).get("conversation_pairs", 1)))
-            theme_offset = (max(0, tick - 1) * daily_advance) % len(theme_topics)
-            topics.extend(theme_topics[theme_offset:] + theme_topics[:theme_offset])
+        art_meta = self.store.query_tuples(
+            "SELECT COALESCE(MAX(id),0), COUNT(*) FROM news_articles"
+        )[0]
+        topic_sig = (
+            int(tick),
+            int(art_meta[0]),
+            int(art_meta[1]),
+            int(getattr(self.store, "_rollback_generation", 0)),
+        )
+        if self._shared_topic_cache_tick == topic_sig:
+            topics = list(self._shared_topic_cache_pool)
+        else:
+            limit = max(2, int(cfg.get("topic_pool_size", 12)))
+            rows = self.store.query(
+                "SELECT * FROM news_articles WHERE tick>=? "
+                "ORDER BY tick DESC, id DESC LIMIT ?",
+                (tick - lookback + 1, limit))
+            topics = []
+            seen: set[str] = set()
+            seen_sources: set[tuple[int, ...]] = set()
+            for row in rows:
+                public_article = _public_article_projection(
+                    self.store, self.config, row, enforcement_tick=tick)
+                topic = str(public_article["headline"] or "").strip()
+                key = topic.lower()
+                source_key = tuple(sorted(public_article["source_event_ids"]))
+                if source_key and source_key in seen_sources:
+                    continue
+                if topic and key not in seen:
+                    seen.add(key)
+                    if source_key:
+                        seen_sources.add(source_key)
+                    topics.append(topic)
+            themes = cfg.get("themes", DEFAULT_CONVERSATION_THEMES)
+            theme_topics: list[str] = []
+            for theme_value in themes:
+                theme = str(theme_value or "").strip()
+                key = theme.lower()
+                if theme and key not in seen:
+                    seen.add(key)
+                    theme_topics.append(theme)
+            if theme_topics:
+                daily_advance = max(1, int(
+                    self.config.get("budget", {}).get("conversation_pairs", 1)))
+                theme_offset = (max(0, tick - 1) * daily_advance) % len(theme_topics)
+                topics.extend(theme_topics[theme_offset:] + theme_topics[:theme_offset])
+            self._shared_topic_cache_tick = topic_sig
+            self._shared_topic_cache_pool = list(topics)
         if not topics:
             return None
 

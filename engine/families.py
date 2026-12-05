@@ -34,8 +34,6 @@ class HouseholdDecisions:
         if (not actor or not actor["alive"] or actor["age"] < 18
                 or actor["kind"] != "citizen" or not self.e.households.membership(actor_id)):
             raise HouseholdError("household decision requires a living adult citizen member")
-        if self.e.engine_semantics_version >= 21 and not self.e.population.is_available(actor_id):
-            raise HouseholdError("household decision requires a local resident")
         return actor
 
     def partnership(self, actor_id: int):
@@ -79,8 +77,6 @@ class HouseholdDecisions:
                 if not row["alive"] or row["region_id"] != home["region_id"]:
                     raise HouseholdError("household residence is awaiting reconciliation")
                 person = int(row["agent_id"])
-                if self.e.engine_semantics_version >= 21 and not self.e.population.is_available(person):
-                    raise HouseholdError("household decisions require all members to be local residents")
                 adult = row["age"] >= 18
                 if adult:
                     if kind != "separation":

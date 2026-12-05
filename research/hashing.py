@@ -20,11 +20,21 @@ V4_CONTRACT_PATH = Path(__file__).with_name("hash-contract-v4.json")
 V5_CONTRACT_PATH = Path(__file__).with_name("hash-contract-v5.json")
 V6_CONTRACT_PATH = Path(__file__).with_name("hash-contract-v6.json")
 CURRENT_CONTRACT_PATH = Path(__file__).with_name("hash-contract-v7.json")
+CONSTITUTIONAL_CONTRACT_PATH = Path(__file__).with_name("hash-contract-v11.json")
+CONSTITUTIONAL_TABLES = frozenset({"rule_revisions"})
 FRONTIER_CONTRACT_PATH = Path(__file__).with_name("hash-contract-v10.json")
 FRONTIER_TABLES = {"frontier_sites", "frontier_settlements", "frontier_residences", "frontier_tasks", "frontier_votes", "frontier_history"}
 URBAN_CONTRACT_PATH = Path(__file__).with_name("hash-contract-v9.json")
 URBAN_TABLES = {"urban_parcels", "urban_construction_projects", "urban_construction_receipts", "urban_projection_history"}
 POPULATION_CONTRACT_PATH = Path(__file__).with_name("hash-contract-v8.json")
+FTS5_MEMORY_INDEX_TABLES = frozenset({
+    "memories_fts",
+    "memories_fts_config",
+    "memories_fts_data",
+    "memories_fts_docsize",
+    "memories_fts_idx",
+    "memories_fts_state",
+})
 
 
 class HashContractError(RuntimeError):
@@ -34,7 +44,7 @@ class HashContractError(RuntimeError):
 def load_hash_contract(path: str | Path | None = None) -> dict:
     contract_path = Path(path) if path is not None else CONTRACT_PATH
     contract = json.loads(contract_path.read_text(encoding="utf-8"))
-    if contract.get("id") not in {"hash-contract-v1", "hash-contract-v2", "hash-contract-v3", "hash-contract-v4", "hash-contract-v5", "hash-contract-v6", "hash-contract-v7", "hash-contract-v8", "hash-contract-v9", "hash-contract-v10"}:
+    if contract.get("id") not in {"hash-contract-v1", "hash-contract-v2", "hash-contract-v3", "hash-contract-v4", "hash-contract-v5", "hash-contract-v6", "hash-contract-v7", "hash-contract-v8", "hash-contract-v9", "hash-contract-v10", "hash-contract-v11"}:
         raise HashContractError("unsupported hash contract")
     return contract
 
@@ -50,12 +60,22 @@ def _contract_for_database(database: Any) -> dict:
     except (sqlite3.Error, TypeError, ValueError, json.JSONDecodeError):
         semantics = 0
         config = {}
-    if config.get("frontier", {}).get("version") == 1:
-        return load_hash_contract(FRONTIER_CONTRACT_PATH)
+    has_rule_revisions = False
+    try:
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rule_revisions'"
+        ).fetchone() is not None:
+            has_rule_revisions = (
+                connection.execute("SELECT 1 FROM rule_revisions LIMIT 1").fetchone()
+                is not None
+            )
+    except sqlite3.Error:
+        has_rule_revisions = False
+    if has_rule_revisions or bool((config.get("political_model") or {}).get("constitutional_sandbox")):
+        return load_hash_contract(CONSTITUTIONAL_CONTRACT_PATH)
     if semantics >= 13 and config.get("urban_development", {}).get("enabled"):
         return load_hash_contract(URBAN_CONTRACT_PATH)
-    return load_hash_contract(POPULATION_CONTRACT_PATH if semantics >= 21 else
-                              CURRENT_CONTRACT_PATH if semantics >= 20 else
+    return load_hash_contract(CURRENT_CONTRACT_PATH if semantics >= 20 else
                               V6_CONTRACT_PATH if semantics >= 19 else
                               V5_CONTRACT_PATH if semantics >= 18 else
                               V4_CONTRACT_PATH if semantics >= 17 else
@@ -135,12 +155,18 @@ def _contract_inventory(connection: sqlite3.Connection, contract: dict) -> list[
 
 
 def _compatible_extensions(contract: dict) -> tuple[set[str], dict[str, set[str]]]:
+    if contract.get("id") == "hash-contract-v11":
+        tables, columns = _compatible_extensions(load_hash_contract(CURRENT_CONTRACT_PATH))
+        return tables - CONSTITUTIONAL_TABLES, columns
     if contract.get("id") == "hash-contract-v10":
         tables, columns = _compatible_extensions(load_hash_contract(V2_CONTRACT_PATH))
-        return tables - FRONTIER_TABLES, {key: names - ({"created_tick"} if key == "regions" else set()) for key, names in columns.items()}
+        return (
+            (tables - FRONTIER_TABLES) | FTS5_MEMORY_INDEX_TABLES | CONSTITUTIONAL_TABLES,
+            {key: names - ({"created_tick"} if key == "regions" else set()) for key, names in columns.items()},
+        )
     tables, columns = _legacy_compatible_extensions(contract)
     columns.setdefault("regions", set()).add("created_tick")
-    return tables | FRONTIER_TABLES, columns
+    return tables | FRONTIER_TABLES | FTS5_MEMORY_INDEX_TABLES | CONSTITUTIONAL_TABLES, columns
 
 
 def _legacy_compatible_extensions(contract: dict) -> tuple[set[str], dict[str, set[str]]]:
@@ -196,6 +222,8 @@ def verify_hash_contract(database: Any, contract: dict | None = None) -> dict:
             "hash contract classifies tables more than once: " + ",".join(sorted(overlaps)))
     connection = _connection(database)
     required = _contract_for_database(connection)["id"]
+    if required == "hash-contract-v11" and contract != load_hash_contract(CONSTITUTIONAL_CONTRACT_PATH):
+        raise HashContractError("Constitutional rule_revisions require hash-contract-v11")
     if required == "hash-contract-v10" and contract != load_hash_contract(FRONTIER_CONTRACT_PATH):
         raise HashContractError("Frontier geography requires hash-contract-v10")
     if required == "hash-contract-v9" and contract != load_hash_contract(URBAN_CONTRACT_PATH):
@@ -222,6 +250,9 @@ def verify_hash_contract(database: Any, contract: dict | None = None) -> dict:
     for table in sorted((discovered - declared) & FRONTIER_TABLES):
         if connection.execute(f"SELECT 1 FROM {_quote(table)} LIMIT 1").fetchone() is not None:
             raise HashContractError("populated frontier geography requires hash-contract-v10")
+    for table in sorted((discovered - declared) & CONSTITUTIONAL_TABLES):
+        if connection.execute(f"SELECT 1 FROM {_quote(table)} LIMIT 1").fetchone() is not None:
+            raise HashContractError("populated constitutional rule_revisions requires hash-contract-v11")
     if contract.get("id") != "hash-contract-v10" and "created_tick" in {r[1] for r in connection.execute("PRAGMA table_info(regions)")}:
         if connection.execute("SELECT 1 FROM regions WHERE created_tick<>0 LIMIT 1").fetchone():
             raise HashContractError("prospective region history requires hash-contract-v10")

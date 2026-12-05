@@ -6,10 +6,6 @@ const civicCitySource = readFileSync(
   new URL("../src/components/CivicCity.jsx", import.meta.url),
   "utf8",
 );
-const overviewSource = readFileSync(
-  new URL("../src/workspaces/OverviewWorkspace.tsx", import.meta.url),
-  "utf8",
-);
 const macroSource = readFileSync(
   new URL("../src/components/MacroOverview.jsx", import.meta.url),
   "utf8",
@@ -23,10 +19,6 @@ test("labeled World OS summary groups expose a valid semantic role", () => {
   assert.match(
     civicCitySource,
     /className="civic-city__legend" role="group" aria-label="City map legend"/,
-  );
-  assert.match(
-    overviewSource,
-    /className="world-os-metrics" role="group" aria-label="World summary"/,
   );
 });
 

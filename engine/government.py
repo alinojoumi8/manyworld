@@ -17,10 +17,11 @@ targetable by conditional shocks.
 """
 from __future__ import annotations
 
+import json
+
 from .ledger import Ledger, Leg, SYS_GOV
 from .store import Store
 from .business_control import operating_surface
-from .population_history import ResidenceError
 
 DEFAULT_PARAMS = {
     "tax_rate_bps": 1500,                 # 15% flat tax on wages
@@ -70,10 +71,6 @@ class Government:
     def run_nightly(self, tick: int) -> None:
         if not self.enabled:
             return
-        if self.engine_semantics_version >= 21:
-            with self.store.savepoint("population_fiscal_nightly"):
-                self._run_nightly(tick)
-            return
         self._run_nightly(tick)
 
     def _run_nightly(self, tick: int) -> None:
@@ -87,11 +84,7 @@ class Government:
 
     # ── unemployment benefits ────────────────────────────────────────────────
     def _is_local(self, agent_id: int, tick: int) -> bool:
-        if self.engine_semantics_version < 21:
-            return True
-        if self.population is None:
-            raise ResidenceError("local fiscal participation requires population history")
-        return self.population.is_local(agent_id, tick)
+        return True
 
     def _eligible_unemployed(self, tick: int) -> list[int]:
         firm_table, operator_column = operating_surface(self)
@@ -107,38 +100,76 @@ class Government:
         amount = self.benefit_cents()
         if amount <= 0:
             return
-        paid = 0
-        total = 0
-        for agent_id in self._eligible_unemployed(tick):
-            acct = self.ledger.agent_checking_id(agent_id)
-            if acct is None:
+        eligible = self._eligible_unemployed(tick)
+        if not eligible:
+            return
+        # Bulk-load checking account + currency for all eligible unemployed agents.
+        acct_by_agent: dict[int, tuple[int, str]] = {}
+        for start in range(0, len(eligible), 500):
+            chunk = eligible[start:start + 500]
+            marks = ",".join("?" for _ in chunk)
+            for aid, chk_id, currency in self.store.query_tuples(
+                "SELECT a.id, a.checking_account_id, COALESCE(ac.currency_code, 'USD') "
+                "FROM agents a LEFT JOIN accounts ac ON ac.id=a.checking_account_id "
+                f"WHERE a.id IN ({marks})",
+                chunk,
+            ):
+                if chk_id is not None:
+                    acct_by_agent[int(aid)] = (int(chk_id), str(currency or "USD"))
+        gov_by_currency: dict[str, int] = {}
+        transfers: list[tuple[int, int, int]] = []
+        paid_agents: list[int] = []
+        for agent_id in eligible:
+            info = acct_by_agent.get(agent_id)
+            if info is None:
                 continue
-            currency = str(self.store.scalar(
-                "SELECT currency_code FROM accounts WHERE id=?", (acct,), default="USD") or "USD")
-            gov = self.ledger.system_account(SYS_GOV, currency_code=currency)
+            acct, currency = info
+            gov = gov_by_currency.get(currency)
+            if gov is None:
+                gov = self.ledger.system_account(SYS_GOV, currency_code=currency)
+                gov_by_currency[currency] = gov
             # Deficit spending is allowed: sys:gov is external and may go negative.
-            self.ledger.post(tick, "unemployment_benefit", [
-                Leg(acct, amount, "unemployment benefit"),
-                Leg(gov, -amount, "benefit outlay")])
-            self.store.log_event(tick, "benefit_paid", {
-                "agent_id": agent_id, "amount_cents": amount}, phase="NIGHT_CLOSE",
-                subject_type="agent", subject_id=agent_id, importance=0.8)
-            paid += 1
-            total += amount
-        if paid:
-            self.store.log_event(tick, "benefits_paid", {
-                "recipients": paid, "total_cents": total,
-                "treasury_cents": self.treasury_balance()}, phase="NIGHT_CLOSE",
-                importance=1.5)
+            transfers.append((acct, gov, amount))
+            paid_agents.append(agent_id)
+        if not transfers:
+            return
+        self.ledger.post_pair_transfers_batch(
+            tick,
+            "unemployment_benefit",
+            transfers,
+            credit_memo="unemployment benefit",
+            debit_memo="benefit outlay",
+        )
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat()
+        override = getattr(self.store, "_event_phase_override", None)
+        phase = override if override is not None else "NIGHT_CLOSE"
+        event_rows = [
+            (
+                tick,
+                phase,
+                "benefit_paid",
+                "agent",
+                agent_id,
+                0.8,
+                json.dumps({"agent_id": agent_id, "amount_cents": amount}),
+                now,
+            )
+            for agent_id in paid_agents
+        ]
+        self.store.log_events_many(event_rows)
+        paid = len(paid_agents)
+        total = paid * amount
+        self.store.log_event(tick, "benefits_paid", {
+            "recipients": paid, "total_cents": total,
+            "treasury_cents": self.treasury_balance()}, phase="NIGHT_CLOSE",
+            importance=1.5)
 
     # ── elections ────────────────────────────────────────────────────────────
     def hold_election(self, tick: int) -> dict:
         """Two-platform election: EXPAND (raise tax + benefits) vs AUSTERITY
         (cut both). Ballots derive from beliefs + economic experience; the
         outcome shifts fiscal policy one bounded step."""
-        if self.engine_semantics_version >= 21:
-            with self.store.savepoint("population_fiscal_election"):
-                return self._hold_election(tick)
         return self._hold_election(tick)
 
     def _hold_election(self, tick: int) -> dict:
@@ -188,9 +219,6 @@ class Government:
         new_tax = max(int(self.p["min_tax_bps"]), min(int(self.p["max_tax_bps"]), new_tax))
         new_benefit = max(int(self.p["min_benefit_cents"]),
                           min(int(self.p["max_benefit_cents"]), new_benefit))
-        if self.engine_semantics_version >= 21 and not voters:
-            # An empty local electorate cannot mandate a fiscal change.
-            new_tax, new_benefit, direction = tax, benefit, "no_voters"
         self.store.record_metric(tick, "tax_rate_bps", new_tax)
         self.store.record_metric(tick, "unemployment_benefit_cents", new_benefit)
 

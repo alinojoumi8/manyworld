@@ -95,6 +95,7 @@ class RunController:
     def __init__(self, world: World, *, served_ticks: int | None = None,
                  hosted_safe: bool = False) -> None:
         self.world = world
+        self.world._shared_store_server = True
         self.store = world.store
         self.hub = WebSocketHub()
         self.projection_cache = ProjectionSnapshotCache()

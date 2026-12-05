@@ -2359,8 +2359,10 @@ def test_open_run_closes_source_store_when_replay_input_capture_fails(
     def fail_capture(_source):
         raise RuntimeError("capture failed")
 
-    monkeypatch.setattr(run_module, "Store", TrackingStore)
-    monkeypatch.setattr(run_module, "_recorded_replay_inputs", fail_capture)
+    import world.bootstrap as bootstrap_module
+
+    monkeypatch.setattr(bootstrap_module, "Store", TrackingStore)
+    monkeypatch.setattr(bootstrap_module, "_recorded_replay_inputs", fail_capture)
 
     with pytest.raises(RuntimeError, match="capture failed"):
         run_module.open_run({}, None, source_id, data_dir=tmp_path)
@@ -3400,16 +3402,31 @@ def test_replay_falls_back_to_recorded_semantic_call_identity(tmp_path):
     original = source.query_one("SELECT * FROM llm_calls")
     source.close()
 
+    strict_config = {
+        **config, "replay": True,
+        "replay_source_path": str(source_path),
+    }
+    strict_replay = Store(str(tmp_path / "compat-replay-strict.db"))
+    strict_replay.init_run_meta("compat-replay-strict", config["seed"], strict_config)
+    strict_gateway = Gateway(strict_replay, strict_config)
+    changed_request = LLMRequest(
+        role="citizen", purpose="decision", system="improved prompt",
+        user="new context", agent_id=1, tick=0)
+    from llm.gateway import ProviderUnavailable
+
+    with pytest.raises(ProviderUnavailable, match="stored response missing for cache key"):
+        asyncio.run(strict_gateway.complete(changed_request))
+    strict_gateway.close()
+    strict_replay.close()
+
     replay_config = {
         **config, "replay": True,
         "replay_source_path": str(source_path),
+        "allow_compatibility_fallback": True,
     }
     replay = Store(str(tmp_path / "compat-replay.db"))
     replay.init_run_meta("compat-replay", config["seed"], replay_config)
     replay_gateway = Gateway(replay, replay_config)
-    changed_request = LLMRequest(
-        role="citizen", purpose="decision", system="improved prompt",
-        user="new context", agent_id=1, tick=0)
     response = asyncio.run(replay_gateway.complete(changed_request))
     copied = replay.query_one("SELECT * FROM llm_calls")
 
@@ -3417,6 +3434,7 @@ def test_replay_falls_back_to_recorded_semantic_call_identity(tmp_path):
     assert copied["cache_key"] == original["cache_key"]
     assert copied["request_json"] == original["request_json"]
     assert replay.scalar("SELECT COUNT(*) FROM llm_calls") == 1
+    assert replay_gateway._replay_compatibility_fallback_count == 1
 
 
 def test_exact_replay_reasks_recorded_oracle_predictions(tmp_path):

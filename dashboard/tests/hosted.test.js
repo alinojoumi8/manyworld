@@ -172,6 +172,49 @@ test("hosted roles present exactly the bounded control surface", () => {
   });
 });
 
+test("hosted shell mounts unified WorldOSApp 3D city shell with in-memory router", () => {
+  assert.match(hostedShellSource, /import \{ WorldOSApp \} from "\.\.\/app\/WorldOSApp"/);
+  assert.match(hostedShellSource, /createMemoryRouter/);
+  assert.doesNotMatch(hostedShellSource, /<Observatory\b/);
+  assert.match(hostedShellSource, /useEffect\(\(\) => \{\s*syncRouting\(session, selectedRun\);/);
+  assert.doesNotMatch(hostedShellSource, /if \(session\) \{\s*configureHostedRouting\(/);
+  hosted();
+  assert.equal(
+    resolveApiRequest("/api/v2/world-map?layers=regions,agents&population=all").path,
+    `/api/v2/tenants/${TENANT}/runs/${RUN}/world/v2/world-map?layers=regions,agents&population=all`,
+  );
+  assert.equal(
+    resolveApiRequest("/api/v2/workspaces/world?tick=live").path,
+    `/api/v2/tenants/${TENANT}/runs/${RUN}/world/v2/workspaces/world?tick=live`,
+  );
+});
+
+test("hosted mode suppresses local-only operator and participant requests across workspaces", () => {
+  const readSrc = rel => readFileSync(new URL(rel, import.meta.url), "utf8");
+  const investigations = readSrc("../src/workspaces/InvestigationsWorkspace.tsx");
+  assert.match(investigations, /const hosted = Boolean\(useHostedSession\(\)\)/);
+  assert.match(investigations, /if \(!hosted\) params\.set\("truth", "true"\)/);
+  assert.match(investigations, /enabled: !hosted/);
+
+  for (const rel of [
+    "../src/workspaces/StudyLauncher.tsx",
+    "../src/workspaces/StudyLibrary.tsx",
+    "../src/workspaces/HouseholdFinances.tsx",
+  ]) {
+    const src = readSrc(rel);
+    assert.match(src, /const hosted = Boolean\(useHostedSession\(\)\)/, rel);
+    assert.match(src, /&& !hosted/, rel);
+  }
+
+  const controls = readSrc("../src/city/CityControls.tsx");
+  assert.match(controls, /const hosted=Boolean\(useHostedSession\(\)\)/);
+  assert.match(controls, /enabled:!hosted/);
+
+  const urban = readSrc("../src/city/UrbanDevelopment.tsx");
+  assert.match(urban, /const hosted=Boolean\(useHostedSession\(\)\)/);
+  assert.match(urban, /enabled:tick==='live'&&!hosted/);
+});
+
 test("dashboard source contains no persistent browser credential storage", () => {
   const root = new URL("../src/", import.meta.url);
   const files = [];

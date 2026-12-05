@@ -20,13 +20,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 import shutil
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+import functools
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import psutil
 from llm.completion_guard import CompletionGuard
@@ -44,7 +47,6 @@ from engine.ledger import (
     SYS_INFLOW,
 )
 from engine.semantics import semantics_version
-from engine.population_scenario import PopulationScenario, parse_schedule
 from engine.keyed_random import daily_draw, daily_seed, person_key
 from engine.store import Store, load_json
 from llm.gateway import Gateway, BudgetExceeded, GatewayInterrupted, ProviderUnavailable
@@ -79,15 +81,23 @@ SEMANTICS_8_PHASES = tuple(spec.name for spec in SEMANTICS_8_PHASE_SPECS)
 logger = get_logger("world")
 
 
+class _CancelledAfterWriterCompleted(BaseException):
+    """Internal signal that cancellation landed after an atomic writer call finished."""
+
+    def __init__(self, result: Any) -> None:
+        super().__init__()
+        self.result = result
+
+
 class World:
     def __init__(self, store: Store, config: dict, *, replay: bool = False,
-                 completion_guard: CompletionGuard | None = None):
+                 completion_guard: CompletionGuard | None = None,
+                 extra_packs=()):
         self.store = store
         self.config = config
         self.storage_policy = StoragePolicy.from_mapping(config.get("storage_policy"))
         self.storage_guard = None  # optional hosted tenant-budget check
         self.engine_semantics_version = semantics_version(config, default=2)
-        population_schedule = parse_schedule(config, self.engine_semantics_version)
         self.phases = phase_names_for_semantics(self.engine_semantics_version)
         seed = int(config.get("seed", 42))
         self.engine_prng = random.Random(seed)
@@ -96,11 +106,38 @@ class World:
 
         cfg = dict(config)
         cfg["replay"] = replay
-        self.economy = Economy(store, config, self.engine_prng, self.lifecycle_prng)
-        self.population_scenario = (PopulationScenario(self.economy, population_schedule)
-                                    if self.engine_semantics_version >= 21 else None)
+        self.economy = Economy(
+            store, config, self.engine_prng, self.lifecycle_prng,
+            extra_packs=extra_packs,
+        )
+        ws_cfg = config.get("world_state") or {}
+        raw_offload = ws_cfg.get("offload_writer", "auto")
+        if isinstance(raw_offload, str):
+            offload_mode = raw_offload.strip().lower()
+            if offload_mode in ("true", "1", "yes", "always"):
+                self._offload_mode = "always"
+            elif offload_mode in ("false", "0", "no", "never"):
+                self._offload_mode = "never"
+            else:
+                self._offload_mode = "auto"
+        else:
+            self._offload_mode = "always" if bool(raw_offload) else "never"
+        self._offload_writer = self._offload_mode != "never"
+        self._offload_threshold_ms = float(ws_cfg.get("offload_threshold_ms", 80.0))
+        self._last_night_close_ms: float = 0.0
+        self._writer_executor: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="manyworld-writer")
+            if self._offload_mode == "always"
+            else None
+        )
+        self.population_scenario = None
         self.gateway = Gateway(store, cfg, completion_guard=completion_guard)
-        self.runtime = AgentRuntime(self.economy, self.gateway, config)
+        self.gateway._world_state = self.economy.world_state
+        self.runtime = AgentRuntime(
+            self.economy, self.gateway, config,
+            commons_factory=CommonsService,
+            writer_executor=self._writer_executor,
+        )
         self.commons = CommonsService(self.economy, self.runtime.mem)
         self.communication_delivery = CommunicationDelivery(store, config)
         self.metrics = Metrics(
@@ -116,6 +153,12 @@ class World:
         self.resource_guard = dict(config.get("resource_guard", {}) or {})
         self._pause_requested = False
         self._stop_requested = False
+        self._shared_store_server = False
+        self._last_engine_prng_raw = None
+        self._last_persona_prng_raw = None
+        self._last_lifecycle_prng_raw = None
+        self._last_engine_prng_json: Optional[str] = None
+        self._last_lifecycle_prng_json: Optional[str] = None
         # Pause and Stop must be able to wake the world out of its inter-tick
         # speed delay instead of waiting for the whole delay to elapse.
         self._wake_event = asyncio.Event()
@@ -141,48 +184,129 @@ class World:
             operational_log(logger, logging.DEBUG, "world.initialize.skipped",
                             run_id=self.gateway.run_id, tick=self.store.tick)
             return
-        # Fresh R21 runs ingest verified supports before genesis. Replays remove
-        # the mutable manifest path and restore these rows from the source DB.
-        if self.config.get("dataset_manifest"):
-            from research.datasets import ingest_manifest
-            ingest_manifest(self.store, self.config["dataset_manifest"])
-        from research.r21 import R21Calibration
-        calibration = R21Calibration(
-            self.store, self.config, int(self.config.get("seed", 42)))
-        Genesis(
-            self.economy, self.config, self.persona_prng,
-            calibration=calibration).build()
-        if self.config.get("behavioral_fixture", {}).get("enabled"):
-            from world.behavioral_fixture import BehavioralFixtureSeeder
-            BehavioralFixtureSeeder(self.economy, self.config).seed()
-        if self.config.get("spec_closure_fixture", {}).get("enabled"):
-            from world.spec_closure_fixture import SpecClosureFixtureSeeder
-            SpecClosureFixtureSeeder(self.economy, self.config).seed()
-        from engine.personal_names import assign_personal_names
-        assign_personal_names(self.store, self.config, 0)
-        self.economy.frontier.run_nightly(0)
-        self.economy.cognition.seed_world(0)
-        self.shocks.load_from_config()
-        if self.population_scenario is not None:
-            self.population_scenario.declare()
-        ok, diag = self.economy.ledger.reconcile()
-        if not ok:
-            raise ReconciliationError(f"genesis does not reconcile: {diag}")
-        self.metrics.snapshot(0)
-        self.store.set_meta(status="paused", tick=0)
-        if self.engine_semantics_version >= 7:
-            # Genesis consumes the persona stream. Persist it immediately so a
-            # resume before tick 1 cannot reset arrival identities.
-            self._save_prng_state()
+        with self.store.savepoint("world_initialize"):
+            # Fresh R21 runs ingest verified supports before genesis. Replays remove
+            # the mutable manifest path and restore these rows from the source DB.
+            if self.config.get("dataset_manifest"):
+                from research.datasets import ingest_manifest
+                ingest_manifest(self.store, self.config["dataset_manifest"])
+            from research.r21 import R21Calibration
+            calibration = R21Calibration(
+                self.store, self.config, int(self.config.get("seed", 42)))
+            Genesis(
+                self.economy, self.config, self.persona_prng,
+                calibration=calibration).build()
+            if self.config.get("behavioral_fixture", {}).get("enabled"):
+                from world.behavioral_fixture import BehavioralFixtureSeeder
+                BehavioralFixtureSeeder(self.economy, self.config).seed()
+            if self.config.get("spec_closure_fixture", {}).get("enabled"):
+                from world.spec_closure_fixture import SpecClosureFixtureSeeder
+                SpecClosureFixtureSeeder(self.economy, self.config).seed()
+            from engine.personal_names import assign_personal_names
+            assign_personal_names(self.store, self.config, 0)
+            self.economy.cognition.seed_world(0)
+            self.shocks.load_from_config()
+            self.economy.packs.run_phase_hook("on_initialize", self.economy)
+            ok, diag = self.economy.ledger.reconcile()
+            if not ok:
+                raise ReconciliationError(f"genesis does not reconcile: {diag}")
+            self.metrics.snapshot(0)
+            self.store.set_meta(status="paused", tick=0)
+            if self.engine_semantics_version >= 7:
+                # Genesis consumes the persona stream. Persist it immediately so a
+                # resume before tick 1 cannot reset arrival identities.
+                self._save_prng_state()
         self.store.commit()
         operational_log(logger, logging.INFO, "world.initialized",
                         run_id=self.gateway.run_id, seed=self.config.get("seed", 42),
                         agents=self.store.scalar("SELECT COUNT(*) FROM agents", default=0))
 
     def close(self) -> None:
-        """Release the run and any recorded-source handles idempotently."""
+        """Release the run, writer executor, and any recorded-source handles idempotently."""
+        executor = getattr(self, "_writer_executor", None)
+        if executor is not None:
+            self._writer_executor = None
+            executor.shutdown(wait=True)
         self.gateway.close()
         self.store.close()
+
+    def _invalidate_world_state(self) -> None:
+        ws = getattr(self.economy, "world_state", None)
+        if ws is not None:
+            ws.invalidate()
+
+    def _ensure_writer_executor(self) -> Optional[ThreadPoolExecutor]:
+        if self._offload_mode == "never":
+            return None
+        executor = getattr(self, "_writer_executor", None)
+        if executor is None:
+            executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="manyworld-writer"
+            )
+            self._writer_executor = executor
+            if hasattr(self, "runtime"):
+                self.runtime._writer_executor = executor
+        return executor
+
+    async def _run_writer(self, fn, *args, force_offload: bool = False, **kwargs):
+        use_executor = self._offload_mode == "always" or (
+            self._offload_mode == "auto" and force_offload
+        )
+        executor = self._ensure_writer_executor() if use_executor else None
+        if executor is None:
+            res = fn(*args, **kwargs)
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                raise _CancelledAfterWriterCompleted(res) from None
+            return res
+        loop = asyncio.get_running_loop()
+        fut = (
+            loop.run_in_executor(executor, functools.partial(fn, *args, **kwargs))
+            if kwargs
+            else loop.run_in_executor(executor, fn, *args)
+        )
+        try:
+            return await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            # Wait for the worker thread to finish before returning to the event
+            # loop so the main thread never races on SQLite or WorldState.
+            while not fut.done():
+                try:
+                    await asyncio.shield(fut)
+                except asyncio.CancelledError:
+                    pass
+                except BaseException:
+                    break
+            if fut.cancelled():
+                raise
+            exc = fut.exception()
+            if exc is not None:
+                # Worker failed before committing; propagate its error (e.g.
+                # ReconciliationError) rather than masking it with CancelledError.
+                raise exc
+            # Worker committed its savepoint before cancellation could interrupt it.
+            raise _CancelledAfterWriterCompleted(fut.result()) from None
+
+    def _can_batch_inference_phase_writes(self) -> bool:
+        if getattr(self, "_shared_store_server", False):
+            return False
+        ws_cfg = self.config.get("world_state") or {}
+        if not bool(ws_cfg.get("batched_commits", True)):
+            return False
+        if self.gateway.replay:
+            return True
+        from llm.adapters import MockAdapter, ScriptedAdapter
+        adapters = self.gateway.adapters
+        if not adapters:
+            return False
+        # Require EVERY registered adapter (including any unlisted fallback) to
+        # be local/in-memory so a live network adapter can never be awaited
+        # while a write batch savepoint is open.
+        return all(
+            isinstance(adapter, (ScriptedAdapter, MockAdapter))
+            for adapter in adapters.values()
+        )
 
     async def run(self, max_ticks: Optional[int] = None, *, pause_after_phase: str | None = None) -> None:
         if pause_after_phase is not None and pause_after_phase not in self.phases:
@@ -375,11 +499,18 @@ class World:
         except asyncio.TimeoutError:
             pass
 
-    def _persist_phase(self, tick: int, next_phase: str, state: dict) -> None:
-        self.store.set_meta(
-            active_tick=tick, next_phase=next_phase, phase=next_phase,
-            phase_state_json=json.dumps(state), legacy_partial=0)
-        self._save_prng_state()
+    def _persist_phase(
+        self, tick: int, next_phase: str, state: dict, *, state_json: Optional[str] = None
+    ) -> None:
+        meta_cols = {
+            "active_tick": tick,
+            "next_phase": next_phase,
+            "phase": next_phase,
+            "phase_state_json": state_json if state_json is not None else json.dumps(state),
+            "legacy_partial": 0,
+            **self._prng_meta_columns(),
+        }
+        self.store.set_meta(**meta_cols)
         self.store.commit()
 
     # ── one tick ─────────────────────────────────────────────────────────────
@@ -389,8 +520,6 @@ class World:
         # callers retain the same behavior and need no checkpoint guard.
         from contextlib import nullcontext
         with entry_guard if entry_guard is not None else nullcontext():
-            if self.population_scenario is not None:
-                self.population_scenario.check_progress()
             if pause_after_phase is not None and pause_after_phase not in self.phases:
                 raise ValueError("unknown pause phase")
             meta = self.store.get_meta()
@@ -422,105 +551,340 @@ class World:
             phase = "NIGHT_CLOSE"
         state = load_json(meta["phase_state_json"], {}) or {}
         startup_settings = self.config.get('entrepreneurship', {})
-        save_startup_menus = ((self.engine_semantics_version >= 21
-            or (self.config.get("llm", {}).get("decision_policy") or {}).get("version") == "bounded-economic-choice-v4")
+        save_startup_menus = (
+            (self.config.get("llm", {}).get("decision_policy") or {}).get("version") == "bounded-economic-choice-v4"
             and bool(startup_settings.get('enabled', False))
             and tick >= max(0, int(startup_settings.get('activation_tick', 0))))
-        if meta["active_tick"] is None:
-            if self.engine_semantics_version >= 9:
-                await self.runtime.external.collect_online_turns(tick)
-            self._persist_phase(tick, phase, state)
-        elif meta["legacy_partial"] and phase == "MEMORY":
-            state["observations_captured"] = bool(self.store.scalar(
-                "SELECT COUNT(*) FROM memories WHERE tick=? AND kind='observation'",
-                (tick,), default=0))
-            self._persist_phase(tick, phase, state)
+        persisted_key: tuple[int, str] | None = None
+        persisted_state_json: str | None = None
+        state_dirty = True
+        batch_inference_writes = self._can_batch_inference_phase_writes()
+        use_tick_commit_batch = (
+            batch_inference_writes
+            and pause_after_phase is None
+            and self.economy.world_state is not None
+        )
+        tick_commit_batch: str | None = None
+        tick_finalized = False
+        last_safe_prng = self._capture_prng_snapshot()
+
+        def _flush_tick_commit_batch(*, persist_frontier: bool = False) -> None:
+            nonlocal tick_commit_batch
+            if tick_commit_batch is not None:
+                name = tick_commit_batch
+                try:
+                    if persist_frontier:
+                        self._persist_phase(tick, phase, state)
+                    self.store.end_write_batch(name, rollback=False)
+                    tick_commit_batch = None
+                    self.store.commit()
+                except BaseException:
+                    if tick_commit_batch is not None:
+                        tick_commit_batch = None
+                        try:
+                            self.store.end_write_batch(name, rollback=True)
+                        except BaseException:
+                            pass
+                    if self.store.conn.in_transaction:
+                        try:
+                            self.store.conn.execute("ROLLBACK")
+                        except BaseException:
+                            pass
+                    raise
+
+        async def _persist_if_changed(t: int, p: str, st: dict) -> None:
+            nonlocal persisted_key, persisted_state_json, state_dirty
+            if tick_commit_batch is not None:
+                # Inside a single-tick commit batch, intermediate run_meta
+                # checkpoints stay invisible until commit and are written once
+                # on tick completion (or immediately in _flush_tick_commit_batch
+                # if any exception/pause interrupts the tick).
+                return
+            key = (int(t), str(p))
+            if not state_dirty and persisted_key == key:
+                return
+            if not state_dirty and persisted_state_json is not None:
+                cached_json = persisted_state_json
+                try:
+                    await self._run_writer(
+                        lambda: self._persist_phase(t, p, st, state_json=cached_json)
+                    )
+                except _CancelledAfterWriterCompleted:
+                    persisted_key = key
+                    raise asyncio.CancelledError() from None
+                persisted_key = key
+                return
+            def _serialize_and_persist() -> str:
+                sj = json.dumps(st)
+                if persisted_key == key and persisted_state_json == sj:
+                    return sj
+                self._persist_phase(t, p, st, state_json=sj)
+                return sj
+            try:
+                persisted_state_json = await self._run_writer(_serialize_and_persist)
+            except _CancelledAfterWriterCompleted as completed:
+                persisted_state_json = completed.result
+                persisted_key = key
+                state_dirty = False
+                raise asyncio.CancelledError() from None
+            persisted_key = key
+            state_dirty = False
+
+        # Collect online external turns BEFORE opening any tick write batch so
+        # pre-loop errors or cancellations can never leak a SQLite savepoint.
+        if meta["active_tick"] is None and self.engine_semantics_version >= 9:
+            await self.runtime.external.collect_online_turns(tick)
+
         t0 = time.time()
         decisions_count = len(state.get("decisions", []))
         try:
+            if use_tick_commit_batch:
+                tick_commit_batch = self.store.begin_write_batch(
+                    f"tick_{tick}_commit_batch"
+                )
+            if meta["active_tick"] is None:
+                if tick_commit_batch is not None:
+                    self.store.set_meta(active_tick=tick, next_phase=phase, phase=phase)
+                else:
+                    await _persist_if_changed(tick, phase, state)
+            elif meta["legacy_partial"] and phase == "MEMORY":
+                state["observations_captured"] = bool(self.store.scalar(
+                    "SELECT COUNT(*) FROM memories WHERE tick=? AND kind='observation'",
+                    (tick,), default=0))
+                state_dirty = True
+                await _persist_if_changed(tick, phase, state)
+
             for index in range(self.phases.index(phase), len(self.phases)):
                 phase = self.phases[index]
-                self._persist_phase(tick, phase, state)
+                await _persist_if_changed(tick, phase, state)
+                last_safe_prng = self._capture_prng_snapshot()
+                cancel_after_phase = False
                 phase_started = time.perf_counter()
                 operational_log(
                     logger, logging.INFO, "world.phase.started",
                     run_id=self.gateway.run_id, tick=tick, phase=phase)
                 if phase == "NIGHT_CLOSE":
-                    try:
+                    def _run_night_close():
                         with self.store.savepoint(f"tick_{tick}_night_close"):
                             self._phase_night_close(tick)
+                    try:
+                        await self._run_writer(
+                            _run_night_close,
+                            force_offload=self._last_night_close_ms >= self._offload_threshold_ms,
+                        )
+                    except _CancelledAfterWriterCompleted:
+                        cancel_after_phase = True
                     except ReconciliationError as exc:
-                        # The savepoint rolled NIGHT_CLOSE back; the halt
-                        # checkpoint must carry the matching PRNG state.
+                        # The savepoint rolled NIGHT_CLOSE back; restore PRNG
+                        # state first, then flush any prior batched frontier and
+                        # record the halt checkpoint.
+                        self._restore_prng_snapshot(last_safe_prng)
+                        _flush_tick_commit_batch(persist_frontier=True)
                         self.restore_prng_state()
                         self._record_reconciliation_halt(
                             tick, "NIGHT_CLOSE", getattr(exc, "diagnostic", {}))
                         raise
+                    finally:
+                        self._last_night_close_ms = (time.perf_counter() - phase_started) * 1000.0
+                        self._invalidate_world_state()
                 elif phase == "INBOX_DELIVERY":
-                    with self.store.savepoint(f"tick_{tick}_inbox_delivery"):
-                        self.communication_delivery.deliver_due(tick)
+                    try:
+                        with self.store.savepoint(f"tick_{tick}_inbox_delivery"):
+                            self.communication_delivery.deliver_due(tick)
+                    finally:
+                        self._invalidate_world_state()
+                    try:
+                        await asyncio.sleep(0)
+                    except asyncio.CancelledError:
+                        cancel_after_phase = True
                 elif phase == "MORNING":
                     if self.gateway.governor.should_pause():
                         raise BudgetExceeded("world budget exhausted before MORNING")
-                    if self.engine_semantics_version >= 7:
-                        await self.runtime.enrich_pending_arrivals(tick)
-                    decisions = await self.runtime.decide_all(tick)
-                    if self.engine_semantics_version >= 9:
-                        self.runtime.external.restore_replay_after_morning(tick)
-                    state["decisions"] = decisions
-                    if save_startup_menus:
-                        state['startup_authorizations'] = capture_startup_authorizations(
-                            tick, getattr(self.economy, '_startup_action_authorizations', {}))
-                    decisions_count = len(decisions)
-                elif phase == "EXECUTION":
-                    with self.store.savepoint(f"tick_{tick}_execution"):
+                    batch_name = (
+                        self.store.begin_write_batch(f"tick_{tick}_morning_batch")
+                        if batch_inference_writes
+                        else None
+                    )
+                    try:
+                        if self.engine_semantics_version >= 7:
+                            await self.runtime.enrich_pending_arrivals(tick)
+                        decisions = await self.runtime.decide_all(tick)
+                        if self.engine_semantics_version >= 9:
+                            self.runtime.external.restore_replay_after_morning(tick)
+                        state["decisions"] = decisions
                         if save_startup_menus:
-                            self.economy._startup_action_authorizations = restore_startup_authorizations(
-                                tick, state.get('startup_authorizations'))
-                        self.runtime.execute_decisions(tick, state.get("decisions", []))
+                            state['startup_authorizations'] = capture_startup_authorizations(
+                                tick, getattr(self.economy, '_startup_action_authorizations', {}))
+                        state_dirty = True
+                        decisions_count = len(decisions)
+                    except BaseException as exc:
+                        if batch_name is not None:
+                            rollback = not isinstance(
+                                exc, (BudgetExceeded, ProviderUnavailable, GatewayInterrupted)
+                            )
+                            self.store.end_write_batch(batch_name, rollback=rollback)
+                        raise
+                    else:
+                        if batch_name is not None:
+                            self.store.end_write_batch(batch_name, rollback=False)
+                    finally:
+                        self._invalidate_world_state()
+                elif phase == "EXECUTION":
+                    def _run_execution():
+                        with self.store.savepoint(f"tick_{tick}_execution"):
+                            if save_startup_menus:
+                                self.economy._startup_action_authorizations = restore_startup_authorizations(
+                                    tick, state.get('startup_authorizations'))
+                            self.runtime.execute_decisions(tick, state.get("decisions", []))
+                    try:
+                        await self._run_writer(
+                            _run_execution,
+                            force_offload=len(state.get("decisions", [])) > 200,
+                        )
+                    except _CancelledAfterWriterCompleted:
+                        cancel_after_phase = True
+                    finally:
+                        self._invalidate_world_state()
                 elif phase == "MARKET":
-                    with self.store.savepoint(f"tick_{tick}_market"):
-                        self._phase_market(tick)
+                    try:
+                        with self.store.savepoint(f"tick_{tick}_market"):
+                            self._phase_market(tick)
+                    finally:
+                        self._invalidate_world_state()
+                    try:
+                        await asyncio.sleep(0)
+                    except asyncio.CancelledError:
+                        cancel_after_phase = True
                 elif phase == "NEWSROOM":
-                    await self.newsroom.publish(tick)
+                    batch_name = (
+                        self.store.begin_write_batch(f"tick_{tick}_newsroom_batch")
+                        if batch_inference_writes
+                        else None
+                    )
+                    try:
+                        await self.newsroom.publish(tick)
+                    except BaseException as exc:
+                        if batch_name is not None:
+                            rollback = not isinstance(
+                                exc, (BudgetExceeded, ProviderUnavailable, GatewayInterrupted)
+                            )
+                            self.store.end_write_batch(batch_name, rollback=rollback)
+                        raise
+                    else:
+                        if batch_name is not None:
+                            self.store.end_write_batch(batch_name, rollback=False)
+                    finally:
+                        self._invalidate_world_state()
                 elif phase == "EVENING":
                     if "conversation_pairs" not in state:
+                        planned_pairs = self.conversations.plan_pairs(tick)
                         state["conversation_pairs"] = [
-                            list(pair) for pair in self.conversations.plan_pairs(tick)]
-                        self._persist_phase(tick, phase, state)
+                            list(pair) for pair in planned_pairs]
+                        state_dirty = True
+                        last_safe_prng = self._capture_prng_snapshot()
+                        await _persist_if_changed(tick, phase, state)
+                        await asyncio.sleep(0)
                     pairs = [tuple(pair) for pair in state["conversation_pairs"]]
-                    await self.conversations.evening(tick, pairs=pairs)
+                    batch_name = (
+                        self.store.begin_write_batch(f"tick_{tick}_evening_batch")
+                        if batch_inference_writes
+                        else None
+                    )
+                    try:
+                        await self.conversations.evening(tick, pairs=pairs)
+                    except BaseException as exc:
+                        if batch_name is not None:
+                            rollback = not isinstance(
+                                exc, (BudgetExceeded, ProviderUnavailable, GatewayInterrupted)
+                            )
+                            self.store.end_write_batch(batch_name, rollback=rollback)
+                            if rollback:
+                                self.conversations.reload_history()
+                        raise
+                    else:
+                        if batch_name is not None:
+                            self.store.end_write_batch(batch_name, rollback=False)
+                    finally:
+                        self._invalidate_world_state()
                 elif phase == "MEMORY":
                     if not state.get("observations_captured"):
                         with self.store.savepoint(f"tick_{tick}_observations"):
                             self.runtime.capture_event_observations(tick)
                         state["observations_captured"] = True
-                        self._persist_phase(tick, phase, state)
-                    await self.runtime.compress_memories(tick)
+                        state_dirty = True
+                        last_safe_prng = self._capture_prng_snapshot()
+                        await _persist_if_changed(tick, phase, state)
+                        await asyncio.sleep(0)
+                    batch_name = (
+                        self.store.begin_write_batch(f"tick_{tick}_memory_batch")
+                        if batch_inference_writes
+                        else None
+                    )
+                    try:
+                        await self.runtime.compress_memories(tick)
+                    except BaseException as exc:
+                        if batch_name is not None:
+                            rollback = not isinstance(
+                                exc, (BudgetExceeded, ProviderUnavailable, GatewayInterrupted)
+                            )
+                            self.store.end_write_batch(batch_name, rollback=rollback)
+                        raise
+                    else:
+                        if batch_name is not None:
+                            self.store.end_write_batch(batch_name, rollback=False)
+                    finally:
+                        self._invalidate_world_state()
                 elif phase == "FINALIZE":
                     try:
                         with self.store.savepoint(f"tick_{tick}_finalize"):
                             self._phase_finalize(tick)
                     except ReconciliationError as exc:
+                        self._restore_prng_snapshot(last_safe_prng)
+                        _flush_tick_commit_batch(persist_frontier=True)
+                        self.restore_prng_state()
                         self._record_reconciliation_halt(
                             tick, "FINALIZE", getattr(exc, "diagnostic", {}))
                         raise
+                    finally:
+                        self._invalidate_world_state()
+                    try:
+                        await asyncio.sleep(0)
+                    except asyncio.CancelledError:
+                        cancel_after_phase = True
 
+                # Phase completed atomically; advance safe PRNG & frontier
+                # before honoring any deferred cancellation.
+                last_safe_prng = self._capture_prng_snapshot()
                 operational_log(
                     logger, logging.INFO, "world.phase.completed",
                     run_id=self.gateway.run_id, tick=tick, phase=phase,
                     duration_ms=round(
                         (time.perf_counter() - phase_started) * 1000.0, 2))
                 if index + 1 < len(self.phases):
-                    self._persist_phase(tick, self.phases[index + 1], state)
+                    phase = self.phases[index + 1]
+                    if cancel_after_phase:
+                        if tick_commit_batch is not None:
+                            _flush_tick_commit_batch(persist_frontier=True)
+                        else:
+                            self._persist_phase(tick, phase, state)
+                        raise asyncio.CancelledError()
+                    await _persist_if_changed(tick, phase, state)
                 else:
                     self.store.set_meta(
                         tick=tick, active_tick=None, next_phase="NIGHT_CLOSE",
-                        phase=self.phases[-1], phase_state_json="{}", legacy_partial=0)
-                    self._save_prng_state()
+                        phase=self.phases[-1], phase_state_json="{}", legacy_partial=0,
+                        **self._prng_meta_columns())
                     self.store.commit()
+                    tick_finalized = True
+                    persisted_key = None
+                    persisted_state_json = None
+                    state_dirty = True
+                    if cancel_after_phase:
+                        if tick_commit_batch is not None:
+                            _flush_tick_commit_batch(persist_frontier=False)
+                        raise asyncio.CancelledError()
 
-                if phase == pause_after_phase:
+                if self.phases[index] == pause_after_phase:
                     # Pause only after the atomic phase and its next frontier
                     # are committed. Queued decisions remain owned by that day.
                     self.request_pause()
@@ -528,15 +892,23 @@ class World:
                         return {"tick": self.store.tick, "active_tick": tick,
                                 "phase": self.store.next_phase, "paused": "phase_boundary"}
 
-            if self.engine_semantics_version >= 21 and self.config.get('replay_source_path'):
-                # Include the closed source's final between-day inputs without
-                # advancing another economic day. The next step rechecks this
-                # prefix idempotently before NIGHT_CLOSE.
-                self.runtime.external.restore_population_inputs(tick + 1)
             summary = {"tick": tick, "wall_s": round(time.time() - t0, 3),
                        "decisions": decisions_count,
                        "governor": self.gateway.governor.status()}
             self._record_runtime_tick(tick, summary)
+            if tick_commit_batch is not None:
+                wal_path = f"{self.store.path}-wal"
+                try:
+                    wal_near_checkpoint = os.path.getsize(wal_path) >= 64_000_000
+                except OSError:
+                    wal_near_checkpoint = False
+                try:
+                    await self._run_writer(
+                        _flush_tick_commit_batch,
+                        force_offload=wal_near_checkpoint,
+                    )
+                except _CancelledAfterWriterCompleted:
+                    raise asyncio.CancelledError() from None
             if self.checkpoint_every and tick % self.checkpoint_every == 0:
                 await self.checkpoint_async(tick)
             operational_log(logger, logging.INFO, "world.tick.completed",
@@ -545,14 +917,17 @@ class World:
             self._notify_tick(tick, summary)
             return summary
         except BudgetExceeded as exc:
+            _flush_tick_commit_batch(persist_frontier=True)
             return await self._pause_safely(
                 tick, phase, "budget", self.gateway.governor.status(), t0,
                 detail=str(exc))
         except ProviderUnavailable as exc:
+            _flush_tick_commit_batch(persist_frontier=True)
             return await self._pause_safely(
                 tick, phase, "provider", exc.as_dict(), t0,
                 detail=str(exc))
         except GatewayInterrupted as exc:
+            _flush_tick_commit_batch(persist_frontier=True)
             summary = {
                 "tick": self.store.tick,
                 "active_tick": tick,
@@ -566,9 +941,14 @@ class World:
         except BaseException:
             # A transactional phase rolled its database work back to the
             # phase-start snapshot, but the in-memory PRNGs kept the numbers
-            # they had already drawn. Reload the persisted phase-start state so
-            # a resume and a fresh replay draw the same sequence.
-            self.restore_prng_state()
+            # they had already drawn. Restore the phase-start PRNG snapshot
+            # BEFORE flushing any batched frontier so neither in-memory PRNGs
+            # nor run_meta retain post-rollback draws.
+            self._restore_prng_snapshot(last_safe_prng)
+            if tick_commit_batch is not None:
+                _flush_tick_commit_batch(persist_frontier=not tick_finalized)
+            else:
+                self.restore_prng_state()
             raise
 
     def _record_runtime_tick(self, tick: int, summary: dict) -> None:
@@ -691,9 +1071,6 @@ class World:
             e.firms.produce(tick)
         # Lifecycle draws (illness, deaths + estates, aging, retirement, births).
         e.lifecycle.run_nightly(tick)
-        if self.engine_semantics_version >= 21:
-            self.population_scenario.apply(tick)
-            e.population.run_nightly(tick)
         # Government: unemployment benefits + periodic elections (P1 R12).
         e.gov.run_nightly(tick)
         # VC portfolio sweep: write-offs + stale pitches (P1 R13).
@@ -713,7 +1090,6 @@ class World:
         self._spawn_due_arrivals(tick)
         from engine.personal_names import assign_personal_names
         assign_personal_names(self.store, self.config, tick)
-        e.frontier.run_nightly(tick)
         # Bank liquidity check: any open bank below required reserves seeks support.
         if self.engine_semantics_version < 18:
             self._bank_liquidity_sweep(tick)
@@ -726,7 +1102,8 @@ class World:
         if self.engine_semantics_version >= 20:
             e.legal_representation.reconcile(tick)
             e.business_control.refresh_custody(tick)
-            e.project_rights.refresh(tick)
+            if e.packs.is_enabled("estates"):
+                e.project_rights.refresh(tick)
         if self.engine_semantics_version >= 18:
             # Resolve population and location before allocating this day's time.
             e.city.run_nightly(tick)
@@ -739,6 +1116,7 @@ class World:
             self.metrics.snapshot(tick)
             self.oracle.resolve_open(tick)
         self.economy.ballots.open_day(tick)
+        self.economy.packs.run_phase_hook("on_night_close", self.economy, tick)
         # Reconcile scheduled/opening mechanics before any LLM decisions.
         self._assert_reconciled(tick, "NIGHT_CLOSE")
 
@@ -921,6 +1299,7 @@ class World:
             except HouseholdError as error:
                 raise ReconciliationError(f"tick {tick} FINALIZE: {error}") from error
         self.economy.urban.finalize(tick)
+        self.economy.packs.run_phase_hook("on_finalize", self.economy, tick)
         # Tick-T metrics describe the completed day, including its settled actions.
         self.metrics.snapshot(tick)
         # Predictions resolve against completed-day state.
@@ -954,10 +1333,12 @@ class World:
         if self.engine_semantics_version >= 19:
             from engine.estates import EstateError
             try:
-                self.economy.cash_estates.check_invariants()
+                if self.economy.packs.is_enabled("estates"):
+                    self.economy.cash_estates.check_invariants()
+                    if self.engine_semantics_version >= 20:
+                        self.economy.estate_cases.check_invariants()
+                        self.economy.project_rights.check_invariants()
                 if self.engine_semantics_version >= 20:
-                    self.economy.estate_cases.check_invariants()
-                    self.economy.project_rights.check_invariants()
                     self.economy.legal_awards.check_invariants()
             except EstateError as error:
                 raise ReconciliationError(f"tick {tick} {phase}: {error}") from error
@@ -975,6 +1356,7 @@ class World:
                 self.economy.households.check_invariants(tick)
             except HouseholdError as error:
                 raise ReconciliationError(f"tick {tick} {phase}: {error}") from error
+        self.economy.packs.run_phase_hook("on_reconcile", self.economy, tick, phase)
         ok, diag = self.economy.ledger.reconcile()
         if not ok:
             dump_path = Path(self.store.path).with_suffix(f".halt_t{tick}.json")
@@ -989,20 +1371,41 @@ class World:
         if rate_bps <= 0:
             return
         daily = rate_bps / 10000.0 / 365.0
-        rows = self.store.query(
-            "SELECT a.id, a.balance_cents, a.bank_id FROM accounts a JOIN banks b ON b.id=a.bank_id "
-            "WHERE a.kind='savings' AND a.balance_cents>0 AND b.status='open'")
-        from engine.ledger import Leg
-        for r in rows:
-            interest = int(int(r["balance_cents"]) * daily)
+        rows = self.store.query_tuples(
+            "SELECT a.id, a.balance_cents, b.equity_account_id "
+            "FROM accounts a JOIN banks b ON b.id=a.bank_id "
+            "WHERE a.kind='savings' AND a.balance_cents>0 AND b.status='open'"
+        )
+        transfers: list[tuple[int, int, int]] = []
+        append = transfers.append
+        cap_to_equity = (
+            self.economy.ledger.enforce_non_negative_balances
+            and not self.economy.ledger.allow_negative_equity
+        )
+        remaining_equity: dict[int, int] = {}
+        for acct_id, bal_cents, eq_id in rows:
+            interest = int(bal_cents * daily)
             if interest <= 0:
                 continue
-            bank = self.economy.bank.get(int(r["bank_id"]))
-            eq = int(bank["equity_account_id"])
-            # Bank pays interest out of its equity (if equity lacks funds it still
-            # posts — equity may go negative, which is meaningful: a weak bank).
-            self.economy.ledger.post(tick, "savings_interest", [
-                Leg(int(r["id"]), interest, "interest"), Leg(eq, -interest, "interest expense")])
+            eq_int = int(eq_id)
+            if cap_to_equity:
+                if eq_int not in remaining_equity:
+                    remaining_equity[eq_int] = max(0, self.economy.ledger.balance(eq_int))
+                interest = min(interest, remaining_equity[eq_int])
+                if interest <= 0:
+                    continue
+                remaining_equity[eq_int] -= interest
+            # Legacy Semantics 1-20 allows equity to go negative (a weak bank);
+            # Kernel v2 enforces strict non-negativity on every non-external account.
+            append((int(acct_id), eq_int, interest))
+        if transfers:
+            self.economy.ledger.post_pair_transfers_batch(
+                tick,
+                "savings_interest",
+                transfers,
+                credit_memo="interest",
+                debit_memo="interest expense",
+            )
 
     def _bank_liquidity_sweep(self, tick: int) -> None:
         for b in self.store.query("SELECT * FROM banks WHERE status='open'"):
@@ -1011,7 +1414,11 @@ class World:
                 str(b["currency_code"] or "USD"))
             required = int(self.economy.bank.deposits(bid) *
                            int(b["reserve_requirement_bps"]) / 10000)
-            shortfall = required - self.economy.bank.reserves(bid)
+            net_reserves = (
+                self.economy.bank.reserves(bid)
+                - self.economy.bank.clearing_overdraft_cents(bid)
+            )
+            shortfall = required - net_reserves
             if shortfall > 0:
                 supported = False
                 if cb is not None:
@@ -1045,6 +1452,7 @@ class World:
         self.store.execute(
             "UPDATE loan_applications SET status='expired' WHERE status='pending' AND tick < ?",
             (tick - 7,))
+        self.economy.packs.run_phase_hook("on_market", self.economy, tick)
 
     # ── arrivals (R11: minted from population_inflow, visible + conserved) ────
     def _spawn_due_arrivals(self, tick: int) -> None:
@@ -1145,10 +1553,6 @@ class World:
             # Social ties to a few residents + starting beliefs.
             residents = [int(r["id"]) for r in self.store.query(
                 "SELECT id FROM agents WHERE alive=1 AND id<>? ORDER BY id", (agent_id,))]
-            if self.engine_semantics_version >= 21:
-                residents = [other for other in residents
-                             if self.economy.population.is_available(other)
-                             and self.economy.population.is_local(other, tick)]
             if arrival_key:
                 seed = int(self.config.get("seed", 42))
                 resident_keys = {other: person_key(self.store, other) for other in residents}
@@ -1425,20 +1829,64 @@ class World:
                 "DELETE FROM checkpoints WHERE id=?", (int(row["id"]),))
             self.store.commit()
 
+    def _prng_meta_columns(self) -> dict:
+        eng_raw = self.engine_prng.getstate()
+        per_raw = self.persona_prng.getstate() if self.engine_semantics_version >= 7 else None
+        if (
+            self._last_engine_prng_json is None
+            or eng_raw != self._last_engine_prng_raw
+            or per_raw != self._last_persona_prng_raw
+        ):
+            engine_state = _prng_state_from_raw(eng_raw)
+            if self.engine_semantics_version >= 7:
+                engine_state = {
+                    "engine": engine_state,
+                    "persona": _prng_state_from_raw(per_raw),
+                }
+            self._last_engine_prng_json = json.dumps(engine_state)
+            self._last_engine_prng_raw = eng_raw
+            self._last_persona_prng_raw = per_raw
+        life_raw = self.lifecycle_prng.getstate()
+        if (
+            self._last_lifecycle_prng_json is None
+            or life_raw != self._last_lifecycle_prng_raw
+        ):
+            self._last_lifecycle_prng_json = json.dumps(_prng_state_from_raw(life_raw))
+            self._last_lifecycle_prng_raw = life_raw
+        return {
+            "prng_state": self._last_engine_prng_json,
+            "lifecycle_prng_state": self._last_lifecycle_prng_json,
+            "governor_json": json.dumps(self.gateway.governor.status()),
+        }
+
     def _save_prng_state(self) -> None:
-        engine_state = _prng_state(self.engine_prng)
-        if self.engine_semantics_version >= 7:
-            engine_state = {
-                "engine": engine_state,
-                "persona": _prng_state(self.persona_prng),
-            }
-        self.store.set_meta(
-            prng_state=json.dumps(engine_state),
-            lifecycle_prng_state=json.dumps(_prng_state(self.lifecycle_prng)),
-            governor_json=json.dumps(self.gateway.governor.status()))
+        self.store.set_meta(**self._prng_meta_columns())
+
+    def _capture_prng_snapshot(self) -> tuple[Any, Any, Any]:
+        return (
+            self.engine_prng.getstate(),
+            self.persona_prng.getstate(),
+            self.lifecycle_prng.getstate(),
+        )
+
+    def _restore_prng_snapshot(self, snapshot: tuple[Any, Any, Any]) -> None:
+        eng_state, per_state, life_state = snapshot
+        self.engine_prng.setstate(eng_state)
+        self.persona_prng.setstate(per_state)
+        self.lifecycle_prng.setstate(life_state)
+        self._last_engine_prng_json = None
+        self._last_lifecycle_prng_json = None
+        self._last_engine_prng_raw = None
+        self._last_persona_prng_raw = None
+        self._last_lifecycle_prng_raw = None
 
     def restore_prng_state(self) -> None:
         meta = self.store.get_meta()
+        self._last_engine_prng_json = None
+        self._last_lifecycle_prng_json = None
+        self._last_engine_prng_raw = None
+        self._last_persona_prng_raw = None
+        self._last_lifecycle_prng_raw = None
         if meta["prng_state"]:
             engine_state = json.loads(meta["prng_state"])
             if isinstance(engine_state, dict):
@@ -1452,9 +1900,12 @@ class World:
             self.lifecycle_prng.setstate(_from_state(json.loads(meta["lifecycle_prng_state"])))
 
 
-def _prng_state(r: random.Random):
-    s = r.getstate()
+def _prng_state_from_raw(s):
     return [s[0], list(s[1]), s[2]]
+
+
+def _prng_state(r: random.Random):
+    return _prng_state_from_raw(r.getstate())
 
 
 def _from_state(s):

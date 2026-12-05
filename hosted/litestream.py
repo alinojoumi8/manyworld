@@ -108,7 +108,7 @@ class LitestreamBackup:
                 # CLI output can contain hostnames and paths. Operators can use
                 # the private Litestream logs; never return it through the API.
                 raise LitestreamRecoveryError("stream restore failed; operator recovery is required") from exc
-            _verify_sqlite_database(staged, schema_version)
+            _verify_sqlite_database(staged, schema_version, allow_migrated=True)
             connection = sqlite3.connect(f"{staged.as_uri()}?mode=ro&immutable=1", uri=True)
             try:
                 row = connection.execute("SELECT run_id FROM run_meta WHERE id=1").fetchone()

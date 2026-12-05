@@ -16,6 +16,7 @@ from hosted.supervisor import (
     RunCapacityExceeded,
     WriterLeaseUnavailable,
 )
+from hosted.worker_client import WorkerResponseTooLarge
 
 
 _RUN_ROUTE_RE = re.compile(
@@ -224,6 +225,55 @@ class MultiRunDispatcher:
             elif message.get("type") == "websocket.accept":
                 response_status = 101
             await send(message)
+
+        worker = getattr(handle, "worker", None)
+        if worker is not None:
+            if scope_type == "websocket":
+                await self._websocket_error(send, 4501)
+                return
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                event = await receive()
+                if event.get("type") == "http.disconnect":
+                    return
+                chunk = bytes(event.get("body") or b"")
+                total += len(chunk)
+                if total > 1_048_576:
+                    await self._http_error(send, 413, "request_too_large")
+                    return
+                if chunk:
+                    chunks.append(chunk)
+                if not event.get("more_body", False):
+                    break
+            query_string = bytes(scope.get("query_string") or b"").decode("latin-1")
+            target_path = f"{inner_path}?{query_string}" if query_string else inner_path
+            forwarded_headers = {
+                k.decode("latin-1"): v.decode("latin-1")
+                for k, v in scope.get("headers", ())
+                if k.lower() in {b"accept", b"content-type", b"authorization", b"mcp-session-id"}
+            }
+            try:
+                status_code, resp_body, resp_headers = await worker.request_bounded(
+                    method,
+                    target_path,
+                    content=b"".join(chunks),
+                    headers=forwarded_headers,
+                    timeout=300.0 if inner_path in {"/api/run/step", "/api/run/stop"} else 30.0,
+                )
+            except WorkerResponseTooLarge:
+                await self._http_error(send, 502, "upstream_response_too_large")
+                return
+            except Exception:
+                await self._http_error(send, 502, "upstream_unavailable")
+                return
+            out_headers = [
+                (b"content-type", resp_headers.get("content-type", "application/json").encode("latin-1")),
+                (b"content-length", str(len(resp_body)).encode("ascii")),
+            ]
+            await tracked_send({"type": "http.response.start", "status": status_code, "headers": out_headers})
+            await tracked_send({"type": "http.response.body", "body": resp_body, "more_body": False})
+            return
 
         await handle.app(delegated, receive, tracked_send)
         if scope_type == "http" and response_status < 400:

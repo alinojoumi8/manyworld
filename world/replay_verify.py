@@ -31,6 +31,14 @@ EXCLUDED_TABLES = {
     # operational evidence. Exact replay consumes llm_calls and intentionally
     # does not recreate live attempt telemetry.
     "llm_attempts", "runtime_tick_stats",
+    # External-content SQLite FTS5 virtual table and shadow tables are pure
+    # derived full-text search indexes over `memories.text`; canonical `memories`
+    # rows themselves remain strictly compared.
+    "memories_fts", "memories_fts_config", "memories_fts_data",
+    "memories_fts_docsize", "memories_fts_idx", "memories_fts_state",
+    # Operational audit table recording opt-in fuzzy compatibility fallbacks
+    # without altering `events.id`. Read directly into `compatibility_fallback_count`.
+    "replay_compatibility_fallbacks",
 }
 IGNORED_COLUMNS = {"created_at", "updated_at", "applied_at"}
 TABLE_IGNORED_COLUMNS = {
@@ -60,6 +68,10 @@ IGNORED_EVENT_KINDS = {
     # The deterministic comparison retains external_action_executed and the
     # executed submission row that binds the action to its world effects.
     "external_action_queued", "external_action_stale", "external_action_rejected",
+    # Operational marker emitted when opt-in fuzzy replay compatibility fallback
+    # matched a recorded call. Excluded from canonical event hashing so fuzzy
+    # table checks remain inspectable while strict verify_replay fails closed.
+    "replay_compatibility_fallback",
 }
 OPERATIONAL_LLM_PURPOSES = {"report_narrative", "hermes_selection", "commons_selection"}
 JSON_COLUMNS = {
@@ -194,6 +206,13 @@ SEMANTIC_EXTENSIONS = ((17, 22, HOUSEHOLD_DECISION_TABLES), (18, 23, DAILY_TIME_
 URBAN_TABLES = {"urban_parcels", "urban_construction_projects", "urban_construction_receipts", "urban_projection_history"}
 FRONTIER_TABLES = {"frontier_sites", "frontier_settlements", "frontier_residences",
                    "frontier_tasks", "frontier_votes", "frontier_history"}
+CONSTITUTIONAL_TABLES = {"rule_revisions"}
+
+
+def _constitutional_enabled(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT config_json FROM run_meta WHERE id=1").fetchone()
+    config = json.loads(row[0]) if row else {}
+    return bool((config.get("political_model") or {}).get("constitutional_sandbox", False))
 
 
 def _frontier_enabled(conn: sqlite3.Connection) -> bool:
@@ -225,6 +244,9 @@ def _tables(conn: sqlite3.Connection) -> list[str]:
                  or conn.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() is not None]
     if not _frontier_enabled(conn):
         names = [name for name in names if name not in FRONTIER_TABLES
+                 or conn.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() is not None]
+    if not _constitutional_enabled(conn):
+        names = [name for name in names if name not in CONSTITUTIONAL_TABLES
                  or conn.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() is not None]
     for semantics, _, tables in SEMANTIC_EXTENSIONS:
         if _engine_semantics(conn) >= semantics:
@@ -311,41 +333,6 @@ def _agent_role(
         promotion, valid = _future_staff_role(conn, int(agent_id), int(tick), row['kind'])
         if not valid:
             return None, False
-    if tick is not None and _engine_semantics(conn) >= 21:
-        # Departure clears personal authority in NIGHT_CLOSE, before that
-        # day's decisions. Its recorded snapshot still owns earlier calls;
-        # return alone does not restore the released job.
-        releases = conn.execute(
-            "SELECT id,tick,phase,payload_json FROM events "
-            "WHERE kind='population_authority_released' AND subject_type='agent' "
-            "AND subject_id=? AND tick>? "
-            "AND json_extract(payload_json,'$.binding_kind')='personal_role' "
-            "ORDER BY tick,id", (int(agent_id), int(tick))).fetchall()
-        if releases:
-            release = releases[0]
-            payload = json.loads(release['payload_json'])
-            snapshot = payload.get('snapshot')
-            movement_id = payload.get('movement_id')
-            if (release['phase'] != 'NIGHT_CLOSE'
-                    or payload.get('policy') != 'local_personal_authority_v1'
-                    or type(payload.get('agent_id')) is not int or payload['agent_id'] != agent_id
-                    or type(payload.get('source_id')) is not int or payload['source_id'] != agent_id
-                    or type(movement_id) is not int or movement_id <= 0
-                    or not isinstance(snapshot, dict)
-                    or type(snapshot.get('id')) is not int or snapshot['id'] != agent_id
-                    or (snapshot.get('role') is not None and not isinstance(snapshot['role'], str))
-                    or (len(releases) > 1 and releases[1]['tick'] == release['tick'])):
-                return None, False
-            departure = conn.execute(
-                "SELECT 1 FROM person_residence_events r JOIN population_movements m ON m.id=? "
-                "WHERE r.agent_id=? AND r.tick=? AND r.state='outside' AND r.cause='departure' "
-                "AND r.request_key=? AND m.status='applied' AND m.closed_tick=r.tick",
-                (movement_id, int(agent_id), int(release['tick']), f'population:{movement_id}')).fetchone()
-            if departure is None:
-                return None, False
-            if promotion is not None and promotion[:2] < (release['tick'], release['id']):
-                return promotion[2], True
-            return str(snapshot.get('role') or 'citizen'), True
     if promotion is not None:
         return promotion[2], True
     return str(row["role"] or "citizen"), True
@@ -824,6 +811,13 @@ def _table_digest(
             omitted.append("27")
         if not _frontier_enabled(conn):
             omitted.append("28")
+        # v029_memories_fts adds a derived FTS5 index; pre-v29 historical DBs
+        # remain exact without upgrading the recorded source database.
+        omitted.append("29")
+        # v030_constitutional_rule_revisions adds an additive table; pre-v30
+        # historical DBs remain exact without upgrading the recorded source database.
+        if not _constitutional_enabled(conn):
+            omitted.append("30")
         where = " WHERE version NOT IN (" + ",".join(omitted) + ")" if omitted else ""
     order = " ORDER BY id" if "id" in all_columns else ""
     selected = ",".join(f'"{column}"' for column in columns)
@@ -958,6 +952,7 @@ def canonical_state_receipt(database: sqlite3.Connection, *,
 
 
 def verify_replay(source_path: str | Path, replay_path: str | Path, *,
+                  allow_compatibility_fallback: bool = False,
                   limits: ReplayVerificationLimits | None = None,
                   scratch_dir: str | Path | None = None,
                   stats: dict | None = None) -> dict:
@@ -966,16 +961,31 @@ def verify_replay(source_path: str | Path, replay_path: str | Path, *,
     try:
         replay = _connect(replay_path)
         try:
-            return verify_replay_connections(source, replay, limits=limits,
-                                             scratch_dir=scratch_dir, stats=stats)
+            return verify_replay_connections(
+                source, replay,
+                allow_compatibility_fallback=allow_compatibility_fallback,
+                limits=limits, scratch_dir=scratch_dir, stats=stats)
         finally:
             replay.close()
     finally:
         source.close()
 
 
+def _compatibility_fallback_count(conn: sqlite3.Connection) -> int:
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='replay_compatibility_fallbacks'"
+    ).fetchone()
+    if not has_table:
+        return 0
+    row = conn.execute(
+        "SELECT COUNT(*) FROM replay_compatibility_fallbacks"
+    ).fetchone()
+    return int(row[0] if row else 0)
+
+
 def verify_replay_connections(
         source: sqlite3.Connection, replay: sqlite3.Connection, *,
+        allow_compatibility_fallback: bool = False,
         limits: ReplayVerificationLimits | None = None,
         scratch_dir: str | Path | None = None, stats: dict | None = None) -> dict:
     """Use the same proof rules with caller-owned, consistent read snapshots."""
@@ -987,6 +997,7 @@ def verify_replay_connections(
             results = []
             source_run = source.execute("SELECT run_id, tick FROM run_meta WHERE id=1").fetchone()
             replay_run = replay.execute("SELECT run_id, tick FROM run_meta WHERE id=1").fetchone()
+            compatibility_fallback_count = _compatibility_fallback_count(replay)
             common = sorted(set(source_tables) & set(replay_tables))
             source_digests = _connection_digests(source, common, storage)
             replay_digests = _connection_digests(replay, common, storage)
@@ -1014,15 +1025,22 @@ def verify_replay_connections(
                 replay_total.update(f"{name}:{replay_rows}:{replay_hash}\n".encode())
 
             ticks_exact = int(source_run["tick"]) == int(replay_run["tick"])
+            fallback_ok = bool(allow_compatibility_fallback) or (compatibility_fallback_count == 0)
+            differences = (
+                [item["table"] for item in results if not item["exact"]]
+                + ([] if ticks_exact else ["run_meta.tick"])
+                + ([] if fallback_ok else ["llm_calls.compatibility_fallback"])
+            )
             return {
-                "exact": ticks_exact and all(item["exact"] for item in results),
+                "exact": ticks_exact and fallback_ok and all(item["exact"] for item in results),
                 "source_run_id": str(source_run["run_id"]),
                 "replay_run_id": str(replay_run["run_id"]),
                 "source_tick": int(source_run["tick"]),
                 "replay_tick": int(replay_run["tick"]),
                 "source_hash": source_total.hexdigest(),
                 "replay_hash": replay_total.hexdigest(),
+                "compatibility_fallback_count": compatibility_fallback_count,
+                "allow_compatibility_fallback": bool(allow_compatibility_fallback),
                 "tables": results,
-                "differences": [item["table"] for item in results if not item["exact"]]
-                               + ([] if ticks_exact else ["run_meta.tick"]),
+                "differences": differences,
             }
