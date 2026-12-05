@@ -7,13 +7,18 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from communications.policy import Principal
 from engine.actions import ActionExecutor
 from engine.store import load_json
 from operator_workspace import OperatorWorkspace, WorkspaceConflict, WorkspaceNotFound
+from world.narrative_director import (
+    build_daily_dossier,
+    build_season_broadcast,
+    render_dossier_html,
+)
 from server.projections import (
     build_causal_projection,
     build_envelope,
@@ -345,6 +350,89 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
                 while len(unsealing_cache) > 32:
                     unsealing_cache.popitem(last=False)
         return envelope
+
+    season_cache: OrderedDict[tuple, dict] = OrderedDict()
+    season_cache_lock = RLock()
+
+    @router.get("/season/broadcast")
+    async def season_broadcast(
+        tick: str = Query("live"),
+        fork_id: str | None = None,
+        story_limit: int = Query(12, ge=1, le=50),
+        leaderboard_limit: int = Query(50, ge=1, le=100),
+        truth: bool = False,
+        agent_id: int | None = Query(default=None, gt=0),
+        disclosure_case_id: int | None = Query(default=None, gt=0),
+    ):
+        if truth or agent_id is not None or disclosure_case_id is not None:
+            raise HTTPException(
+                status_code=403,
+                detail="season broadcast only serves lag-authorized public observer data",
+            )
+        as_of_tick = projection_tick(tick, fork_id)
+        principal, _ = projection_principal()
+        run_lineage = lineage(store)
+        cache_key = (
+            "broadcast",
+            run_lineage["run_id"],
+            run_lineage["fork_id"],
+            int(as_of_tick),
+            int(story_limit),
+            int(leaderboard_limit),
+            principal.unseal_lag_ticks,
+            int(store.conn.total_changes),
+        )
+        with season_cache_lock:
+            cached = season_cache.get(cache_key)
+            if cached is not None:
+                season_cache.move_to_end(cache_key)
+                return deepcopy(cached)
+        data = build_season_broadcast(
+            store,
+            as_of_tick=as_of_tick,
+            unseal_lag_ticks=principal.unseal_lag_ticks,
+            story_limit=story_limit,
+            leaderboard_limit=leaderboard_limit,
+        )
+        envelope = build_envelope(
+            store, principal, "season.broadcast", data, as_of_tick=as_of_tick
+        )
+        if int(store.conn.total_changes) == cache_key[-1]:
+            with season_cache_lock:
+                season_cache[cache_key] = deepcopy(envelope)
+                season_cache.move_to_end(cache_key)
+                while len(season_cache) > 32:
+                    season_cache.popitem(last=False)
+        return envelope
+
+    @router.get("/season/dossier")
+    async def season_dossier(
+        tick: str = Query("live"),
+        fork_id: str | None = None,
+        limit: int = Query(12, ge=1, le=50),
+        format: Literal["json", "html"] = Query("json"),
+        truth: bool = False,
+        agent_id: int | None = Query(default=None, gt=0),
+        disclosure_case_id: int | None = Query(default=None, gt=0),
+    ):
+        if truth or agent_id is not None or disclosure_case_id is not None:
+            raise HTTPException(
+                status_code=403,
+                detail="daily unsealing dossier only serves lag-authorized public disclosures",
+            )
+        as_of_tick = projection_tick(tick, fork_id)
+        principal, _ = projection_principal()
+        data = build_daily_dossier(
+            store,
+            as_of_tick=as_of_tick,
+            unseal_lag_ticks=principal.unseal_lag_ticks,
+            limit=limit,
+        )
+        if format == "html":
+            return HTMLResponse(content=render_dossier_html(data))
+        return build_envelope(
+            store, principal, "season.dossier", data, as_of_tick=as_of_tick
+        )
 
     @router.get("/communications/threads")
     async def communication_threads(

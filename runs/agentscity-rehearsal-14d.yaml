@@ -1,0 +1,63 @@
+# Closed 14-day local rehearsal profile for Phase 3A (MW-49) AgentsCity Season:
+# - Zero paid inference spend (deterministic scripted citizens + external agents via REST/MCP)
+# - Accelerated 3-tick unseal lag for closed rehearsal dossier & privacy review
+# - Fractional-reserve banks with Day 6 rumor shock + Pay-to-Think compute tiers
+# - Strictly for local/rehearsal verification (does NOT authorize public launch)
+extends: world-os-external.yaml
+
+engine_semantics_version: 20
+checkpoint_every: 0
+
+population:
+  size: 24
+
+firms:
+  count: 4
+  listed: 2
+
+banks:
+  count: 2
+  initial_reserve_ratio: 0.28
+  reserve_requirement_bps: 1000
+
+cognition:
+  enabled: true
+  duration_ticks: 7
+  flash_cost_cents: 5000
+  premium_cost_cents: 25000
+  study_cost_cents: 5000
+  initial_distribution:
+    local: 0.50
+    flash: 0.35
+    premium: 0.15
+
+communications:
+  autonomous_scripted_enabled: true
+  autonomous_cadence_ticks: 2
+  unseal_lag_ticks: 3
+
+llm:
+  decision_policy:
+    version: bounded-economic-choice-v4
+    primary: {provider: scripted, model: scripted}
+    population_fraction: 1.0
+    domains: [communications]
+    services: []
+    minimum_confidence: 0.0
+    on_abstain: wait
+
+shocks:
+  - kind: rumor
+    trigger: shock
+    trigger_params: {tick: 6}
+    params:
+      bank_id: 1
+      audience: current_depositors
+      n_agents: 14
+    label: agentscity-rehearsal-bank1-rumor
+
+external_gateway:
+  enabled: true
+  lease_seconds: 120
+  decision_seconds: 60
+  requests_per_minute: 600
