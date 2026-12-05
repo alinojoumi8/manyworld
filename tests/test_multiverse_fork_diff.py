@@ -559,6 +559,15 @@ def test_central_bank_overrides_translate_and_affect_taylor_policy(tmp_path: Pat
         assert "taylor_inflation_weight" not in default_ctx
         assert "taylor_unemployment_weight" not in default_ctx
 
+        # Legacy v1/v2 configs containing an unused target_inflation_bps key must preserve 0.02 default.
+        legacy_cfg = {
+            **world.config,
+            "engine_semantics_version": 2,
+            "central_bank": {"neutral_rate_bps": 500, "target_inflation_bps": 400},
+        }
+        legacy_ctx = ContextBuilder(world.economy, mem, legacy_cfg)._central_banker_context(cb_agent, 3)
+        assert legacy_ctx["target_inflation"] == 0.02
+
         # Fork with central-bank inflation target (bps) and Taylor weights.
         forked = fork_branch(
             store,

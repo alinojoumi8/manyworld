@@ -732,6 +732,7 @@ def test_worker_spawn_cancellation_reaps_orphan_process(tmp_path: Path, monkeypa
         env: dict[str, str],
         timeout_seconds: float,
         cancel_event: threading.Event | None = None,
+        process_holder: dict[str, Any] | None = None,
     ):
         proc = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(60)"],
@@ -761,12 +762,13 @@ def test_worker_spawn_cancellation_reaps_orphan_process(tmp_path: Path, monkeypa
         allow_return.set()
         with pytest.raises(asyncio.CancelledError):
             await task
+        # Assert inside the running loop (before asyncio.run shuts down its executor)
+        # that the orphan subprocess was terminated and reaped before CancelledError propagated.
+        assert len(spawned_procs) == 1
+        assert spawned_procs[0].poll() is not None
 
     try:
         asyncio.run(_run_cancel())
-        assert len(spawned_procs) == 1
-        # The orphan subprocess MUST have been terminated and reaped before CancelledError propagated.
-        assert spawned_procs[0].poll() is not None
     finally:
         for p in spawned_procs:
             if p.poll() is None:

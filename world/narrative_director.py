@@ -190,19 +190,41 @@ def _open_dedicated_ro_file(path: Path) -> _ReadOnlyStore:
     return _ReadOnlyStore(conn, owns_connection=True, in_read_tx=True)
 
 
+def _connection_main_db_path(conn: sqlite3.Connection) -> Path | None:
+    """Return SQLite's actual opened main database file path (immune to os.chdir)."""
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            name = row[1] if not isinstance(row, sqlite3.Row) else row["name"]
+            file_path = row[2] if not isinstance(row, sqlite3.Row) else row["file"]
+            if name == "main":
+                if file_path:
+                    candidate = Path(str(file_path))
+                    if candidate.is_file():
+                        return candidate
+                return None
+    except sqlite3.Error:
+        return None
+    return None
+
+
 def _open_read_only(database: Any) -> tuple[_ReadOnlyStore, bool]:
     if isinstance(database, _ReadOnlyStore):
         return database, False
     if isinstance(database, (str, Path)):
         return _open_dedicated_ro_file(Path(database)), True
-    db_path = getattr(database, "path", None)
-    if db_path is None:
-        db_path = getattr(database, "db_path", None)
-    if isinstance(db_path, (str, Path)) and str(db_path) != ":memory:":
-        candidate = Path(db_path)
-        if candidate.is_file():
-            return _open_dedicated_ro_file(candidate), True
     raw_conn = getattr(database, "conn", database)
+    if isinstance(raw_conn, sqlite3.Connection):
+        actual_path = _connection_main_db_path(raw_conn)
+        if actual_path is not None:
+            return _open_dedicated_ro_file(actual_path), True
+    else:
+        db_path = getattr(database, "path", None)
+        if db_path is None:
+            db_path = getattr(database, "db_path", None)
+        if isinstance(db_path, (str, Path)) and str(db_path) != ":memory:":
+            candidate = Path(db_path)
+            if candidate.is_file():
+                return _open_dedicated_ro_file(candidate), True
     if not isinstance(raw_conn, sqlite3.Connection):
         raise TypeError("database must be a database path, Store, or sqlite3.Connection")
     if raw_conn.row_factory is None:

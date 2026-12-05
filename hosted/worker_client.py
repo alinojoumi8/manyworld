@@ -116,6 +116,7 @@ def _spawn_and_handshake(
     env: dict[str, str],
     timeout_seconds: float,
     cancel_event: threading.Event | None = None,
+    process_holder: dict[str, Any] | None = None,
 ) -> tuple[subprocess.Popen[bytes], dict[str, Any], deque[bytes]]:
     if cancel_event is not None and cancel_event.is_set():
         raise WorkerProcessError("worker startup cancelled")
@@ -127,6 +128,14 @@ def _spawn_and_handshake(
         cwd=repo_root,
         env=env,
     )
+    if process_holder is not None:
+        lock = process_holder["lock"]
+        with lock:
+            process_holder["process"] = process
+            cancelled = cancel_event is not None and cancel_event.is_set()
+        if cancelled:
+            _terminate_and_reap_process(process)
+            raise WorkerProcessError("worker startup cancelled")
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
     try:
         process.stdin.write(payload)
@@ -288,6 +297,7 @@ class WorkerProcessClient:
         )
 
         cancel_event = threading.Event()
+        process_holder: dict[str, Any] = {"lock": threading.Lock(), "process": None}
         startup_task: asyncio.Task[tuple[subprocess.Popen[bytes], dict[str, Any], deque[bytes]]] = (
             asyncio.create_task(
                 asyncio.to_thread(
@@ -297,6 +307,7 @@ class WorkerProcessClient:
                     env=env,
                     timeout_seconds=timeout_seconds,
                     cancel_event=cancel_event,
+                    process_holder=process_holder,
                 )
             )
         )
@@ -304,6 +315,15 @@ class WorkerProcessClient:
             process, ready, stderr_ring = await asyncio.shield(startup_task)
         except BaseException:
             cancel_event.set()
+            # Interrupt any blocking stdin.write / stdout.readline in the startup thread
+            # by signaling the child directly (non-blocking).
+            with process_holder["lock"]:
+                live_proc = process_holder["process"]
+            if live_proc is not None and live_proc.poll() is None:
+                try:
+                    live_proc.kill()
+                except OSError:
+                    pass
             while not startup_task.done():
                 try:
                     await asyncio.shield(startup_task)
@@ -313,7 +333,16 @@ class WorkerProcessClient:
                     break
             if not startup_task.cancelled() and startup_task.exception() is None:
                 orphan_process, _, _ = startup_task.result()
-                _terminate_and_reap_process(orphan_process)
+                cleanup_task = asyncio.create_task(
+                    asyncio.to_thread(_terminate_and_reap_process, orphan_process)
+                )
+                while not cleanup_task.done():
+                    try:
+                        await asyncio.shield(cleanup_task)
+                    except asyncio.CancelledError:
+                        continue
+                    except BaseException:
+                        break
             raise
         return cls(
             process=process,

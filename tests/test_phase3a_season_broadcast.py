@@ -551,20 +551,31 @@ def test_closed_14_day_rehearsal_season_with_five_external_agents_and_archive_ex
         asyncio.run(supervisor.shutdown())
 
 
-def test_narrative_director_opens_dedicated_snapshot_on_live_store(tmp_path: Path) -> None:
+def test_narrative_director_opens_dedicated_snapshot_on_live_store(tmp_path: Path, monkeypatch) -> None:
     cfg = load_config(REHEARSAL_PROFILE)
     cfg["population"] = {"size": 12}
-    source_db = tmp_path / "live-snapshot.db"
-    world = _run_world_ticks(source_db, cfg, seed=202633, ticks=2)
+    run_dir = tmp_path / "run_a"
+    decoy_dir = tmp_path / "run_b"
+    run_dir.mkdir()
+    decoy_dir.mkdir()
+    monkeypatch.chdir(run_dir)
+    world = _run_world_ticks(Path("shared.db"), cfg, seed=202633, ticks=2)
     store = world.store
     try:
         committed_hash = canonical_hashes(store.conn)["authoritative_sha256"]
 
-        # _open_read_only(store) must recognize Store.path and open a distinct read-only connection.
+        # Create a different decoy database with the same relative filename in another directory
+        # and chdir there to prove _open_read_only resolves SQLite's actual main DB file.
+        decoy_world = _run_world_ticks(decoy_dir / "shared.db", cfg, seed=202699, ticks=1)
+        decoy_world.close()
+        monkeypatch.chdir(decoy_dir)
+
+        # _open_read_only(store) must recognize SQLite's actual opened file and open a distinct connection.
         ro_store, should_close = _open_read_only(store)
         try:
             assert should_close is True
             assert ro_store.conn is not store.conn
+            assert ro_store.tick == 2
         finally:
             ro_store.close()
 

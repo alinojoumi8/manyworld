@@ -1574,7 +1574,7 @@ class ContextBuilder:
         if isinstance(cb, dict):
             if cb.get("target_inflation") is not None:
                 return float(cb["target_inflation"])
-            if cb.get("target_inflation_bps") is not None:
+            if self.engine_semantics_version >= 8 and cb.get("target_inflation_bps") is not None:
                 return float(cb["target_inflation_bps"]) / 10_000.0
         return 0.02
 
