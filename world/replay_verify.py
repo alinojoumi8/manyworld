@@ -206,6 +206,13 @@ SEMANTIC_EXTENSIONS = ((17, 22, HOUSEHOLD_DECISION_TABLES), (18, 23, DAILY_TIME_
 URBAN_TABLES = {"urban_parcels", "urban_construction_projects", "urban_construction_receipts", "urban_projection_history"}
 FRONTIER_TABLES = {"frontier_sites", "frontier_settlements", "frontier_residences",
                    "frontier_tasks", "frontier_votes", "frontier_history"}
+CONSTITUTIONAL_TABLES = {"rule_revisions"}
+
+
+def _constitutional_enabled(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT config_json FROM run_meta WHERE id=1").fetchone()
+    config = json.loads(row[0]) if row else {}
+    return bool((config.get("political_model") or {}).get("constitutional_sandbox", False))
 
 
 def _frontier_enabled(conn: sqlite3.Connection) -> bool:
@@ -237,6 +244,9 @@ def _tables(conn: sqlite3.Connection) -> list[str]:
                  or conn.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() is not None]
     if not _frontier_enabled(conn):
         names = [name for name in names if name not in FRONTIER_TABLES
+                 or conn.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() is not None]
+    if not _constitutional_enabled(conn):
+        names = [name for name in names if name not in CONSTITUTIONAL_TABLES
                  or conn.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() is not None]
     for semantics, _, tables in SEMANTIC_EXTENSIONS:
         if _engine_semantics(conn) >= semantics:
@@ -804,6 +814,10 @@ def _table_digest(
         # v029_memories_fts adds a derived FTS5 index; pre-v29 historical DBs
         # remain exact without upgrading the recorded source database.
         omitted.append("29")
+        # v030_constitutional_rule_revisions adds an additive table; pre-v30
+        # historical DBs remain exact without upgrading the recorded source database.
+        if not _constitutional_enabled(conn):
+            omitted.append("30")
         where = " WHERE version NOT IN (" + ",".join(omitted) + ")" if omitted else ""
     order = " ORDER BY id" if "id" in all_columns else ""
     selected = ",".join(f'"{column}"' for column in columns)

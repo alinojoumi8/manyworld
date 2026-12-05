@@ -31,6 +31,7 @@ RELATION_MATRIX = {
         for target in ("decision", "action_proposal")
     },
     "triggered": {
+        ("message", "event"),
         ("memory", "belief"),
         ("information_exposure", "belief"),
         ("decision", "action_proposal"),

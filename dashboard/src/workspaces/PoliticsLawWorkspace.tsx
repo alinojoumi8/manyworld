@@ -1,6 +1,10 @@
 import { Link, useSearchParams } from "react-router";
-import { normalizePoliticsLawWorkspace } from "./politicsLawWorkspaceModel.js";
-import { organizationWorkspaceUrl } from "./workspaceRouteState.js";
+import {
+  formatRuleBounds,
+  formatRuleValue,
+  normalizePoliticsLawWorkspace,
+} from "./politicsLawWorkspaceModel.js";
+import { organizationWorkspaceUrl, workspaceUrl } from "./workspaceRouteState.js";
 import {
   WorkspaceHeader,
   WorkspaceState,
@@ -9,15 +13,48 @@ import {
 } from "./workspaceShared";
 
 type EvidenceRow = { id: number; [key: string]: unknown };
+type RuleRevisionMarker = {
+  id: string;
+  tick: number;
+  kind: "enacted" | "effective" | string;
+  pack_name: string;
+  rule_key: string;
+  revision_key: string;
+  bill_id?: number | null;
+  effective_lag_ticks: number;
+  effective_tick: number;
+  summary: string;
+  causal_event_id?: number | null;
+  revision_sha256?: string;
+};
+type GovernableParameterRow = {
+  id?: number;
+  rule_key: string;
+  pack_name: string;
+  value_type: string;
+  default_value: unknown;
+  min_value?: number | null;
+  max_value?: number | null;
+  max_step_delta?: number | null;
+  min_effective_lag_ticks: number;
+  conservation_safe: boolean;
+  conservation_invariant: string;
+  unit?: string;
+  description?: string;
+};
 type PoliticsLawProjection = {
   politics?: { enabled?: boolean; institutional_actions_enabled?: boolean };
   legal?: { enabled?: boolean };
+  constitutional_sandbox_enabled?: boolean;
   bills?: EvidenceRow[]; bill_versions?: EvidenceRow[]; votes?: EvidenceRow[];
-  rules?: EvidenceRow[]; lobbying?: EvidenceRow[]; contracts?: EvidenceRow[];
+  rules?: EvidenceRow[]; rule_revisions?: EvidenceRow[];
+  rule_revision_markers?: RuleRevisionMarker[];
+  governable_parameters?: GovernableParameterRow[];
+  lobbying?: EvidenceRow[]; contracts?: EvidenceRow[];
   obligations?: EvidenceRow[]; matters?: EvidenceRow[]; mergers?: EvidenceRow[];
   merger_reviews?: EvidenceRow[];
 };
-type View = "legislation" | "lobbying" | "legal" | "mergers";
+type View = "legislation" | "constitutional" | "lobbying" | "legal" | "mergers";
 type ReliefRow = EvidenceRow & { visibility: string; award: EvidenceRow | null; estate_reserve: EvidenceRow | null };
 
 function text(value: unknown, fallback = "—") {
@@ -32,13 +69,26 @@ function amount(cents: unknown, currency: unknown) {
   return Number.isFinite(cents) ? `${(Number(cents) / 100).toFixed(2)} ${text(currency, "currency not exposed")}` : "—";
 }
 
+function shortSha(value: unknown) {
+  const s = typeof value === "string" ? value.trim() : "";
+  return s ? s.slice(0, 10) : "—";
+}
+
 export function PoliticsLawWorkspace() {
   const projection = useWorkspaceProjection<PoliticsLawProjection>("workspace.politics-law", "/api/v2/workspaces/politics-law");
   const [searchParams, setSearchParams] = useSearchParams();
   const model = normalizePoliticsLawWorkspace(projection.data || {});
   const requested = searchParams.get("view");
-  const fallback: View = model.configuration.politicsEnabled ? "legislation" : model.configuration.legalEnabled ? "legal" : "legislation";
-  const view: View = ["legislation", "lobbying", "legal", "mergers"].includes(String(requested)) ? requested as View : fallback;
+  const fallback: View = model.configuration.politicsEnabled
+    ? "legislation"
+    : model.constitutionalSandboxEnabled
+      ? "constitutional"
+      : model.configuration.legalEnabled
+        ? "legal"
+        : "legislation";
+  const view: View = ["legislation", "constitutional", "lobbying", "legal", "mergers"].includes(String(requested))
+    ? requested as View
+    : fallback;
   const choose = (nextView: View) => {
     setSearchParams(current => {
       const next = new URLSearchParams(current);
@@ -50,6 +100,74 @@ export function PoliticsLawWorkspace() {
   const organizationUrl = (id: unknown) => organizationWorkspaceUrl(
     projection.runId, "firm", id, projection.observerState,
   );
+  const eventInvestigationUrl = (eventId: unknown) => (
+    Number.isFinite(Number(eventId)) && Number(eventId) > 0
+      ? workspaceUrl(projection.runId, "investigations", projection.observerState, { event: Number(eventId) })
+      : null
+  );
+
+  const markers = model.ruleRevisionMarkers as RuleRevisionMarker[];
+  const registryRows = (model.governableParameters as GovernableParameterRow[]).map((param, idx) => ({
+    ...param,
+    id: idx + 1,
+  }));
+
+  const timelineSection = (
+    <section
+      className="world-os-workspace-card world-os-constitutional-timeline"
+      aria-label="Rule revision timeline markers"
+    >
+      <header>
+        <div>
+          <p className="world-os-kicker">Constitutional Sandbox</p>
+          <h3>Rule revision timeline</h3>
+        </div>
+        <span className="world-os-pack-pill">
+          {markers.length} {markers.length === 1 ? "marker" : "markers"}
+        </span>
+      </header>
+      {markers.length === 0 ? (
+        <p className="world-os-timeline-empty">
+          No constitutional rule revisions have been enacted at this tick. Enacted bills and
+          bounded regime shifts appear here with their exact effective lag and causal trace.
+        </p>
+      ) : (
+        <ol className="world-os-timeline-track">
+          {markers.map(marker => {
+            const traceHref = eventInvestigationUrl(marker.causal_event_id);
+            const isEffective = marker.kind === "effective";
+            return (
+              <li
+                key={marker.id}
+                className="world-os-timeline-marker"
+                data-kind={isEffective ? "effective" : "enacted"}
+              >
+                <div className="world-os-timeline-marker-head">
+                  <span className="world-os-timeline-tick">{tick(marker.tick)}</span>
+                  <span className="world-os-timeline-kind">
+                    {isEffective ? "Regime active" : "Enacted"}
+                  </span>
+                  <span className="world-os-pack-pill">{text(marker.pack_name)}</span>
+                </div>
+                <p className="world-os-timeline-summary">{marker.summary}</p>
+                <div className="world-os-timeline-meta">
+                  <span>
+                    +{marker.effective_lag_ticks}t lag · Effective {tick(marker.effective_tick)}
+                  </span>
+                  <code className="world-os-sha-code">sha256:{shortSha(marker.revision_sha256)}</code>
+                  {traceHref && (
+                    <Link to={traceHref} className="world-os-timeline-trace">
+                      Trace causal chain ↗
+                    </Link>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+    </section>
+  );
 
   return <section className="world-os-politics-law-workspace">
     <WorkspaceHeader title="Politics & Law" kicker="Institutional record spine"
@@ -58,20 +176,41 @@ export function PoliticsLawWorkspace() {
       <dl className="world-os-summary-strip" aria-label="Politics and law summary">
         <div><dt>Bills</dt><dd>{model.bills.length}</dd></div>
         <div><dt>Rules</dt><dd>{model.rules.length}</dd></div>
+        <div><dt>Rule revisions</dt><dd>{model.ruleRevisions.length}</dd></div>
         <div><dt>Contracts</dt><dd>{model.contracts.length}</dd></div>
         <div><dt>Legal matters</dt><dd>{model.matters.length}</dd></div>
         <div><dt>Mergers</dt><dd>{model.mergers.length}</dd></div>
       </dl>
       <div className="world-os-institution-state">
-        {!model.configuration.politicsEnabled && <p className="world-os-disabled-callout">Politics is configured disabled; retained political rows are not shown.</p>}
-        {model.configuration.politicsEnabled && !model.configuration.institutionalActionsEnabled && <p className="world-os-disabled-callout">Institutional political actions are configured disabled.</p>}
-        {!model.configuration.legalEnabled && <p className="world-os-disabled-callout">Legal systems are configured disabled; retained legal rows are not shown.</p>}
+        {!model.configuration.politicsEnabled && !model.constitutionalSandboxEnabled && (
+          <p className="world-os-disabled-callout">Politics is configured disabled; retained political rows are not shown.</p>
+        )}
+        {model.configuration.politicsEnabled && !model.configuration.institutionalActionsEnabled && (
+          <p className="world-os-disabled-callout">Institutional political actions are configured disabled.</p>
+        )}
+        {!model.configuration.legalEnabled && (
+          <p className="world-os-disabled-callout">Legal systems are configured disabled; retained legal rows are not shown.</p>
+        )}
       </div>
       <div className="world-os-view-switch world-os-politics-tabs" role="group" aria-label="Institutional evidence view">
-        {(["legislation", "lobbying", "legal", "mergers"] as View[]).map(item => <button type="button" key={item} aria-pressed={view === item} onClick={() => choose(item)}>{item === "mergers" ? "M&A" : text(item)}</button>)}
+        {(["legislation", "constitutional", "lobbying", "legal", "mergers"] as View[]).map(item => (
+          <button
+            type="button"
+            key={item}
+            aria-pressed={view === item}
+            onClick={() => choose(item)}
+          >
+            {item === "mergers"
+              ? "M&A"
+              : item === "constitutional"
+                ? `Constitutional${model.ruleRevisions.length ? ` (${model.ruleRevisions.length})` : ""}`
+                : text(item)}
+          </button>
+        ))}
       </div>
 
       {view === "legislation" && <div className="world-os-politics-stack">
+        {markers.length > 0 && timelineSection}
         <article className="world-os-workspace-card"><header><div><p className="world-os-kicker">Legislative lifecycle</p><h3>Bills</h3></div></header>
           <WorkspaceTable caption="Bills" rows={model.bills as EvidenceRow[]} empty={model.configuration.politicsEnabled ? "No bills are committed at this tick." : "Politics is disabled for this run."} columns={[
             { key: "title", label: "Bill", render: row => text(row.title, `Bill ${row.id}`) },
@@ -95,6 +234,101 @@ export function PoliticsLawWorkspace() {
             ]} />
           </article>
         </div>
+      </div>}
+
+      {view === "constitutional" && <div className="world-os-politics-stack">
+        {timelineSection}
+        <article className="world-os-workspace-card">
+          <header>
+            <div>
+              <p className="world-os-kicker">Immutable provenance ledger</p>
+              <h3>Constitutional rule revisions</h3>
+            </div>
+          </header>
+          <WorkspaceTable
+            caption="Constitutional rule revisions"
+            rows={model.ruleRevisions as EvidenceRow[]}
+            empty="No constitutional rule revisions are enacted at this tick."
+            columns={[
+              {
+                key: "revision",
+                label: "Revision",
+                render: row => (
+                  <span className="world-os-revision-cell" title={String(row.revision_key ?? `rev-${row.id}`)}>
+                    <code>#{String(row.id)}</code>
+                    <code className="world-os-sha-code">{shortSha(row.revision_sha256)}</code>
+                  </span>
+                ),
+              },
+              { key: "pack", label: "Domain Pack", render: row => <span className="world-os-pack-pill">{text(row.pack_name)}</span> },
+              { key: "rule", label: "Parameter", render: row => <code>{String(row.rule_key ?? "—")}</code> },
+              {
+                key: "shift",
+                label: "Shift",
+                render: row => `${formatRuleValue(row.previous_value)} → ${formatRuleValue(row.new_value)}`,
+              },
+              {
+                key: "lag",
+                label: "Enacted / Effective",
+                render: row => `${tick(row.enacted_tick)} (+${row.effective_lag_ticks ?? "?"}t) → ${tick(row.effective_tick)}`,
+              },
+              { key: "status", label: "Status", render: row => text(row.status) },
+              {
+                key: "guardrails",
+                label: "Guardrails",
+                render: row => (row.conservation_checked && row.bounds_checked ? "Bounds & zero-sum OK" : "Pending"),
+              },
+              {
+                key: "provenance",
+                label: "Causal provenance",
+                render: row => {
+                  const targetEvent = row.applied_event_id ?? row.enacted_event_id ?? row.vote_event_id ?? row.introduced_event_id;
+                  const href = eventInvestigationUrl(targetEvent);
+                  const unsealedIds = Array.isArray(row.lobbying_message_ids) ? row.lobbying_message_ids : [];
+                  const sealedCount = Number(row.sealed_lobbying_count ?? 0);
+                  return (
+                    <span className="world-os-provenance-links">
+                      {href ? <Link to={href}>Event #{String(targetEvent)} ↗</Link> : <span>—</span>}
+                      {unsealedIds.length > 0 && (
+                        <span className="world-os-pack-pill">{unsealedIds.length} unsealed DM</span>
+                      )}
+                      {sealedCount > 0 && (
+                        <span className="world-os-pack-pill">{sealedCount} sealed DM</span>
+                      )}
+                    </span>
+                  );
+                },
+              },
+            ]}
+          />
+        </article>
+        <article className="world-os-workspace-card">
+          <header>
+            <div>
+              <p className="world-os-kicker">Declarative fail-closed guardrails</p>
+              <h3>Governable parameter registry</h3>
+            </div>
+            <span className="world-os-pack-pill">{registryRows.length} parameters</span>
+          </header>
+          <WorkspaceTable
+            caption="Governable parameter registry"
+            rows={registryRows as unknown as EvidenceRow[]}
+            empty="Governable parameter registry metadata is unavailable for this run."
+            columns={[
+              { key: "pack", label: "Domain Pack", render: row => <span className="world-os-pack-pill">{text(row.pack_name)}</span> },
+              { key: "key", label: "Rule key", render: row => <code>{String(row.rule_key ?? "—")}</code> },
+              { key: "type", label: "Type", render: row => String(row.value_type ?? "—") },
+              { key: "default", label: "Default", render: row => formatRuleValue(row.default_value) },
+              { key: "bounds", label: "Constitutional bounds", render: row => formatRuleBounds(row) },
+              { key: "lag", label: "Min lag", render: row => `+${row.min_effective_lag_ticks ?? 1}t` },
+              {
+                key: "invariant",
+                label: "Conservation invariant",
+                render: row => <span className="world-os-invariant-text">{String(row.conservation_invariant ?? "—")}</span>,
+              },
+            ]}
+          />
+        </article>
       </div>}
 
       {view === "lobbying" && <article className="world-os-workspace-card">

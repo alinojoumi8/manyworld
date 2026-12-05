@@ -752,6 +752,30 @@ def execute_prepared_fork(prepared: Mapping[str, Any]) -> dict[str, Any]:
                 importance=2.0,
             )
             child_world.store.commit()
+        if clean_overrides and child_world.store.query_one(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rule_revisions'"
+        ):
+            fork_rule_keys: list[str] = []
+            for (sec, field), rkey in (
+                (("banks", "reserve_requirement_bps"), "banking.reserve_requirement_bps"),
+                (("government", "tax_rate_bps"), "tax_rate_bps"),
+                (("government", "unemployment_benefit_cents"), "unemployment_benefit_cents"),
+                (("cognition", "flash_cost_cents"), "cognition.flash_cost_cents"),
+                (("cognition", "premium_cap_fraction"), "cognition.premium_cap_fraction"),
+                (("cognition", "study_cost_cents"), "cognition.study_cost_cents"),
+                (("communications", "unseal_lag_ticks"), "communications.unseal_lag_ticks"),
+            ):
+                sec_map = clean_overrides.get(sec)
+                if isinstance(sec_map, Mapping) and field in sec_map:
+                    fork_rule_keys.append(rkey)
+            if fork_rule_keys:
+                marks = ",".join("?" for _ in fork_rule_keys)
+                child_world.store.execute(
+                    f"UPDATE rule_revisions SET status='superseded' "
+                    f"WHERE status='active' AND applied_tick<=? AND rule_key IN ({marks})",
+                    (int(resolved_fork_tick), *fork_rule_keys),
+                )
+                child_world.store.commit()
 
         paused_reason: str | None = None
         if advance_ticks > 0:

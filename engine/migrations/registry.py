@@ -23,6 +23,7 @@ from . import (
     v027_urban_development,
     v028_frontier,
     v029_memories_fts,
+    v030_constitutional_rule_revisions,
 )
 
 
@@ -107,6 +108,11 @@ _MIGRATIONS = (
     Migration.create(
         29, v029_memories_fts.NAME, v029_memories_fts.SQL,
         verify=v029_memories_fts.verify, apply_fn=v029_memories_fts.apply,
+    ),
+    Migration.create(
+        30, v030_constitutional_rule_revisions.NAME,
+        v030_constitutional_rule_revisions.SQL,
+        verify=v030_constitutional_rule_revisions.verify,
     ),
 )
 
