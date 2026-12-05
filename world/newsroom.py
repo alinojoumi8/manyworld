@@ -8,8 +8,10 @@ heard become observations → memory → beliefs. This is the rumor medium.
 """
 from __future__ import annotations
 
+import asyncio
 from bisect import bisect_left
 from collections import deque
+from functools import lru_cache
 from itertools import accumulate
 import json
 import math
@@ -665,6 +667,9 @@ class Conversations:
         for topic_slot, (a, b) in enumerate(pairs):
             await self._converse(tick, a, b, topic_slot=topic_slot)
             count += 1
+            # A scripted completion need not suspend. Yield only after the
+            # conversation's atomic writes and recent-line state are complete.
+            await asyncio.sleep(0)
         return count
 
     def _sample_pairs(self, tick: int, k: int) -> list[tuple[int, int]]:
@@ -1170,32 +1175,33 @@ class Conversations:
     def _line_key(text: str) -> str:
         return _LINE_KEY_RE.sub(" ", text.lower()).strip()
 
+    @staticmethod
+    @lru_cache(maxsize=2048)
+    def _line_parts(
+        text: str,
+    ) -> tuple[str, frozenset[str], frozenset[tuple[str, str, str]]]:
+        # Cache immutable text features, never a world or its mutable history.
+        # Conversation lines are capped at 300 characters at admission.
+        key = Conversations._line_key(text)
+        if not key:
+            return ("", frozenset(), frozenset())
+        tokens = key.split()
+        shingles = (
+            frozenset(zip(tokens, tokens[1:], tokens[2:]))
+            if len(tokens) >= 3
+            else frozenset()
+        )
+        return (key, frozenset(tokens), shingles)
+
     def _similarity_features(
         self, text: str
     ) -> tuple[str, frozenset[str], frozenset[tuple[str, str, str]]]:
-        cached = self._similarity_cache.get(text)
-        if cached is not None:
-            return cached
-        key = self._line_key(text)
-        if not key:
-            features = ("", frozenset(), frozenset())
-        else:
-            tokens = key.split()
-            token_set = frozenset(tokens)
-            shingles = (
-                frozenset(zip(tokens, tokens[1:], tokens[2:]))
-                if len(tokens) >= 3
-                else frozenset()
-            )
-            features = (key, token_set, shingles)
-        if len(self._similarity_cache) >= 4096:
-            self._similarity_cache.clear()
-        self._similarity_cache[text] = features
-        return features
+        return self._line_parts(text)
 
     def _prior_similarity_index(self, prior_lines: list[str]):
+        cache = self.__dict__.setdefault("_prior_index_cache", {})
         cache_key = tuple(prior_lines)
-        cached = self._prior_index_cache.get(cache_key)
+        cached = cache.get(cache_key)
         if cached is not None:
             return cached
         prior_keys: set[str] = set()
@@ -1230,9 +1236,9 @@ class Conversations:
             prior_shingle_lens,
             shingle_postings,
         )
-        if len(self._prior_index_cache) >= 16:
-            self._prior_index_cache.clear()
-        self._prior_index_cache[cache_key] = built
+        if len(cache) >= 16:
+            cache.clear()
+        cache[cache_key] = built
         return built
 
     def _too_similar(self, text: str, prior_lines: list[str], *, _prior_index=None) -> bool:
@@ -1364,7 +1370,10 @@ class Conversations:
         )
         total = len(openings) * len(effects) * len(endings)
         start = (tick * 1009 + speaker * 13) % total
-        prior_index = self._prior_similarity_index(avoid_texts) if avoid_texts else None
+        prior_index = (
+            self._prior_similarity_index(avoid_texts)
+            if len(avoid_texts) > 24 else None
+        )
         for offset in range(total):
             index = (start + offset) % total
             opening_index, remainder = divmod(
@@ -1374,9 +1383,14 @@ class Conversations:
                 f"{partner_name}, {openings[opening_index]} "
                 f"{effects[effect_index]} {endings[ending_index]}"
             )[:300]
-            if (not self._previously_said(candidate, avoid_texts, _prior_index=prior_index)
-                    and not self._has_ungrounded_detail(candidate)):
-                return candidate
+            if not self._has_ungrounded_detail(candidate):
+                already_said = (
+                    self._previously_said(candidate, avoid_texts, _prior_index=prior_index)
+                    if prior_index is not None
+                    else self._previously_said(candidate, avoid_texts)
+                )
+                if not already_said:
+                    return candidate
         return (
             f"{partner_name}, day {tick} still leaves jobs, prices, credit, "
             f"and confidence open to different readings."
@@ -1393,9 +1407,11 @@ class Conversations:
         return not bool(_CAUTIOUS_MODAL_RE.search(lowered))
 
     def _previously_said(self, text: str, prior_lines: list[str], *, _prior_index=None) -> bool:
-        if self._similarity_features(text)[0] in self._used_line_keys:
+        if self._line_key(text) in self._used_line_keys:
             return True
-        return self._too_similar(text, prior_lines, _prior_index=_prior_index)
+        if _prior_index is not None:
+            return self._too_similar(text, prior_lines, _prior_index=_prior_index)
+        return self._too_similar(text, prior_lines)
 
     def _shared_topic(self, tick: int, a_id: int | None = None,
                       b_id: int | None = None, *, topic_slot: int = 0) -> Optional[str]:

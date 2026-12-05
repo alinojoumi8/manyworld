@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from engine.semantics import semantics_version
@@ -35,6 +36,7 @@ from .budget import (
 )
 from .completion_guard import CompletionGuard
 from .readiness import ProviderConfigurationError, openrouter_route_error, validate_llm_config
+from .replay_attestation import ReplayCallJournal
 from .decision_config import decision_policy
 from .decisions import DECISIONS_CONTRACT, canonical_json, decision_hash, response_error, validate_evaluation
 from .replay_store import (
@@ -169,7 +171,11 @@ class Gateway:
         self._replay_event_id_map: dict[int, int] = {}
         self._replay_exact_key_count = 0
         self._replay_compatibility_fallback_count = 0
-        self._replay_consumed_calls: list[tuple[int, str, str]] = []
+        replay_path = getattr(store, "path", None) if self.replay else None
+        journal_directory = (
+            Path(replay_path).parent
+            if replay_path and str(replay_path) != ":memory:" else None)
+        self._replay_consumed_calls = ReplayCallJournal(journal_directory)
         self._live_dispatch_count = 0
         # Per-tick durable-lookup shortcut: when a tick starts with zero prior
         # llm_calls rows, track keys inserted this tick so fresh calls skip
@@ -200,10 +206,13 @@ class Gateway:
         self.replay_conn = None
         replay_snapshot = self._replay_snapshot
         self._replay_snapshot = None
-        if replay_snapshot is not None:
-            replay_snapshot.close()
-        elif replay_conn is not None:
-            replay_conn.close()
+        try:
+            if replay_snapshot is not None:
+                replay_snapshot.close()
+            elif replay_conn is not None:
+                replay_conn.close()
+        finally:
+            self._replay_consumed_calls.close()
 
     @contextmanager
     def replay_admission(self, name: str):
@@ -217,7 +226,7 @@ class Gateway:
             "event_map": dict(self._replay_event_id_map),
             "exact": self._replay_exact_key_count,
             "fallback": self._replay_compatibility_fallback_count,
-            "consumed": list(self._replay_consumed_calls),
+            "consumed": len(self._replay_consumed_calls),
             "governor": (
                 self.governor._last_call_id,
                 self.governor._total_spend_usd,
@@ -240,7 +249,7 @@ class Gateway:
             self._replay_event_id_map.update(snapshot["event_map"])
             self._replay_exact_key_count = snapshot["exact"]
             self._replay_compatibility_fallback_count = snapshot["fallback"]
-            self._replay_consumed_calls[:] = snapshot["consumed"]
+            self._replay_consumed_calls.truncate(snapshot["consumed"])
             (
                 self.governor._last_call_id,
                 self.governor._total_spend_usd,
@@ -253,7 +262,7 @@ class Gateway:
             raise
 
     def replay_execution_stats(self) -> dict[str, Any]:
-        """Attest what this in-memory replay execution actually consumed."""
+        """Attest what this replay execution consumed without retaining its payloads in RAM."""
         return compute_replay_execution_stats(self)
 
     @property

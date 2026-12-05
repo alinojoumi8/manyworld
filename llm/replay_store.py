@@ -367,7 +367,7 @@ def lookup_recorded_call(
 
 
 def compute_replay_execution_stats(gateway: Any) -> dict[str, Any]:
-    """Attest what an in-memory replay execution actually consumed."""
+    """Attest what a replay execution consumed without retaining its payloads in RAM."""
     if not gateway.replay or gateway.replay_conn is None:
         raise RuntimeError("replay execution stats require an open replay source")
     placeholders = ",".join("?" for _ in REPLAY_OPERATIONAL_PURPOSES)
@@ -375,61 +375,18 @@ def compute_replay_execution_stats(gateway: Any) -> dict[str, Any]:
         "SELECT * FROM llm_calls WHERE COALESCE(purpose,'') NOT IN "
         f"({placeholders}) ORDER BY id",
         tuple(sorted(REPLAY_OPERATIONAL_PURPOSES)),
-    ).fetchall()
-    expected = [
+    )
+    expected = (
         (int(row["id"]), _logical_replay_call(row), str(row["purpose"] or ""))
         for row in rows
-    ]
-    consumed = list(gateway._replay_consumed_calls)
-    expected_ids = {item[0] for item in expected}
-    consumed_ids = [item[0] for item in consumed]
-    duplicate_consumptions = len(consumed_ids) - len(set(consumed_ids))
-
-    def purpose_counts(items: list[tuple[int, str, str]]) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        for _call_id, _logical, purpose in items:
-            counts[purpose] = counts.get(purpose, 0) + 1
-        return dict(sorted(counts.items()))
-
-    oracle_expected = [
-        logical for _call_id, logical, purpose in expected
-        if purpose in {"oracle_plan", "oracle"}
-    ]
-    oracle_consumed = [
-        logical for _call_id, logical, purpose in consumed
-        if purpose in {"oracle_plan", "oracle"}
-    ]
-    missing = expected_ids - set(consumed_ids)
-    unexpected = set(consumed_ids) - expected_ids
+    )
     return {
-        "schema_version": 1,
-        "source_nonoperational_calls": len(expected),
-        "consumed_source_calls": len(consumed),
-        "source_logical_calls_sha256": _logical_replay_digest(
-            [item[1] for item in expected]),
-        "consumed_logical_calls_sha256": _logical_replay_digest(
-            [item[1] for item in consumed]),
-        "source_purpose_counts": purpose_counts(expected),
-        "consumed_purpose_counts": purpose_counts(consumed),
-        "oracle_source_calls": len(oracle_expected),
-        "oracle_consumed_calls": len(oracle_consumed),
-        "oracle_source_calls_sha256": _logical_replay_digest(oracle_expected),
-        "oracle_consumed_calls_sha256": _logical_replay_digest(oracle_consumed),
+        **gateway._replay_consumed_calls.execution_stats(expected),
         "exact_key_matches": gateway._replay_exact_key_count,
         "compatibility_fallback_matches": gateway._replay_compatibility_fallback_count,
         "compatibility_fallback_count": gateway._replay_compatibility_fallback_count,
         "allow_compatibility_fallback": bool(gateway.allow_compatibility_fallback),
         "live_dispatch_count": gateway._live_dispatch_count,
-        "missing_source_calls": len(missing),
-        "unexpected_source_calls": len(unexpected),
-        "duplicate_source_consumptions": duplicate_consumptions,
-        "all_nonoperational_calls_consumed_once": bool(
-            not missing and not unexpected and duplicate_consumptions == 0
-            and len(expected) == len(consumed)),
-        "all_oracle_calls_consumed_once": bool(
-            len(oracle_expected) == len(oracle_consumed)
-            and _logical_replay_digest(oracle_expected)
-            == _logical_replay_digest(oracle_consumed)),
     }
 
 
