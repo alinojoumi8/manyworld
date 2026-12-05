@@ -131,8 +131,12 @@ class HostedRuntimeConfig:
     recovery_mode: str = "snapshot"
     litestream_config: Path | None = None
     litestream_binary: str = "litestream"
+    instance_id: str | None = None
+    trusted_proxies: tuple[str, ...] = ()
+    worker_mode: str = "inprocess"
 
     def __post_init__(self) -> None:
+        from server.request_limits import parse_trusted_proxies
         _require_absolute_path(self.run_directory, "hosted run_directory")
         _require_absolute_path(self.snapshot_directory, "hosted snapshot_directory")
         if _paths_equivalent(self.run_directory, self.snapshot_directory):
@@ -140,11 +144,16 @@ class HostedRuntimeConfig:
         _bounded_int(self.writer_lease_seconds, "writer_lease_seconds", 5, 3_600)
         if self.recovery_mode not in {"snapshot", "litestream"}:
             raise ValueError("recovery_mode must be snapshot or litestream")
+        if self.worker_mode not in {"inprocess", "process"}:
+            raise ValueError("worker_mode must be inprocess or process")
         minimum_interval = 0 if self.recovery_mode == "litestream" else 1
         _bounded_int(self.snapshot_interval_ticks, "snapshot_interval_ticks", minimum_interval, 1_000_000)
         _bounded_int(self.shutdown_grace_seconds, "shutdown_grace_seconds", 1, 3_600)
         if self.snapshot_keep_last != 0:
             _bounded_int(self.snapshot_keep_last, "snapshot_keep_last", 2, 10_000)
+        if self.instance_id is not None and (not self.instance_id.strip() or len(self.instance_id) > 200):
+            raise ValueError("hosted instance_id must be 1 to 200 characters")
+        parse_trusted_proxies(self.trusted_proxies)
         if self.checkpoint_directory is not None:
             _require_absolute_path(self.checkpoint_directory, "checkpoint_directory")
             if _paths_overlap(self.checkpoint_directory, self.run_directory):
@@ -226,6 +235,7 @@ class HostedConfig:
                 "storage_policy": self.runtime.storage_policy.as_dict() if self.runtime.storage_policy else None,
                 "snapshot_keep_last": self.runtime.snapshot_keep_last,
                 "recovery_mode": self.runtime.recovery_mode,
+                "worker_mode": self.runtime.worker_mode,
             },
         }
 
@@ -433,9 +443,31 @@ def load_hosted_config(path: str | Path, *, environ: Mapping[str, str] | None = 
     _reject_unknown(
         runtime,
         {"run_directory", "snapshot_directory", "writer_lease_seconds", "snapshot_interval_ticks", "shutdown_grace_seconds",
-         "checkpoint_directory", "storage_policy", "snapshot_keep_last", "recovery_mode", "litestream_config", "litestream_binary"},
+         "checkpoint_directory", "storage_policy", "snapshot_keep_last", "recovery_mode", "litestream_config",
+         "litestream_binary", "instance_id", "trusted_proxies", "worker_mode"},
         label="runtime config",
     )
+    raw_worker_mode = runtime.get("worker_mode")
+    if raw_worker_mode is None:
+        worker_mode = environment.get("AGENT_ECONOMY_WORKER_MODE", "").strip() or "inprocess"
+    else:
+        worker_mode = str(raw_worker_mode).strip()
+    raw_proxies = runtime.get("trusted_proxies")
+    if raw_proxies is None:
+        env_proxies = environment.get("AGENT_ECONOMY_TRUSTED_PROXIES", "").strip()
+        trusted_proxies = tuple(item.strip() for item in env_proxies.split(",") if item.strip())
+    elif isinstance(raw_proxies, str):
+        trusted_proxies = tuple(item.strip() for item in raw_proxies.split(",") if item.strip())
+    elif isinstance(raw_proxies, (list, tuple)):
+        trusted_proxies = tuple(str(item).strip() for item in raw_proxies if str(item).strip())
+    else:
+        raise ValueError("hosted runtime.trusted_proxies must be a list or comma-separated string")
+    raw_instance_id = runtime.get("instance_id")
+    if raw_instance_id is None:
+        env_instance_id = environment.get("AGENT_ECONOMY_HOSTED_INSTANCE_ID", "").strip()
+        instance_id = env_instance_id or None
+    else:
+        instance_id = str(raw_instance_id).strip() or None
     public_url = _resolve_exact_env_reference(
         root.get("public_base_url", "http://127.0.0.1:8000"),
         environment,
@@ -482,6 +514,9 @@ def load_hosted_config(path: str | Path, *, environ: Mapping[str, str] | None = 
             litestream_config=(_path(runtime["litestream_config"], label="litestream_config")
                                if runtime.get("litestream_config") is not None else None),
             litestream_binary=runtime.get("litestream_binary", "litestream"),
+            instance_id=instance_id,
+            trusted_proxies=trusted_proxies,
+            worker_mode=worker_mode,
         ),
     )
 
@@ -625,7 +660,7 @@ def create_supervisor(
     catalog: Any = None,
     artifact_store: Any = None,
     profiles: Mapping[str, Any] | None = None,
-    instance_id: str = "hosted-supervisor",
+    instance_id: str | None = None,
     max_loaded_runs: int = 32,
 ):
     from .supervisor import HostedRunSupervisor
@@ -638,7 +673,7 @@ def create_supervisor(
         resolved_store,
         work_root=config.runtime.run_directory,
         profiles=dict(profiles or default_hosted_profiles()),
-        instance_id=instance_id,
+        instance_id=instance_id or config.runtime.instance_id,
         max_loaded_runs=max_loaded_runs,
         lease_ttl_seconds=config.runtime.writer_lease_seconds,
         snapshot_interval_ticks=config.runtime.snapshot_interval_ticks,
@@ -647,6 +682,7 @@ def create_supervisor(
         storage_policy=config.runtime.storage_policy,
         snapshot_keep_last=config.runtime.snapshot_keep_last,
         streaming_backup=create_litestream_backup(config.runtime),
+        worker_mode=config.runtime.worker_mode,
     )
 
 
@@ -748,6 +784,8 @@ def create_hosted_application(
         supervisor=resolved_supervisor,
         readiness_checks=checks,
         lifespan=hosted_lifespan,
+        public_base_url=config.public_base_url,
+        trusted_proxies=config.runtime.trusted_proxies,
     )
     app.state.database_pools = tuple(owned_pools)
     return app

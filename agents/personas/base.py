@@ -15,6 +15,8 @@ import random
 from dataclasses import dataclass, field
 from typing import Optional
 
+from engine.personal_names import FIRST_NAMES, LAST_NAMES
+
 # Synthetic occupation heuristic:
 # (weight, median annual income $, min age, max age).
 OCCUPATIONS = [
@@ -35,14 +37,6 @@ OCCUPATIONS = [
     ("student",        0.06, 14_000, 18, 27),
     ("civil_servant",  0.05, 62_000, 24, 64),
 ]
-
-FIRST_NAMES = ("Ada Ben Carmen Devi Ezra Fiona Gus Hana Iris Jamal Kira Leo Mara Nate "
-               "Omar Priya Quinn Rosa Sam Tara Uma Vic Wren Xu Yara Zane Amir Bea Cole "
-               "Dara Enzo Faye Gita Hugo Ivy Jonas Kai Lena Milo Nadia Otis Pia Rhea "
-               "Silas Thea Ugo Vera Wade Ximena Yusuf Zoe").split()
-LAST_NAMES = ("Nguyen Patel Garcia Cohen Okafor Ahmed Rossi Kim Silva Haddad Novak Tan "
-              "Diaz Ford Ivanov Mensah Reyes Bauer Costa Adeyemi Larsen Popov Farah "
-              "Bianchi Sato Weber Khan Moreau Vargas Holm").split()
 
 TRAITS = ("cautious optimistic frugal impulsive analytical gregarious skeptical trusting "
           "ambitious risk-averse contrarian herd-following stoic anxious").split()

@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
-from engine.store import ReadOnlyReplaySnapshot, open_read_only_connection
+from engine.store import ReadOnlyReplaySnapshot, load_json, open_read_only_connection
 from engine.storage_policy import StoragePolicy
 from .adapters import Adapter, AdapterHTTPError, AdapterResult, AdapterTimeoutError, build_adapters
 from .completion_guard import BudgetExceeded, CompletionGuard
@@ -1331,15 +1331,22 @@ class Gateway:
             if error:
                 return error
             # Bind the upstream revision across restarts, not just one process.
+            # Read request_json through Store so compressed BLOB payloads decode
+            # transparently instead of failing SQL json_extract.
             if target.provider not in {"scripted", "mock"}:
                 for row in self.store.query(
-                        "SELECT response_json FROM llm_calls WHERE provider=? AND model=? "
-                        "AND json_extract(request_json,'$.contract')=? ORDER BY id LIMIT 1",
-                        (target.provider, target.model, DECISIONS_CONTRACT)):
+                        "SELECT request_json, response_json FROM llm_calls "
+                        "WHERE provider=? AND model=? ORDER BY id",
+                        (target.provider, target.model)):
+                    request_doc = load_json(row["request_json"], None)
+                    if not (isinstance(request_doc, dict)
+                            and request_doc.get("contract") == DECISIONS_CONTRACT):
+                        continue
                     recorded = json.loads(row["response_json"] or "{}")
                     previous, valid = self._parse(recorded.get("text", ""))
                     if valid and previous.get("model") != value["model"]:
                         return "resolved evaluation model changed during the run"
+                    break
             return None
 
         reservation = 0.0

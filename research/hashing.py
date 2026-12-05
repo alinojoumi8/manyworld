@@ -50,12 +50,9 @@ def _contract_for_database(database: Any) -> dict:
     except (sqlite3.Error, TypeError, ValueError, json.JSONDecodeError):
         semantics = 0
         config = {}
-    if config.get("frontier", {}).get("version") == 1:
-        return load_hash_contract(FRONTIER_CONTRACT_PATH)
     if semantics >= 13 and config.get("urban_development", {}).get("enabled"):
         return load_hash_contract(URBAN_CONTRACT_PATH)
-    return load_hash_contract(POPULATION_CONTRACT_PATH if semantics >= 21 else
-                              CURRENT_CONTRACT_PATH if semantics >= 20 else
+    return load_hash_contract(CURRENT_CONTRACT_PATH if semantics >= 20 else
                               V6_CONTRACT_PATH if semantics >= 19 else
                               V5_CONTRACT_PATH if semantics >= 18 else
                               V4_CONTRACT_PATH if semantics >= 17 else

@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -87,8 +88,11 @@ class ReadOnlyReplaySnapshot:
         self.conn: sqlite3.Connection | None = None
         self._closed = False
 
+        temp_dir = os.environ.get("AGENT_ECONOMY_TEMP_DIR") or None
+        if temp_dir:
+            Path(temp_dir).mkdir(parents=True, exist_ok=True)
         descriptor, temporary_name = tempfile.mkstemp(
-            prefix="agent-economy-replay-", suffix=".sqlite3")
+            prefix="agent-economy-replay-", suffix=".sqlite3", dir=temp_dir)
         os.close(descriptor)
         self.path = Path(temporary_name)
         source: sqlite3.Connection | None = None
@@ -166,6 +170,9 @@ class Store:
         self.read_only = bool(read_only)
         self.compress_payloads = False
         self._closed = False
+        self._event_phase_override: Optional[str] = None
+        self._savepoint_depth = 0
+        self._lock = threading.RLock()
         if existing_only:
             if read_only:
                 raise ValueError("existing_only and read_only are mutually exclusive")
@@ -210,21 +217,41 @@ class Store:
         store.read_only = True
         store.compress_payloads = False
         store._closed = False
+        store._event_phase_override = None
+        store._savepoint_depth = 0
+        store._lock = threading.RLock()
         store.conn = connection
         return store
 
+    def _op_lock(self) -> threading.RLock:
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._lock = lock
+        return lock
+
+    @contextmanager
+    def transaction_lock(self):
+        """Serialize multi-statement operations sharing this SQLite connection across threads."""
+        with self._op_lock():
+            yield
+
     # ── raw helpers ──────────────────────────────────────────────────────────
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
-        return self.conn.execute(sql, tuple(params))
+        with self._op_lock():
+            return self.conn.execute(sql, tuple(params))
 
     def executemany(self, sql: str, seq: Iterable[Iterable[Any]]) -> sqlite3.Cursor:
-        return self.conn.executemany(sql, [tuple(p) for p in seq])
+        with self._op_lock():
+            return self.conn.executemany(sql, [tuple(p) for p in seq])
 
     def query(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
-        return self.conn.execute(sql, tuple(params)).fetchall()
+        with self._op_lock():
+            return self.conn.execute(sql, tuple(params)).fetchall()
 
     def query_one(self, sql: str, params: Iterable[Any] = ()) -> Optional[sqlite3.Row]:
-        return self.conn.execute(sql, tuple(params)).fetchone()
+        with self._op_lock():
+            return self.conn.execute(sql, tuple(params)).fetchone()
 
     def scalar(self, sql: str, params: Iterable[Any] = (), default=None):
         row = self.query_one(sql, params)
@@ -243,63 +270,76 @@ class Store:
         quoted_keys = ",".join(_quote_identifier(k) for k in keys)
         sql = (f"INSERT INTO {_quote_identifier(table)} "
                f"({quoted_keys}) VALUES ({placeholders})")
-        cur = self.conn.execute(sql, tuple(cols[k] for k in keys))
-        return int(cur.lastrowid)
+        with self._op_lock():
+            cur = self.conn.execute(sql, tuple(cols[k] for k in keys))
+            return int(cur.lastrowid)
 
     def update(self, table: str, id_val: int, **cols) -> None:
         if not cols:
             return
         assigns = ",".join(f"{_quote_identifier(k)}=?" for k in cols)
         params = list(cols.values()) + [id_val]
-        self.conn.execute(
-            f"UPDATE {_quote_identifier(table)} SET {assigns} WHERE id=?", params)
+        with self._op_lock():
+            self.conn.execute(
+                f"UPDATE {_quote_identifier(table)} SET {assigns} WHERE id=?", params)
 
     def commit(self) -> None:
-        self.conn.commit()
+        with self._op_lock():
+            if getattr(self, "_savepoint_depth", 0) > 0:
+                # Never shatter an enclosing SQLite SAVEPOINT from nested helpers;
+                # the outermost savepoint commits atomically on RELEASE.
+                return
+            self.conn.commit()
 
     @contextmanager
     def savepoint(self, name: str):
         safe = "".join(ch for ch in name if ch.isalnum() or ch == "_")
         if not safe:
             raise ValueError("savepoint name must contain an alphanumeric character")
-        self.conn.execute(f"SAVEPOINT {safe}")
-        try:
-            yield
-        except BaseException:
-            self.conn.execute(f"ROLLBACK TO {safe}")
-            self.conn.execute(f"RELEASE {safe}")
-            raise
-        else:
-            self.conn.execute(f"RELEASE {safe}")
+        with self._op_lock():
+            self.conn.execute(f"SAVEPOINT {safe}")
+            self._savepoint_depth = getattr(self, "_savepoint_depth", 0) + 1
+            try:
+                yield
+            except BaseException:
+                self._savepoint_depth = max(0, self._savepoint_depth - 1)
+                self.conn.execute(f"ROLLBACK TO {safe}")
+                self.conn.execute(f"RELEASE {safe}")
+                raise
+            else:
+                self._savepoint_depth = max(0, self._savepoint_depth - 1)
+                self.conn.execute(f"RELEASE {safe}")
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            if not self.read_only:
-                self.conn.commit()
-        finally:
-            self.conn.close()
+        with self._op_lock():
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                if not self.read_only:
+                    self.conn.commit()
+            finally:
+                self.conn.close()
 
     # ── run metadata ─────────────────────────────────────────────────────────
     def init_run_meta(self, run_id: str, seed: int, config: dict,
                       parent_run_id: Optional[str] = None, fork_tick: Optional[int] = None) -> None:
-        existing = self.query_one("SELECT id FROM run_meta WHERE id=1")
-        now = _utcnow()
-        if existing:
-            self.conn.execute(
-                "UPDATE run_meta SET run_id=?, seed=?, config_json=?, updated_at=? WHERE id=1",
-                (run_id, seed, json.dumps(config), now),
-            )
-        else:
-            self.conn.execute(
-                "INSERT INTO run_meta (id, run_id, seed, schema_version, config_json, status, "
-                "tick, created_at, updated_at, parent_run_id, fork_tick) "
-                "VALUES (1,?,?,?,?, 'created', 0, ?, ?, ?, ?)",
-                (run_id, seed, SCHEMA_VERSION, json.dumps(config), now, now, parent_run_id, fork_tick),
-            )
-        self.commit()
+        with self._op_lock():
+            existing = self.query_one("SELECT id FROM run_meta WHERE id=1")
+            now = _utcnow()
+            if existing:
+                self.conn.execute(
+                    "UPDATE run_meta SET run_id=?, seed=?, config_json=?, updated_at=? WHERE id=1",
+                    (run_id, seed, json.dumps(config), now),
+                )
+            else:
+                self.conn.execute(
+                    "INSERT INTO run_meta (id, run_id, seed, schema_version, config_json, status, "
+                    "tick, created_at, updated_at, parent_run_id, fork_tick) "
+                    "VALUES (1,?,?,?,?, 'created', 0, ?, ?, ?, ?)",
+                    (run_id, seed, SCHEMA_VERSION, json.dumps(config), now, now, parent_run_id, fork_tick),
+                )
+            self.commit()
 
     def get_meta(self) -> sqlite3.Row:
         return self.query_one("SELECT * FROM run_meta WHERE id=1")
@@ -307,9 +347,10 @@ class Store:
     def set_meta(self, **cols) -> None:
         cols["updated_at"] = _utcnow()
         assigns = ",".join(f"{_quote_identifier(k)}=?" for k in cols)
-        self.conn.execute(
-            f"UPDATE {_quote_identifier('run_meta')} SET {assigns} WHERE id=1",
-            tuple(cols.values()))
+        with self._op_lock():
+            self.conn.execute(
+                f"UPDATE {_quote_identifier('run_meta')} SET {assigns} WHERE id=1",
+                tuple(cols.values()))
 
     @property
     def tick(self) -> int:
@@ -326,11 +367,28 @@ class Store:
             "SELECT next_phase FROM run_meta WHERE id=1", default="NIGHT_CLOSE"))
 
     # ── events: the append-only spine ────────────────────────────────────────
+    @contextmanager
+    def event_phase_override(self, phase: Optional[str]):
+        """Temporarily rewrite default NIGHT_CLOSE event phases at INSERT time.
+
+        Keeps the ``events`` table strictly append-only when action-triggered
+        hooks (such as Semantics-20 estate receipts) invoke helpers whose
+        default phase is ``NIGHT_CLOSE``.
+        """
+        previous = getattr(self, "_event_phase_override", None)
+        self._event_phase_override = phase
+        try:
+            yield
+        finally:
+            self._event_phase_override = previous
+
     def log_event(self, tick: int, kind: str, payload: dict | None = None, *,
                   phase: str | None = None, subject_type: str | None = None,
                   subject_id: int | None = None, importance: float = 1.0) -> int:
+        override = getattr(self, "_event_phase_override", None)
+        effective_phase = override if (override is not None and phase == "NIGHT_CLOSE") else phase
         return self.insert(
-            "events", tick=tick, phase=phase, kind=kind,
+            "events", tick=tick, phase=effective_phase, kind=kind,
             subject_type=subject_type, subject_id=subject_id, importance=importance,
             payload_json=json.dumps(payload or {}), created_at=_utcnow(),
         )

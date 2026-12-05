@@ -336,8 +336,11 @@ def install_external_routes(app: FastAPI, world, *, hosted_safe: bool = False,
                             passport_repository=None) -> None:
     service = world.runtime.external
     commons = world.commons
-    from server.request_limits import OAuthRegistrationLimitMiddleware
-    app.add_middleware(OAuthRegistrationLimitMiddleware)
+    if not hosted_safe:
+        # Hosted mode already installs OAuthRegistrationLimitMiddleware on the
+        # outer control-plane app with configured trusted_proxies.
+        from server.request_limits import OAuthRegistrationLimitMiddleware
+        app.add_middleware(OAuthRegistrationLimitMiddleware)
     from agents.selection_services import SelectionService
     def available_tools(identity):
         # Discovery only inspects policy; ordinary transports need no gateway.

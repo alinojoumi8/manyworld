@@ -44,7 +44,6 @@ from engine.ledger import (
     SYS_INFLOW,
 )
 from engine.semantics import semantics_version
-from engine.population_scenario import PopulationScenario, parse_schedule
 from engine.keyed_random import daily_draw, daily_seed, person_key
 from engine.store import Store, load_json
 from llm.gateway import Gateway, BudgetExceeded, GatewayInterrupted, ProviderUnavailable
@@ -87,7 +86,6 @@ class World:
         self.storage_policy = StoragePolicy.from_mapping(config.get("storage_policy"))
         self.storage_guard = None  # optional hosted tenant-budget check
         self.engine_semantics_version = semantics_version(config, default=2)
-        population_schedule = parse_schedule(config, self.engine_semantics_version)
         self.phases = phase_names_for_semantics(self.engine_semantics_version)
         seed = int(config.get("seed", 42))
         self.engine_prng = random.Random(seed)
@@ -97,10 +95,11 @@ class World:
         cfg = dict(config)
         cfg["replay"] = replay
         self.economy = Economy(store, config, self.engine_prng, self.lifecycle_prng)
-        self.population_scenario = (PopulationScenario(self.economy, population_schedule)
-                                    if self.engine_semantics_version >= 21 else None)
+        self.population_scenario = None
         self.gateway = Gateway(store, cfg, completion_guard=completion_guard)
-        self.runtime = AgentRuntime(self.economy, self.gateway, config)
+        self.runtime = AgentRuntime(
+            self.economy, self.gateway, config, commons_factory=CommonsService
+        )
         self.commons = CommonsService(self.economy, self.runtime.mem)
         self.communication_delivery = CommunicationDelivery(store, config)
         self.metrics = Metrics(
@@ -141,39 +140,37 @@ class World:
             operational_log(logger, logging.DEBUG, "world.initialize.skipped",
                             run_id=self.gateway.run_id, tick=self.store.tick)
             return
-        # Fresh R21 runs ingest verified supports before genesis. Replays remove
-        # the mutable manifest path and restore these rows from the source DB.
-        if self.config.get("dataset_manifest"):
-            from research.datasets import ingest_manifest
-            ingest_manifest(self.store, self.config["dataset_manifest"])
-        from research.r21 import R21Calibration
-        calibration = R21Calibration(
-            self.store, self.config, int(self.config.get("seed", 42)))
-        Genesis(
-            self.economy, self.config, self.persona_prng,
-            calibration=calibration).build()
-        if self.config.get("behavioral_fixture", {}).get("enabled"):
-            from world.behavioral_fixture import BehavioralFixtureSeeder
-            BehavioralFixtureSeeder(self.economy, self.config).seed()
-        if self.config.get("spec_closure_fixture", {}).get("enabled"):
-            from world.spec_closure_fixture import SpecClosureFixtureSeeder
-            SpecClosureFixtureSeeder(self.economy, self.config).seed()
-        from engine.personal_names import assign_personal_names
-        assign_personal_names(self.store, self.config, 0)
-        self.economy.frontier.run_nightly(0)
-        self.economy.cognition.seed_world(0)
-        self.shocks.load_from_config()
-        if self.population_scenario is not None:
-            self.population_scenario.declare()
-        ok, diag = self.economy.ledger.reconcile()
-        if not ok:
-            raise ReconciliationError(f"genesis does not reconcile: {diag}")
-        self.metrics.snapshot(0)
-        self.store.set_meta(status="paused", tick=0)
-        if self.engine_semantics_version >= 7:
-            # Genesis consumes the persona stream. Persist it immediately so a
-            # resume before tick 1 cannot reset arrival identities.
-            self._save_prng_state()
+        with self.store.savepoint("world_initialize"):
+            # Fresh R21 runs ingest verified supports before genesis. Replays remove
+            # the mutable manifest path and restore these rows from the source DB.
+            if self.config.get("dataset_manifest"):
+                from research.datasets import ingest_manifest
+                ingest_manifest(self.store, self.config["dataset_manifest"])
+            from research.r21 import R21Calibration
+            calibration = R21Calibration(
+                self.store, self.config, int(self.config.get("seed", 42)))
+            Genesis(
+                self.economy, self.config, self.persona_prng,
+                calibration=calibration).build()
+            if self.config.get("behavioral_fixture", {}).get("enabled"):
+                from world.behavioral_fixture import BehavioralFixtureSeeder
+                BehavioralFixtureSeeder(self.economy, self.config).seed()
+            if self.config.get("spec_closure_fixture", {}).get("enabled"):
+                from world.spec_closure_fixture import SpecClosureFixtureSeeder
+                SpecClosureFixtureSeeder(self.economy, self.config).seed()
+            from engine.personal_names import assign_personal_names
+            assign_personal_names(self.store, self.config, 0)
+            self.economy.cognition.seed_world(0)
+            self.shocks.load_from_config()
+            ok, diag = self.economy.ledger.reconcile()
+            if not ok:
+                raise ReconciliationError(f"genesis does not reconcile: {diag}")
+            self.metrics.snapshot(0)
+            self.store.set_meta(status="paused", tick=0)
+            if self.engine_semantics_version >= 7:
+                # Genesis consumes the persona stream. Persist it immediately so a
+                # resume before tick 1 cannot reset arrival identities.
+                self._save_prng_state()
         self.store.commit()
         operational_log(logger, logging.INFO, "world.initialized",
                         run_id=self.gateway.run_id, seed=self.config.get("seed", 42),
@@ -389,8 +386,6 @@ class World:
         # callers retain the same behavior and need no checkpoint guard.
         from contextlib import nullcontext
         with entry_guard if entry_guard is not None else nullcontext():
-            if self.population_scenario is not None:
-                self.population_scenario.check_progress()
             if pause_after_phase is not None and pause_after_phase not in self.phases:
                 raise ValueError("unknown pause phase")
             meta = self.store.get_meta()
@@ -528,11 +523,6 @@ class World:
                         return {"tick": self.store.tick, "active_tick": tick,
                                 "phase": self.store.next_phase, "paused": "phase_boundary"}
 
-            if self.engine_semantics_version >= 21 and self.config.get('replay_source_path'):
-                # Include the closed source's final between-day inputs without
-                # advancing another economic day. The next step rechecks this
-                # prefix idempotently before NIGHT_CLOSE.
-                self.runtime.external.restore_population_inputs(tick + 1)
             summary = {"tick": tick, "wall_s": round(time.time() - t0, 3),
                        "decisions": decisions_count,
                        "governor": self.gateway.governor.status()}
@@ -691,9 +681,6 @@ class World:
             e.firms.produce(tick)
         # Lifecycle draws (illness, deaths + estates, aging, retirement, births).
         e.lifecycle.run_nightly(tick)
-        if self.engine_semantics_version >= 21:
-            self.population_scenario.apply(tick)
-            e.population.run_nightly(tick)
         # Government: unemployment benefits + periodic elections (P1 R12).
         e.gov.run_nightly(tick)
         # VC portfolio sweep: write-offs + stale pitches (P1 R13).
@@ -713,7 +700,6 @@ class World:
         self._spawn_due_arrivals(tick)
         from engine.personal_names import assign_personal_names
         assign_personal_names(self.store, self.config, tick)
-        e.frontier.run_nightly(tick)
         # Bank liquidity check: any open bank below required reserves seeks support.
         if self.engine_semantics_version < 18:
             self._bank_liquidity_sweep(tick)

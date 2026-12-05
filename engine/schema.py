@@ -1359,6 +1359,8 @@ CREATE INDEX IF NOT EXISTS ix_information_status_tick
     ON information_items(status, tick, id);
 CREATE INDEX IF NOT EXISTS ix_metrics_name_tick
     ON metrics(name, tick DESC);
+CREATE INDEX IF NOT EXISTS ix_llm_agent_id
+    ON llm_calls(agent_id, id DESC);
 
 CREATE TABLE IF NOT EXISTS account_ledger_totals (
     account_id  INTEGER PRIMARY KEY,

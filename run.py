@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import logging
 import math
@@ -1513,6 +1514,11 @@ def main() -> None:
     ap.add_argument("--phenomena-evidence", default=None,
                     help="reviewed phenomena YAML to attach to an acceptance receipt")
     ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument(
+        "--allow-unauthenticated-non-loopback",
+        action="store_true",
+        help="explicitly allow binding the unauthenticated local server to a non-loopback host",
+    )
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--serve", action="store_true", help="serve dashboard even with --ticks")
     ap.add_argument("--preflight", action="store_true",
@@ -1922,6 +1928,22 @@ def main() -> None:
                         spend_usd=gov["total_spend_usd"], report_path=path)
         _close_run(world, store)
         return
+
+    def _is_loopback_host(host: str) -> bool:
+        normalized = str(host or "").strip().lower()
+        if normalized == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(normalized).is_loopback
+        except ValueError:
+            return False
+
+    if not _is_loopback_host(args.host) and not args.allow_unauthenticated_non_loopback:
+        _close_run(world, store)
+        ap.error(
+            f"refusing to bind unauthenticated local server to non-loopback host {args.host!r}; "
+            "use 127.0.0.1/::1 or pass --allow-unauthenticated-non-loopback explicitly"
+        )
 
     import uvicorn
     from server.app import create_app

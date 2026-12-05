@@ -5,15 +5,16 @@ import { RunReportNotice, type RunReportState } from '../components/RunReportNot
 import { inferenceMode } from '../lib/inferenceMode.js';
 
 type RunStatus=RunReportState & {run_id:string;status:string;tick:number;running:boolean;remaining_ticks?:number|null;provider_readiness?:any};
-export function CityRunControls({runId,stale,participantActive=false,hasQueuedAction=false}:{runId:string;stale:boolean;participantActive?:boolean;hasQueuedAction?:boolean}){
+export function CityRunControls({runId,stale,participantActive=false,hasQueuedAction=false,hosted=false,canControl=true}:{runId:string;stale:boolean;participantActive?:boolean;hasQueuedAction?:boolean;hosted?:boolean;canControl?:boolean}){
   const client=useQueryClient(),[busy,setBusy]=useState(''),[error,setError]=useState('');
   const pending=useRef(new Set<string>());
   const query=useQuery({queryKey:['city-run-status',runId],queryFn:({signal})=>workspaceApi<RunStatus>('/api/run/status',{signal}),refetchInterval:1000});
   const status=query.data;
-  const participant=useQuery({queryKey:['city-participant',runId],queryFn:({signal})=>workspaceApi<{active:boolean;queued_action?:unknown}>('/api/participant',{signal}),refetchInterval:3000,retry:false});
-  participantActive=participantActive||Boolean(participant.data?.active);
-  hasQueuedAction=hasQueuedAction||Boolean(participant.data?.queued_action);
-  const unavailable=!status||status.run_id!==runId||stale||query.isError||participant.isPending||participant.isError;
+  const participant=useQuery({queryKey:['city-participant',runId],queryFn:({signal})=>workspaceApi<{active:boolean;queued_action?:unknown}>('/api/participant',{signal}),enabled:!hosted,refetchInterval:3000,retry:false});
+  participantActive=hosted?false:(participantActive||Boolean(participant.data?.active));
+  hasQueuedAction=hosted?false:(hasQueuedAction||Boolean(participant.data?.queued_action));
+  const participantBlocked=!hosted&&(participant.isPending||participant.isError);
+  const unavailable=!status||status.run_id!==runId||stale||query.isError||participantBlocked||!canControl;
   const mode=inferenceMode(status?.provider_readiness);
   const running=Boolean(status?.running||status?.status==='running'||busy==='step'||busy==='start');
   const terminal=status&&!['created','paused','running','active'].includes(status.status);
@@ -22,12 +23,14 @@ export function CityRunControls({runId,stale,participantActive=false,hasQueuedAc
     pending.current.add(action);
     setBusy(action);setError('');
     try{await workspaceApi(`/api/run/${action}`,{method:'POST',body:'{}'});await Promise.all([
-      client.invalidateQueries({queryKey:['world-os']}),client.invalidateQueries({queryKey:['city-run-status',runId]}),client.invalidateQueries({queryKey:['city-participant',runId]}),
+      client.invalidateQueries({queryKey:['world-os']}),client.invalidateQueries({queryKey:['city-run-status',runId]}),
+      ...(hosted?[]:[client.invalidateQueries({queryKey:['city-participant',runId]})]),
     ]);}catch(e){setError(e instanceof Error?e.message:'Run command rejected');}finally{pending.current.delete(action);setBusy([...pending.current].at(-1)||'');}
   }
   return <div className="city3d-run-controls" role="group" aria-label="Simulation clock">
     <strong>Day {status?.tick??'—'} · {status?.status??'loading'}</strong>
     <span title={mode.title}>Native agents: {mode.label}</span>
+    {hosted&&!canControl&&<span>Read-only access</span>}
     <button disabled={unavailable||terminal||running||!!busy||status?.remaining_ticks===0||(participantActive&&!hasQueuedAction)} onClick={()=>control('step')}>Advance one tick</button>
     <button disabled={unavailable||terminal||running||!!busy||status?.remaining_ticks===0||participantActive} onClick={()=>control('start')}>Run</button>
     <button disabled={unavailable||!running||busy==='pause'||busy==='stop'} onClick={()=>control('pause')}>Pause</button>

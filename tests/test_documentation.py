@@ -35,7 +35,7 @@ HANDBOOK_DOCS = (
     "jev.md",
     "jev-domains.md",
     "hermes-diagnostics.md",
-    "README.md", "getting-started.md", "civic-atlas.md", "research-guide.md",
+    "README.md", "getting-started.md", "local-release-v0.1.md", "civic-atlas.md", "research-guide.md",
     "architecture.md", "configuration.md", "api-reference.md",
     "operator-runbook.md", "troubleshooting.md", "development.md",
     "implementation-status.md", "live-provider-validation.md",
@@ -271,6 +271,7 @@ def test_normative_contracts_cover_current_additive_boundaries_and_queue():
 def test_documented_profiles_exist():
     for profile in (
         "runs/base.yaml", "runs/production.yaml",
+        "runs/flagship-unsealing.yaml", "runs/flagship-unsealing-live.yaml",
         "runs/acceptance/rehearsal.yaml", "runs/acceptance/pilot.yaml",
         "runs/acceptance/production.yaml",
         "runs/experiments/rumor_vs_control.yaml",
@@ -381,15 +382,18 @@ def test_full_suite_ci_uses_deterministic_cross_platform_shards():
         "uses: actions/checkout@v7")
 
 
-def test_static_bundle_advisory_cannot_fail_when_diff_is_truncated():
+def test_static_bundle_drift_is_hard_gate_on_pull_requests():
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 
-    capture = workflow.index(
-        'git --no-pager diff -- server/static > "$diff_file"')
-    truncate = workflow.index('head -c 200000 "$diff_file"')
-    summary = workflow.index('} >> "$GITHUB_STEP_SUMMARY"', truncate)
-    assert capture < truncate < summary
-    assert "git --no-pager diff -- server/static | head -c" not in workflow
+    verify = workflow.index("name: Verify committed static bundle is current")
+    diff_gate = workflow.index("git diff --exit-code -- server/static", verify)
+    untracked_gate = workflow.index(
+        'test -z "$(git status --porcelain --untracked-files=all -- server/static)"',
+        diff_gate,
+    )
+    assert verify < diff_gate < untracked_gate
+    assert "Report committed static bundle drift on pull requests" not in workflow
+    assert "if: github.event_name != 'pull_request'" not in workflow[verify:diff_gate]
 
 
 def test_setup_docs_contain_supported_python_guard_and_uv_prerequisite():

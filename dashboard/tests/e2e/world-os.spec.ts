@@ -1831,11 +1831,11 @@ test("Living Agents reconstructs history and preserves Live City focus", async (
   const cityLink = page.getByRole("link", { name: "Focus in Live City" });
   await expect(cityLink).toHaveAttribute(
     "href",
-    "/runs/run-demo/world?fork=fork-a&tick=4&view=diorama&agent=1&population=all",
+    "/runs/run-demo/world?fork=fork-a&tick=4&view=atlas&agent=1&population=all",
   );
   await expect(page.locator(".world-os-project-hero").getByRole("link", { name: /Open in Live City/ })).toHaveAttribute(
     "href",
-    "/runs/run-demo/world?fork=fork-a&tick=4&view=diorama&project=41",
+    "/runs/run-demo/world?fork=fork-a&tick=4&view=atlas&project=41",
   );
 });
 

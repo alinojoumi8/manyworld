@@ -66,33 +66,6 @@ class HouseholdRequest(CommandBase):
     request_key: str = Field(min_length=1, max_length=96, pattern=r"\S")
 
 
-class PopulationCare(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    child_id: Annotated[StrictInt, Field(gt=0)]
-    guardian_id: Annotated[StrictInt, Field(gt=0)]
-
-
-class ProposePopulationMovement(HouseholdRequest):
-    type: Literal["propose_population_movement"]
-    cause: Literal["departure", "return"]
-    member_ids: list[Annotated[StrictInt, Field(gt=0)]] = Field(min_length=1, max_length=128)
-    due_tick: Annotated[StrictInt, Field(gt=0)]
-    destination_region_id: Annotated[StrictInt, Field(gt=0)] | None = None
-    care_plan: list[PopulationCare] = Field(default_factory=list, max_length=128)
-
-    @model_validator(mode="after")
-    def consistent_destination(self):
-        if (self.cause == "return") != (self.destination_region_id is not None):
-            raise ValueError("only return requires a modeled destination region")
-        return self
-
-
-class RespondPopulationMovement(CommandBase):
-    type: Literal["respond_population_movement"]
-    movement_id: Annotated[StrictInt, Field(gt=0)]
-    decision: Literal["accept", "decline", "withdraw"]
-
-
 class SetTimePlan(HouseholdRequest):
     type: Literal["set_time_plan"]
     work_minutes: Annotated[StrictInt, Field(ge=0, le=1440)]

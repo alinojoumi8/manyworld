@@ -11,9 +11,8 @@ from fastapi import APIRouter, Header, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from communications.policy import Principal
 from operator_workspace import WorkspaceConflict
-from server.projections.envelope import build_envelope
+from server.projections.envelope import build_envelope, ordinary_principal_for_store
 
 
 class CityObservationContext(BaseModel):
@@ -110,8 +109,9 @@ def install_city_observation_routes(app, world, controller, workspace, *, csrf_t
     def admit(context: CityObservationContext) -> tuple[dict, str]:
         if getattr(controller, "hosted_safe", False):
             raise HTTPException(status_code=404, detail="local observation workspace unavailable")
-        envelope = build_envelope(world.store, Principal("ordinary-dashboard"), "world.map", {},
-                                  as_of_tick=int(world.store.tick))
+        envelope = build_envelope(
+            world.store, ordinary_principal_for_store(world.store, getattr(world, "config", None)),
+            "world.map", {}, as_of_tick=int(world.store.tick))
         expected = {key: envelope[key] for key in CityObservationContext.model_fields}
         if context.model_dump() != expected:
             raise HTTPException(status_code=409, detail="city observation context changed; reload the city")

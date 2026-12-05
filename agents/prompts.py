@@ -23,7 +23,7 @@ from engine.store import load_json
 from communications.projections import AgentKnowledgeProjection
 from engine.types import positive_integer_id
 from llm.decision_config import POLICY_VERSION_V3, POLICY_VERSION_V4
-from world.recovery import assess_recovery, recovery_settings
+from engine.recovery import assess_recovery, recovery_settings
 from .memory import Memory
 from .numeric_grounding import model_grounding_active
 
@@ -399,9 +399,6 @@ class ContextBuilder:
             if opportunity is not None:
                 ctx["scripted_communication_action"] = opportunity
             self._add_supplier_warning_policy_input(ctx, agent_row, tick)
-        frontier = self.e.frontier.context(int(agent_row["id"]), tick)
-        if frontier is not None:
-            ctx["frontier"] = frontier
         if self.engine_semantics_version >= 11:
             ctx.update(self.e.cognition.decision_context(int(agent_row["id"]), tick))
         if self.engine_semantics_version >= 12 and self.e.city.enabled:
@@ -421,8 +418,6 @@ class ContextBuilder:
         if self.engine_semantics_version >= 17:
             ctx["household_decisions"] = self.e.families.decision_context(
                 int(agent_row["id"]), tick, ctx.get("migration_options", []))
-        if self.engine_semantics_version >= 21:
-            ctx['population_boundary'] = self.e.population.action_context(int(agent_row['id']), tick)
         if self.engine_semantics_version >= 18:
             ctx["daily_time"] = self.e.daily_time.decision_context(int(agent_row["id"]), tick)
             if ctx.get("household"):

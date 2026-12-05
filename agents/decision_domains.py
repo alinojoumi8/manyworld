@@ -36,11 +36,10 @@ DOMAINS = {item.name: item for item in (
     _domain("politics", "sponsor_bill amend_bill committee_vote cast_legislative_vote cast_election_vote executive_bill_action override_veto lobby"),
     _domain("communications", "create_claim publish_information repost_information correct_claim say_public send_message reply_message forward_message", "prepared"),
     _domain("learning_compute", "buy_compute_plan cancel_compute_plan set_compute_sponsorship study_skill"),
-    _domain("regional", "create_trade_shipment request_migration propose_population_movement respond_population_movement"),
+    _domain("regional", "create_trade_shipment request_migration"),
     _domain("estates", "place_estate_property_bid accept_estate_property_bid withdraw_estate_property_bid place_estate_unlisted_bid accept_estate_unlisted_bid withdraw_estate_unlisted_bid"),
     _domain("construction", "construct_building cancel_urban_construction demolish_building propose_construction apply_construction_permit contribute_construction_funding perform_construction_work cancel_construction"),
     _domain("household_time", "propose_partnership propose_household_move respond_household cancel_household_proposal separate_household set_time_plan"),
-    _domain("frontier", "explore_site found_settlement build_settlement move_settlement charter_region"),
 )}
 ACTION_DOMAIN = {action: domain.name for domain in DOMAINS.values() for action in domain.actions}
 COMMONS_OPERATIONS = frozenset({"post", "react", "read", "follow", "join_community",

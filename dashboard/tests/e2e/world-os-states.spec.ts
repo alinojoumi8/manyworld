@@ -299,7 +299,7 @@ test("mixed provenance, search clear, and navigation preserve selection", async 
   await expect(page).toHaveURL(/\/runs\/run-demo\/world\?tick=4/);
 });
 
-test("Diorama shares place and agent evidence through browser history", async ({ page }) => {
+test("Legacy diorama bookmark renders Atlas and shares place and agent evidence through browser history", async ({ page }) => {
   await installSocket(page, "running");
   await mockCommonApis(page, { status: "running" });
   await page.route("**/api/v2/world-map?*", route => route.fulfill({ json: {
@@ -344,9 +344,7 @@ test("Diorama shares place and agent evidence through browser history", async ({
   } }));
 
   await page.goto("/runs/run-demo/overview?view=diorama");
-  await expect(page.getByText(
-    /2 buildings · 0 projects · 2 agents · 1 flows/,
-  )).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId("city-atlas-viewport")).toBeVisible({ timeout: 15_000 });
   await expect.poll(() => new URL(page.url()).pathname).toBe("/runs/run-demo/world");
 
   const explorer = page.getByLabel("Keyboard explorer");
@@ -365,38 +363,13 @@ test("Diorama shares place and agent evidence through browser history", async ({
   await expect.poll(() => new URL(page.url()).searchParams.get("place")).toBe("4");
 });
 
-test("historical Diorama explicitly disables live motion", async ({ page }) => {
+test("historical legacy diorama bookmark renders Atlas without live runtime telemetry", async ({ page }) => {
   await installSocket(page, "running");
   await mockCommonApis(page, { status: "running" });
   await page.goto("/runs/run-demo/overview?tick=4&view=diorama");
 
-  await expect(page.getByText(
-    "Historical tick 4 · motion off",
-    { exact: true },
-  )).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText("Live telemetry pulse", { exact: true })).toHaveCount(0);
-});
-
-test("Diorama offers Atlas when WebGL2 is unavailable", async ({ page }) => {
-  await page.addInitScript(() => {
-    const original = HTMLCanvasElement.prototype.getContext;
-    HTMLCanvasElement.prototype.getContext = function getContext(
-      contextId: string,
-      options?: unknown,
-    ) {
-      if (contextId === "webgl2") return null;
-      return original.call(this, contextId, options as never);
-    } as typeof HTMLCanvasElement.prototype.getContext;
-  });
-  await installSocket(page, "running");
-  await mockCommonApis(page, { status: "running" });
-
-  await page.goto("/runs/run-demo/overview?view=diorama");
-  await expect(page.getByText(
-    "2.5D rendering is unavailable in this browser.",
-    { exact: true },
-  )).toBeVisible({ timeout: 15_000 });
-  await page.getByRole("button", { name: "Use Atlas" }).click();
-  await expect(page.locator(".civic-city__map-field")).toBeVisible();
-  await expect.poll(() => new URL(page.url()).searchParams.get("view")).toBe(null);
+  await expect(page.getByTestId("city-atlas-viewport")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByRole("button", { name: "Atlas", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await page.getByText("City details", { exact: true }).click();
+  await expect(page.getByText("Unavailable in this view")).toBeVisible();
 });

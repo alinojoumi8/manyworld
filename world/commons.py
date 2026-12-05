@@ -14,20 +14,11 @@ from typing import Any
 
 from agents.memory import Memory
 from causal import CausalLinkService
+from engine.commons_contract import CommonsError
 from engine.core import Economy
 from engine.local_participation import is_local
-from engine.population_history import ResidenceError
 from engine.store import load_json
 from world import commons_journal
-
-
-@dataclass
-class CommonsError(RuntimeError):
-    status_code: int
-    message: str
-
-    def __str__(self) -> str:
-        return self.message
 
 
 def _canonical_hash(value: Any) -> str:
@@ -740,10 +731,7 @@ class CommonsService:
             self.store.commit()
 
     def _participation_available(self, agent_id: int) -> bool:
-        try:
-            return is_local(self.economy, int(agent_id))
-        except ResidenceError as exc:
-            raise CommonsError(409, "commons participation requires valid residence history") from exc
+        return is_local(self.economy, int(agent_id))
 
     def _local_agent(self, agent_id: int):
         row = self._living_agent(agent_id)

@@ -436,7 +436,7 @@ export function PeopleWorkspace() {
     organization?: string | null;
   }) => {
     const params = commonObserverParamsFromState(observerState);
-    params.set("view", "diorama");
+    params.set("view", "atlas");
     if (project) {
       params.set("project", project);
     } else if (agent != null) {

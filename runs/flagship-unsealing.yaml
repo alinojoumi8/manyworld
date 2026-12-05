@@ -1,0 +1,57 @@
+# Flagship zero-API-key Manyworld scenario:
+# "Bank Run + Pay-to-Think + The Unsealing"
+#
+# Deterministic Semantics-20 local profile exercising:
+# - 60 living citizens (57 + 3 permit clerks) in the interactive 3D Civic City
+# - Autonomous private backchannel messaging with a 3-day Unsealing Vault lag
+# - Tiered Pay-to-Think compute subscriptions (local / flash / premium, 7-day cycle)
+# - A Bank 1 solvency rumor shock on Day 6 targeting current depositors
+#
+# Zero API keys, zero network calls, and exact offline replay guaranteed.
+extends: civic-rehearsal.yaml
+
+engine_semantics_version: 20
+
+population:
+  # Three permit clerks are added by civic genesis: 57 + 3 = 60 living citizens.
+  target_total: 57
+
+urban_development:
+  enabled: true
+
+cognition:
+  enabled: true
+  duration_ticks: 7
+  flash_cost_cents: 5000
+  premium_cost_cents: 25000
+  study_cost_cents: 5000
+  initial_distribution:
+    local: 0.45
+    flash: 0.40
+    premium: 0.15
+
+communications:
+  autonomous_scripted_enabled: true
+  autonomous_cadence_ticks: 2
+  # Pure projection-layer disclosure lag for external observers (never visible to in-world agents).
+  unseal_lag_ticks: 3
+
+llm:
+  decision_policy:
+    version: bounded-economic-choice-v4
+    primary: {provider: scripted, model: scripted}
+    population_fraction: 1.0
+    domains: [communications]
+    services: []
+    minimum_confidence: 0.0
+    on_abstain: wait
+
+shocks:
+  - kind: rumor
+    trigger: shock
+    trigger_params: {tick: 6}
+    params:
+      bank_id: 1
+      audience: current_depositors
+      n_agents: 24
+    label: flagship-bank1-rumor

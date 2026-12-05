@@ -54,7 +54,8 @@ the replay process never updates the source database.
 
 ### Proposal-only Civic Builder support
 
-[`builder_workspace/proposal_sink.py`](../builder_workspace/proposal_sink.py)
+`builder_workspace/proposal_sink.py` (archived on `archive/builder-workspace-sink`
+while no active Civic Builder runtime is wired on this branch)
 provides a narrow `ProposalOnlyActionSink`. It accepts only
 `proposal.create`, validates an allowlisted change surface and fixed validation
 evidence, creates a deterministic immutable ZIP bundle, writes it through the

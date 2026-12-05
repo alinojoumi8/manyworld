@@ -123,7 +123,10 @@ class Ledger:
         """Post one balanced transaction atomically. Raises if legs don't sum to 0."""
         hook = getattr(self, "cash_receipt_hook", None)
         if hook is None:
-            return self._post(tick, kind, legs, memo)
+            # Store uses isolation_level=None (autocommit), so every multi-leg
+            # write must be wrapped in a savepoint even outside tick phases.
+            with self.store.savepoint("ledger_post"):
+                return self._post(tick, kind, legs, memo)
         # Semantics 20: a payment and every consequent estate distribution are
         # one transaction boundary, including calls without an outer savepoint.
         with self.store.savepoint("ledger_with_estate_receipts"):

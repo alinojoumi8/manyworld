@@ -504,7 +504,9 @@ class S3ArtifactStore:
             raise ArtifactError(f"failed to delete artifact: {valid_key}") from exc
 
 
-def _verify_sqlite_database(path: Path, expected_schema_version: int) -> int:
+def _verify_sqlite_database(
+    path: Path, expected_schema_version: int, *, allow_migrated: bool = False,
+) -> int:
     if not path.is_file():
         raise SnapshotError(f"SQLite snapshot is missing: {path}")
     try:
@@ -525,7 +527,13 @@ def _verify_sqlite_database(path: Path, expected_schema_version: int) -> int:
                 raise SnapshotError(
                     f"SQLite snapshot has invalid schema version {raw_version!r}"
                 )
-            if raw_version != expected_schema_version:
+            if allow_migrated:
+                if not expected_schema_version <= raw_version <= SCHEMA_VERSION:
+                    raise SnapshotError(
+                        f"SQLite snapshot schema v{raw_version} is outside allowed "
+                        f"range v{expected_schema_version}..v{SCHEMA_VERSION}"
+                    )
+            elif raw_version != expected_schema_version:
                 raise SnapshotError(
                     f"SQLite snapshot schema v{raw_version} does not match expected "
                     f"v{expected_schema_version}"

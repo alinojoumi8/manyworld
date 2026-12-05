@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import { projectionApi, workspaceApi } from '../app/api';
+import { useHostedSession } from '../app/hostedContext';
 import { useObserverViewState } from '../app/observerViewState';
 import { cityEvidenceParams } from '../app/cityNavigation.js';
 
@@ -12,13 +13,14 @@ type Descriptor={type:string;enabled:boolean;disabled_reason?:string;fields:Arra
 type Participant={enabled:boolean;active:boolean;running:boolean;completed_tick:number;controlled_agent?:{id:number;name:string};action_catalog:Descriptor[]};
 export type CityProposal={x:number;y:number;label:string}|null;
 export function UrbanDevelopment({runId,tick,fork,stale,onPreview}:{runId:string;tick:string;fork:string|null;stale:boolean;onPreview:(proposal:CityProposal)=>void}){
+  const hosted=Boolean(useHostedSession());
   const [observerState]=useObserverViewState();
   const client=useQueryClient(),[parcelId,setParcelId]=useState(''),[firmId,setFirmId]=useState('');
   const [busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState('');
   const request=useRef({signature:'',key:''});
   const params=new URLSearchParams({tick});if(fork)params.set('fork_id',fork);
   const query=useQuery({queryKey:['world-os',runId,fork,'urban-development',tick],queryFn:({signal})=>projectionApi<Urban>(`/api/v2/urban-development?${params}`,signal),refetchInterval:tick==='live'?3000:false,retry:false});
-  const participant=useQuery({queryKey:['city-participant',runId],queryFn:({signal})=>workspaceApi<Participant>('/api/participant',{signal}),enabled:tick==='live',refetchInterval:tick==='live'?3000:false});
+  const participant=useQuery({queryKey:['city-participant',runId],queryFn:({signal})=>workspaceApi<Participant>('/api/participant',{signal}),enabled:tick==='live'&&!hosted,refetchInterval:tick==='live'&&!hosted?3000:false});
   const data=query.data?.data;
   const descriptor=participant.data?.action_catalog?.find(d=>d.type==='construct_building');
   const firms=descriptor?.fields.find(f=>f.name==='firm_id')?.options||[];
