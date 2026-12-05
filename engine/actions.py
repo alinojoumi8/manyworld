@@ -1528,9 +1528,16 @@ class ActionExecutor:
             tick, actor_id, int(action.get("bill_id", 0)), str(action.get("vote", "abstain")))
 
     def _do_executive_bill_action(self, tick, actor_id, action, phase) -> dict:
+        raw_delay = action.get("effective_delay_ticks")
+        if raw_delay is None:
+            delay = None
+        elif isinstance(raw_delay, bool) or not isinstance(raw_delay, int):
+            return {"ok": False, "reason": "effective_delay_ticks must be an integer"}
+        else:
+            delay = int(raw_delay)
         return self.e.politics.executive_action(
             tick, actor_id, int(action.get("bill_id", 0)), str(action.get("action", "")),
-            int(action.get("effective_delay_ticks", 1)))
+            effective_delay_ticks=delay)
 
     def _do_override_veto(self, tick, actor_id, action, phase) -> dict:
         return self.e.politics.override_veto(

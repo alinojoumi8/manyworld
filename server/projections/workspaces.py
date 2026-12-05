@@ -3,7 +3,18 @@ from __future__ import annotations
 
 from typing import Any
 
+from communications.policy import (
+    CommunicationPolicy,
+    MessageField,
+    Principal,
+    unseal_lag_from_config,
+)
 from engine.civic_authority import agency_leaders_before_death
+from engine.packs.constitutional_rules import (
+    GovernableParameterRegistry,
+    build_rule_revision_markers,
+    list_rule_revisions,
+)
 from engine.store import load_json
 from .construction import construction_projects_as_of, hidden_home_place_ids
 from .legal_relief import monetary_relief_as_of
@@ -633,17 +644,103 @@ def build_politics_law_workspace(store, *, as_of_tick: int) -> dict:
     reviews = [_json_fields(row, "remedy_json") for row in _dicts(store.query(
         "SELECT id,merger_id,tick,pre_hhi,post_hhi,delta_hhi,threshold_hhi,threshold_delta,"
         "outcome,remedy_json FROM merger_reviews WHERE tick<=? ORDER BY tick,id", (tick,)))]
+    politics_cfg = config.get("politics") if isinstance(config.get("politics"), dict) else None
+    political_model_cfg = (
+        config.get("political_model") if isinstance(config.get("political_model"), dict) else {}
+    )
+    politics_enabled = (
+        bool(politics_cfg.get("enabled", False))
+        if politics_cfg is not None
+        else bool(political_model_cfg.get("enabled", False))
+    )
+    institutional_actions_enabled = bool(
+        (politics_cfg or {}).get("institutional_actions_enabled", False)
+    )
+    rule_revisions = build_public_rule_revisions(store, config=config, as_of_tick=tick)
+    rule_revision_markers = build_rule_revision_markers(rule_revisions)
+    constitutional_registry = GovernableParameterRegistry().describe()
+    constitutional_sandbox_enabled = bool(
+        political_model_cfg.get("constitutional_sandbox", False)
+        or (politics_cfg or {}).get("constitutional_sandbox", False)
+        or bool(rule_revisions)
+    )
     return {
         "politics": {
-            "enabled": bool(config.get("politics", {}).get("enabled", False)),
-            "institutional_actions_enabled": bool(config.get("politics", {}).get(
-                "institutional_actions_enabled", False)),
+            "enabled": politics_enabled,
+            "institutional_actions_enabled": institutional_actions_enabled,
         },
         "legal": {"enabled": bool(config.get("legal", {}).get("enabled", False))},
         "bills": bills, "bill_versions": versions, "votes": votes, "rules": rules,
         "lobbying": lobbying, "contracts": contracts, "obligations": obligations,
         "matters": matters, "mergers": mergers, "merger_reviews": reviews,
+        "constitutional_sandbox_enabled": constitutional_sandbox_enabled,
+        "rule_revisions": rule_revisions,
+        "rule_revision_markers": rule_revision_markers,
+        "governable_parameters": constitutional_registry["parameters"],
     }
+
+
+def _effective_unseal_lag_as_of(store, config: dict[str, Any], as_of_tick: int) -> int | None:
+    has_tbl = store.query_one(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rule_revisions'"
+    )
+    if has_tbl is not None:
+        row = store.query_one(
+            "SELECT new_value_json FROM rule_revisions "
+            "WHERE rule_key='communications.unseal_lag_ticks' "
+            "AND applied_tick IS NOT NULL AND applied_tick<=? "
+            "ORDER BY applied_tick DESC, id DESC LIMIT 1",
+            (int(as_of_tick),),
+        )
+        if row is not None:
+            val = load_json(row["new_value_json"], None)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+                return int(val)
+    return unseal_lag_from_config(config)
+
+
+def build_public_rule_revisions(
+    store,
+    *,
+    config: dict[str, Any] | None = None,
+    as_of_tick: int,
+    principal: Principal | None = None,
+) -> list[dict[str, Any]]:
+    """Return historical rule_revisions with sealed lobbying message IDs filtered for the viewer."""
+    tick = int(as_of_tick)
+    stored = _config(store)
+    cfg = stored if stored else (config or {})
+    revisions = list_rule_revisions(store, as_of_tick=tick)
+    if not revisions:
+        return []
+    viewer = principal or Principal(
+        "ordinary-dashboard",
+        unseal_lag_ticks=_effective_unseal_lag_as_of(store, cfg, tick),
+    )
+    has_comm = store.query_one(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='comm_messages'"
+    ) is not None
+    policy = CommunicationPolicy(store) if has_comm else None
+    out: list[dict[str, Any]] = []
+    for rev in revisions:
+        raw_ids = [int(mid) for mid in (rev.get("lobbying_message_ids") or [])]
+        if not raw_ids or policy is None:
+            out.append({**rev, "lobbying_message_ids": [], "sealed_lobbying_count": len(raw_ids)})
+            continue
+        visible_ids: list[int] = []
+        sealed_count = 0
+        for mid in raw_ids:
+            decision = policy.can_read_field(viewer, mid, MessageField.EXISTENCE, tick)
+            if decision.allowed:
+                visible_ids.append(mid)
+            else:
+                sealed_count += 1
+        out.append({
+            **rev,
+            "lobbying_message_ids": visible_ids,
+            "sealed_lobbying_count": sealed_count,
+        })
+    return out
 
 
 def build_experiments_workspace(store, *, as_of_tick: int) -> dict:

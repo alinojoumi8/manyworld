@@ -1151,6 +1151,39 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         )
         return state
 
+    @router.get("/constitutional/revisions")
+    async def constitutional_revisions_projection(
+        tick: str = Query("live"),
+        fork_id: str | None = None,
+    ):
+        from engine.packs.constitutional_rules import (
+            GovernableParameterRegistry,
+            build_rule_revision_markers,
+        )
+        from server.projections.workspaces import build_public_rule_revisions
+
+        as_of_tick = projection_tick(tick, fork_id)
+        principal, _ = projection_principal()
+        revisions = build_public_rule_revisions(
+            store,
+            config=getattr(world, "config", None),
+            as_of_tick=as_of_tick,
+        )
+        markers = build_rule_revision_markers(revisions)
+        registry = GovernableParameterRegistry().describe()
+        pol_cfg = (getattr(world, "config", None) or {}).get("political_model") or {}
+        data = {
+            "constitutional_sandbox_enabled": bool(
+                pol_cfg.get("constitutional_sandbox", False) or bool(revisions)
+            ),
+            "revisions": revisions,
+            "markers": markers,
+            "registry": registry,
+        }
+        return build_envelope(
+            store, principal, "constitutional.revisions", data, as_of_tick=as_of_tick
+        )
+
     @router.get("/information")
     async def information_projection(after_id: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
         items = store.query(

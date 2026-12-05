@@ -34,6 +34,7 @@ from .legal_awards import LegalAwards
 from .legal_authority import LegalDecisionAuthority
 from .legal_representation import LegalRepresentation
 from .lifecycle import Lifecycle
+from .packs.constitutional_rules import ConstitutionalSandbox
 from .politics import PoliticalEconomy
 from .regions import RegionalEconomy
 from .semantics import is_kernel_v2
@@ -129,12 +130,14 @@ def wire_core_institutions(
         config.get("information_economy"),
         engine_semantics_version=semantics,
     )
+    economy.constitutional_sandbox = ConstitutionalSandbox()
     economy.politics = PoliticalEconomy(
         store,
         economy.ledger,
         economy.legal,
         config.get("political_model"),
         engine_semantics_version=semantics,
+        constitutional_sandbox=economy.constitutional_sandbox,
     )
     economy.cognition = CognitionEconomy(
         store,
@@ -204,3 +207,5 @@ def bind_cross_subsystem_hooks(economy: Any) -> None:
 
     economy.gov.ballots = economy.ballots
     economy.politics.ballots = economy.ballots
+    economy.politics.economy = economy
+    economy.constitutional_sandbox.sync_active_revisions(economy.store, economy)
