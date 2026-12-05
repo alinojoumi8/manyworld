@@ -22,6 +22,9 @@ dependencies = [
     "psutil>=7,<8",
 ]
 
+[project.scripts]
+manyworld = "arena.cli:main"
+
 [project.optional-dependencies]
 hosted = [
     "psycopg[binary,pool]>=3.2,<3.4",
@@ -58,7 +61,9 @@ select = [
 [tool.pyright]
 pythonVersion = "3.11"
 typeCheckingMode = "basic"
+extraPaths = ["clients/python/src"]
 include = [
+    "arena/scoring.py",
     "engine/packs",
     "engine/semantics.py",
     "engine/legacy_replay.py",

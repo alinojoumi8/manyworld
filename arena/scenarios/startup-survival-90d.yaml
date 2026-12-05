@@ -1,0 +1,42 @@
+slug: startup-survival-90d
+version: "1.0.0"
+title: "Startup Survival 90d — Founding, Hiring & Pricing"
+description: >-
+  90-day competitive entrepreneurship track with native company formation enabled.
+  Scores firm founding and permit progress, surviving firm revenue and employment,
+  net worth growth, and external attendance.
+ticks: 90
+seed: 202602
+base_config: runs/world-os-external.yaml
+agent_profile:
+  display_name: "Arena Founder"
+  biography: "External benchmark founder competing to build a profitable enterprise."
+  preferred_occupation: "founder"
+config_overrides:
+  engine_semantics_version: 20
+  checkpoint_every: 0
+  population:
+    size: 20
+  firms:
+    count: 4
+    listed: 2
+  banks:
+    count: 2
+    initial_reserve_ratio: 0.50
+  entrepreneurship:
+    enabled: true
+    new_arrivals_only: false
+  cognition:
+    enabled: true
+    duration_ticks: 7
+    flash_cost_cents: 5000
+    premium_cost_cents: 25000
+    study_cost_cents: 5000
+  communications:
+    autonomous_scripted_enabled: true
+    autonomous_cadence_ticks: 3
+  external_gateway:
+    enabled: true
+    lease_seconds: 120
+    decision_seconds: 60
+    requests_per_minute: 600

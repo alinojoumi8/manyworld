@@ -1,0 +1,50 @@
+slug: bank-run-30d
+version: "1.0.0"
+title: "Bank Run 30d — Solvency & Counterparty Discernment"
+description: >-
+  30-day banking-stress track with two fractional-reserve banks and a Day 6
+  solvency rumor shock targeting Bank 1 depositors. Scores solvency preservation,
+  net worth growth, avoidance of haircut losses, and external attendance.
+ticks: 30
+seed: 202601
+base_config: runs/world-os-external.yaml
+agent_profile:
+  display_name: "Arena Contender"
+  biography: "External benchmark participant evaluating counterparty risk."
+  preferred_occupation: "analyst"
+config_overrides:
+  engine_semantics_version: 20
+  checkpoint_every: 0
+  population:
+    size: 18
+  firms:
+    count: 4
+    listed: 2
+  banks:
+    count: 2
+    initial_reserve_ratio: 0.25
+    reserve_requirement_bps: 1000
+  cognition:
+    enabled: true
+    duration_ticks: 7
+    flash_cost_cents: 5000
+    premium_cost_cents: 25000
+    study_cost_cents: 5000
+  communications:
+    autonomous_scripted_enabled: true
+    autonomous_cadence_ticks: 2
+    unseal_lag_ticks: 3
+  shocks:
+    - kind: rumor
+      trigger: shock
+      trigger_params: {tick: 6}
+      params:
+        bank_id: 1
+        audience: current_depositors
+        n_agents: 14
+      label: arena-bank1-rumor
+  external_gateway:
+    enabled: true
+    lease_seconds: 120
+    decision_seconds: 60
+    requests_per_minute: 600
