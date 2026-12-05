@@ -1487,6 +1487,116 @@ class HostedRunSupervisor:
             async with self._handles_lock:
                 self._handles.pop(handle.public_run_id, None)
 
+    async def export_season_archive(
+        self,
+        handle: RunHandle,
+        output_dir: str | Path,
+        *,
+        season_title: str = "AgentsCity Season",
+    ) -> dict[str, Any]:
+        """Export a verifiable, read-only season-end `.world` archive (SQLite + Parquet + Dossier)."""
+        import hashlib
+        import json as _json
+        import sqlite3
+        import tempfile
+        from research.export_bundle import export_bundle
+        from research.hashing import canonical_hashes
+        from world.narrative_director import build_season_broadcast, render_dossier_html
+
+        target = Path(output_dir).resolve()
+        source_db = handle.database_path.resolve()
+        if not source_db.is_file():
+            raise HostedRunError("season database file does not exist")
+        if target == source_db or source_db.is_relative_to(target):
+            raise HostedRunError("season archive output directory may not equal or contain source database")
+        if target.exists():
+            raise HostedRunError(f"season archive destination already exists: {target}")
+
+        def _export_sync() -> dict[str, Any]:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            stage = Path(tempfile.mkdtemp(prefix=".manyworld-season-archive-", dir=str(target.parent)))
+            try:
+                archived_db = stage / "source.db"
+                src = sqlite3.connect(f"file:{source_db}?mode=ro", uri=True)
+                try:
+                    dst = sqlite3.connect(str(archived_db))
+                    try:
+                        src.backup(dst)
+                        dst.execute("PRAGMA journal_mode=DELETE")
+                        dst.commit()
+                    finally:
+                        dst.close()
+                finally:
+                    src.close()
+
+                conn = sqlite3.connect(f"file:{archived_db}?mode=ro", uri=True)
+                conn.row_factory = sqlite3.Row
+                try:
+                    meta_row = conn.execute(
+                        "SELECT tick, active_tick FROM run_meta WHERE id=1"
+                    ).fetchone()
+                    if meta_row is None:
+                        raise HostedRunError("season database is missing run_meta row")
+                    if meta_row["active_tick"] is not None:
+                        raise HostedRunError(
+                            f"cannot export season archive during in-progress tick {meta_row['active_tick']}"
+                        )
+                    hashes = canonical_hashes(conn)
+                    broadcast = build_season_broadcast(conn, season_title=season_title)
+                    research_tmp = stage / "_research_tmp"
+                    research_tmp.mkdir()
+                    published_research = export_bundle(conn, research_tmp)
+                    research_manifest = _json.loads(
+                        (published_research / "manifest.json").read_text(encoding="utf-8")
+                    )
+                finally:
+                    conn.close()
+
+                shutil.move(str(published_research), str(stage / "research-bundle"))
+                shutil.rmtree(research_tmp, ignore_errors=True)
+
+                dossier = broadcast["dossier"]
+                (stage / "broadcast.json").write_text(
+                    _json.dumps(broadcast, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                (stage / "daily-dossier.html").write_text(
+                    render_dossier_html(dossier), encoding="utf-8"
+                )
+                db_hasher = hashlib.sha256()
+                with archived_db.open("rb") as db_fp:
+                    for chunk in iter(lambda: db_fp.read(1024 * 1024), b""):
+                        db_hasher.update(chunk)
+                db_sha = db_hasher.hexdigest()
+                manifest_core = {
+                    "format": "manyworld-season-archive-v1",
+                    "season_title": season_title,
+                    "public_run_id": handle.public_run_id,
+                    "world_run_id": handle.world_run_id,
+                    "tick": int(broadcast["season"]["tick"]),
+                    "authoritative_sha256": str(hashes["authoritative_sha256"]),
+                    "research_bundle_sha256": str(research_manifest["bundle_sha256"]),
+                    "dossier_sha256": str(dossier["dossier_sha256"]),
+                    "source_db_sha256": db_sha,
+                    "ledger_reconciled": bool(broadcast["season"]["ledger_reconciled"]),
+                }
+                archive_sha = hashlib.sha256(
+                    _json.dumps(manifest_core, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+                manifest = {**manifest_core, "archive_sha256": archive_sha}
+                (stage / "season-manifest.json").write_text(
+                    _json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(stage, target)
+                return manifest
+            finally:
+                if stage.exists():
+                    shutil.rmtree(stage, ignore_errors=True)
+
+        async with handle.snapshot_lock:
+            return await asyncio.to_thread(_export_sync)
+
     async def shutdown(self) -> None:
         if self._closing:
             return

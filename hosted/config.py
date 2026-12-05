@@ -133,7 +133,7 @@ class HostedRuntimeConfig:
     litestream_binary: str = "litestream"
     instance_id: str | None = None
     trusted_proxies: tuple[str, ...] = ()
-    worker_mode: str = "inprocess"
+    worker_mode: str = "process"
 
     def __post_init__(self) -> None:
         from server.request_limits import parse_trusted_proxies
@@ -167,6 +167,55 @@ class HostedRuntimeConfig:
 
 
 @dataclass(frozen=True)
+class HostedSpectatorConfig:
+    """Opt-in public read-only spectator mode for one hosted AgentsCity season."""
+
+    enabled: bool = False
+    tenant_id: str | None = None
+    run_id: str | None = None
+    season_title: str = "AgentsCity Live Season"
+    rate_limit_per_minute: int = 120
+    global_rate_limit_per_minute: int = 1_200
+    cache_max_age_seconds: int = 10
+    max_external_agents_per_season: int | None = None
+
+    def __post_init__(self) -> None:
+        from uuid import UUID
+
+        if not isinstance(self.enabled, bool):
+            raise ValueError("hosted spectator.enabled must be a boolean")
+        _bounded_int(self.rate_limit_per_minute, "spectator rate_limit_per_minute", 1, 100_000)
+        _bounded_int(
+            self.global_rate_limit_per_minute, "spectator global_rate_limit_per_minute", 1, 1_000_000
+        )
+        _bounded_int(self.cache_max_age_seconds, "spectator cache_max_age_seconds", 0, 3_600)
+        if self.max_external_agents_per_season is not None:
+            _bounded_int(
+                self.max_external_agents_per_season,
+                "spectator max_external_agents_per_season",
+                0,
+                10_000,
+            )
+        if not isinstance(self.season_title, str) or not (1 <= len(self.season_title.strip()) <= 160):
+            raise ValueError("spectator season_title must be 1 to 160 characters")
+        if self.enabled:
+            if not self.tenant_id or not self.run_id:
+                raise ValueError("enabled spectator mode requires tenant_id and run_id")
+            try:
+                UUID(str(self.tenant_id))
+                UUID(str(self.run_id))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("spectator tenant_id and run_id must be valid UUIDs") from exc
+        else:
+            for field_name, val in (("tenant_id", self.tenant_id), ("run_id", self.run_id)):
+                if val is not None:
+                    try:
+                        UUID(str(val))
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(f"spectator {field_name} must be a valid UUID") from exc
+
+
+@dataclass(frozen=True)
 class HostedConfig:
     enabled: bool
     database: HostedDatabaseConfig
@@ -175,6 +224,7 @@ class HostedConfig:
     session_ttl_seconds: int = 43_200
     artifacts: HostedArtifactConfig = field(default_factory=_default_artifacts)
     runtime: HostedRuntimeConfig = field(default_factory=HostedRuntimeConfig)
+    spectator: HostedSpectatorConfig = field(default_factory=HostedSpectatorConfig)
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
@@ -236,6 +286,14 @@ class HostedConfig:
                 "snapshot_keep_last": self.runtime.snapshot_keep_last,
                 "recovery_mode": self.runtime.recovery_mode,
                 "worker_mode": self.runtime.worker_mode,
+            },
+            "spectator": {
+                "enabled": self.spectator.enabled,
+                "season_title": self.spectator.season_title,
+                "rate_limit_per_minute": self.spectator.rate_limit_per_minute,
+                "global_rate_limit_per_minute": self.spectator.global_rate_limit_per_minute,
+                "cache_max_age_seconds": self.spectator.cache_max_age_seconds,
+                "max_external_agents_per_season": self.spectator.max_external_agents_per_season,
             },
         }
 
@@ -403,7 +461,16 @@ def load_hosted_config(path: str | Path, *, environ: Mapping[str, str] | None = 
     root = _mapping(raw, label="hosted config")
     _reject_unknown(
         root,
-        {"enabled", "public_base_url", "session_cookie_name", "session_ttl_seconds", "database", "artifacts", "runtime"},
+        {
+            "enabled",
+            "public_base_url",
+            "session_cookie_name",
+            "session_ttl_seconds",
+            "database",
+            "artifacts",
+            "runtime",
+            "spectator",
+        },
         label="hosted config",
     )
     db = _mapping(root.get("database", {}), label="hosted database config")
@@ -449,7 +516,7 @@ def load_hosted_config(path: str | Path, *, environ: Mapping[str, str] | None = 
     )
     raw_worker_mode = runtime.get("worker_mode")
     if raw_worker_mode is None:
-        worker_mode = environment.get("AGENT_ECONOMY_WORKER_MODE", "").strip() or "inprocess"
+        worker_mode = environment.get("AGENT_ECONOMY_WORKER_MODE", "").strip() or "process"
     else:
         worker_mode = str(raw_worker_mode).strip()
     raw_proxies = runtime.get("trusted_proxies")
@@ -473,6 +540,35 @@ def load_hosted_config(path: str | Path, *, environ: Mapping[str, str] | None = 
         environment,
         label="hosted public_base_url",
     ).rstrip("/")
+    raw_spectator = root.get("spectator")
+    if raw_spectator is None:
+        spectator_cfg = HostedSpectatorConfig()
+    else:
+        spec_map = _mapping(raw_spectator, label="hosted spectator config")
+        _reject_unknown(
+            spec_map,
+            {
+                "enabled",
+                "tenant_id",
+                "run_id",
+                "season_title",
+                "rate_limit_per_minute",
+                "global_rate_limit_per_minute",
+                "cache_max_age_seconds",
+                "max_external_agents_per_season",
+            },
+            label="spectator config",
+        )
+        spectator_cfg = HostedSpectatorConfig(
+            enabled=_boolean(spec_map.get("enabled", False), label="spectator enabled"),
+            tenant_id=(str(spec_map["tenant_id"]).strip() if spec_map.get("tenant_id") is not None else None),
+            run_id=(str(spec_map["run_id"]).strip() if spec_map.get("run_id") is not None else None),
+            season_title=str(spec_map.get("season_title", "AgentsCity Live Season")),
+            rate_limit_per_minute=spec_map.get("rate_limit_per_minute", 120),
+            global_rate_limit_per_minute=spec_map.get("global_rate_limit_per_minute", 1_200),
+            cache_max_age_seconds=spec_map.get("cache_max_age_seconds", 10),
+            max_external_agents_per_season=spec_map.get("max_external_agents_per_season"),
+        )
     return HostedConfig(
         enabled=enabled,
         database=HostedDatabaseConfig(
@@ -518,6 +614,7 @@ def load_hosted_config(path: str | Path, *, environ: Mapping[str, str] | None = 
             trusted_proxies=trusted_proxies,
             worker_mode=worker_mode,
         ),
+        spectator=spectator_cfg,
     )
 
 
@@ -651,6 +748,7 @@ def default_hosted_profiles() -> dict[str, Path]:
         "v2-rehearsal": root / "runs" / "v2-spec-closure-rehearsal.yaml",
         "r21-real-us": root / "runs" / "r21-real-us.yaml",
         "world-os-external": root / "runs" / "world-os-external.yaml",
+        "agentscity-rehearsal-14d": root / "runs" / "agentscity-rehearsal-14d.yaml",
     }
 
 
@@ -786,6 +884,7 @@ def create_hosted_application(
         lifespan=hosted_lifespan,
         public_base_url=config.public_base_url,
         trusted_proxies=config.runtime.trusted_proxies,
+        spectator=config.spectator,
     )
     app.state.database_pools = tuple(owned_pools)
     return app
