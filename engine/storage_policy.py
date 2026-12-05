@@ -16,6 +16,9 @@ class StorageBudgetExceeded(RuntimeError):
         self.kind, self.used, self.limit = kind, used, limit
         super().__init__(f"storage {kind} limit reached")
 
+    def __reduce__(self):
+        return (type(self), (self.kind, self.used, self.limit))
+
     def as_dict(self) -> dict:
         return {"kind": self.kind, "bytes": self.used, "limit_bytes": self.limit}
 

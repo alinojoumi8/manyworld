@@ -217,3 +217,25 @@ if __name__=='__main__':main()
         [sys.executable, "-X", "faulthandler", str(program), str(tmp_path / "race.db")],
         capture_output=True, text=True, timeout=30, env=env)
     assert completed.returncode == 0, completed.stderr
+
+
+def test_wal_frame_payload_corruption_is_rejected(tmp_path):
+    path = tmp_path / "corrupt-wal.db"
+    db = sqlite3.connect(path, isolation_level=None)
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("CREATE TABLE probe(value TEXT)")
+        db.execute("INSERT INTO probe VALUES ('intact-payload')")
+        wal = path.with_name(path.name + "-wal")
+        raw = bytearray(wal.read_bytes())
+        # Flip one payload byte inside the first committed WAL frame without
+        # altering frame headers or WAL-index checksums.
+        payload_offset = 32 + 24 + 64
+        raw[payload_offset] ^= 0xFF
+        wal.write_bytes(raw)
+        with pytest.raises(CheckpointImageError, match="invalid WAL frame checksum"):
+            with logical_image(path):
+                pytest.fail("corrupt committed WAL frame payload was accepted")
+    finally:
+        db.close()

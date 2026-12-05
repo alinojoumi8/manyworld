@@ -1057,6 +1057,8 @@ def _prune_incremental(parent: Path, *, discard: list[Path], verified=frozenset(
             raise IncrementalCheckpointError("linked archive member")
     for descriptor in removed:
         descriptor.unlink()
+    if removed:
+        _fsync_directory(parent)
     deleted_bytes = 0
     # No archive writer is active under this lock. Unpublished scratch is not
     # a recovery point; named immutable objects and uncertain roots stay safe.
@@ -1072,7 +1074,6 @@ def _prune_incremental(parent: Path, *, discard: list[Path], verified=frozenset(
             deleted_bytes += candidate.stat().st_size
             candidate.unlink()
     _fsync_directory(archive)
-    _fsync_directory(parent)
     return {"removed": [str(p) for p in removed], "deleted_bytes": deleted_bytes}
 
 

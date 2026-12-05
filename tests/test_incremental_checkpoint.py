@@ -816,3 +816,47 @@ def test_retention_root_readback_rejects_corruption_before_publication(world, tm
     assert not second.exists()
     assert first.exists()
     restore_incremental(first, tmp_path / 'preserved.db')
+
+
+def test_prune_syncs_parent_before_deleting_archive_objects(world, tmp_path, monkeypatch):
+    import engine.incremental_checkpoint as module
+    first, second = tmp_path / 'first.icp.json', tmp_path / 'second.icp.json'
+    save_incremental(world.store.path, first)
+    world.store.execute('CREATE TABLE prune_sync_probe(value BLOB)')
+    world.store.execute('INSERT INTO prune_sync_probe VALUES (randomblob(8192))')
+    world.store.commit()
+    events = []
+    original_fsync = module._fsync_directory
+    original_unlink = Path.unlink
+
+    def record_fsync(directory):
+        events.append(('fsync', Path(directory).resolve()))
+        return original_fsync(directory)
+
+    def record_unlink(self, *args, **kwargs):
+        if self.suffix in {'.root', '.pack'} or self.name.endswith('.icp.json'):
+            events.append(('unlink', self.name))
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(module, '_fsync_directory', record_fsync)
+    monkeypatch.setattr(Path, 'unlink', record_unlink)
+    # Save an independent base so first's root/pack become unreachable and are collected.
+    save_incremental(world.store.path, second, discard=(first,), collect=True)
+    parent_syncs = [i for i, (op, val) in enumerate(events)
+                    if op == 'fsync' and val == tmp_path.resolve()]
+    descriptor_unlinks = [i for i, (op, val) in enumerate(events)
+                          if op == 'unlink' and val == 'first.icp.json']
+    object_unlinks = [i for i, (op, val) in enumerate(events)
+                      if op == 'unlink' and val.endswith(('.root', '.pack'))]
+    assert descriptor_unlinks and parent_syncs and object_unlinks
+    assert any(descriptor_unlinks[-1] < idx < object_unlinks[0] for idx in parent_syncs)
+
+
+def test_storage_budget_exceeded_round_trips_across_pickle():
+    import pickle
+    from engine.storage_policy import StorageBudgetExceeded
+    original = StorageBudgetExceeded('free_space', 1024, 4096)
+    restored = pickle.loads(pickle.dumps(original))
+    assert type(restored) is StorageBudgetExceeded
+    assert (restored.kind, restored.used, restored.limit) == ('free_space', 1024, 4096)
+    assert str(restored) == str(original)

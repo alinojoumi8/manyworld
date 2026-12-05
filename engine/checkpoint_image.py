@@ -20,11 +20,11 @@ class CheckpointImageError(ValueError):
     """The source cannot be captured with a bounded, stable logical image."""
 
 
-def _checksum(data: bytes, endian: str) -> tuple[int, int]:
+def _checksum(data: bytes, endian: str, seed: tuple[int, int] = (0, 0)) -> tuple[int, int]:
     if len(data) % 8:
         raise CheckpointImageError("invalid checksum input")
     words = struct.unpack(endian + str(len(data) // 4) + "I", data)
-    a = b = 0
+    a, b = seed
     for i in range(0, len(words), 2):
         a = (a + words[i] + b) & 0xFFFFFFFF
         b = (b + words[i + 1] + a) & 0xFFFFFFFF
@@ -150,7 +150,8 @@ def _open_capture(source: str, page_size: int, page_count: int, max_wal_frames: 
                 if npages != page_count or wh[16:24] != first[32:40]:
                     raise CheckpointImageError("inconsistent WAL generation")
                 endian = ">" if magic & 1 else "<"
-                if _checksum(wh[:24], endian) != struct.unpack(">II", wh[24:]):
+                rolling = _checksum(wh[:24], endian)
+                if rolling != struct.unpack(">II", wh[24:]):
                     raise CheckpointImageError("invalid WAL header checksum")
                 for i in range(nframes):
                     pos = 32 + i * (24 + page_size)
@@ -158,14 +159,18 @@ def _open_capture(source: str, page_size: int, page_count: int, max_wal_frames: 
                     page, committed_pages = struct.unpack(">II", fh[:8])
                     if page < 1 or fh[8:16] != wh[16:24]:
                         raise CheckpointImageError("invalid WAL frame")
+                    payload = _read_at(wal, pos + 24, page_size)
+                    rolling = _checksum(fh[:8], endian, rolling)
+                    rolling = _checksum(payload, endian, rolling)
+                    checksums = struct.unpack(">II", fh[16:24])
+                    if rolling != checksums:
+                        raise CheckpointImageError("invalid WAL frame checksum")
                     if page <= page_count:
                         frames[page] = pos + 24
                     if i == nframes - 1:
-                        checksums = struct.unpack(">II", fh[16:24])
                         if committed_pages != page_count or checksums != struct.unpack(
                                 "=II", first[24:32]):
                             raise CheckpointImageError("invalid WAL commit boundary")
-                        _read_at(wal, pos + 24, page_size)
         image = LogicalImage(main, wal, page_size, page_count, frames, source=database)
         _RAW_CAPTURE = stack, image, shm, index
         def identity(handle):
