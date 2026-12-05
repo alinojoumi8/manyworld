@@ -650,6 +650,7 @@ def test_production_shortfall_remains_a_failure_despite_carried_inventory(
         ("scripted_spend", "provider_and_spend_exact"),
         ("rss_over_cap", "resources_within_caps"),
         ("memory_below_floor", "resources_within_caps"),
+        ("memory_sampling_error", "resources_within_caps"),
         ("database_growth_over_cap", "resources_within_caps"),
         ("checkpoint_p95_over_cap", "resources_within_caps"),
         ("secret_canary", "runtime_receipt_safe"),
@@ -765,14 +766,16 @@ def test_evaluator_fails_closed_for_persisted_and_runtime_mutations(
         _mutate_both(fixture, lambda connection: connection.execute(
             "UPDATE llm_calls SET cost_usd=0.01 WHERE id=1"))
     elif mutation in {
-        "rss_over_cap", "memory_below_floor", "database_growth_over_cap",
-        "checkpoint_p95_over_cap", "secret_canary",
+        "rss_over_cap", "memory_below_floor", "memory_sampling_error",
+        "database_growth_over_cap", "checkpoint_p95_over_cap", "secret_canary",
     }:
         receipt = _read_runtime(fixture)
         if mutation == "rss_over_cap":
             receipt["runtime"]["memory"]["peak_rss_mb"] = 2048.01
         elif mutation == "memory_below_floor":
             receipt["runtime"]["memory"]["min_available_memory_gb"] = 7.99
+        elif mutation == "memory_sampling_error":
+            receipt["runtime"]["memory"]["sampling_error"] = "AccessDenied"
         elif mutation == "database_growth_over_cap":
             receipt["runtime"]["database"]["logical_used_growth_bytes"] = 120 * 8388608 + 1
         elif mutation == "checkpoint_p95_over_cap":

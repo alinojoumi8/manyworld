@@ -85,3 +85,25 @@ def test_materialization_resolves_aliased_scratch_for_admission(world, tmp_path,
         assert materialized.is_relative_to(actual)
     inspect_checkpoint(source, max_bytes=16 * 1024**2)
     assert not list(actual.iterdir())
+
+
+def test_materialization_rejects_scratch_inside_source_archive(world, tmp_path, monkeypatch):
+    import tempfile
+    tree = tmp_path / 'scientific-source'
+    tree.mkdir()
+    descriptor = tree / 'checkpoint.icp.json'
+    save_incremental(world.store.path, descriptor)
+    archive_dir = tree / '.checkpoint-v2'
+    before = sorted(p.relative_to(tree) for p in tree.rglob('*'))
+
+    for bad_scratch in (tree, archive_dir):
+        with pytest.raises(ValueError, match='outside the source archive'):
+            with checkpoint_database(descriptor, scratch_dir=bad_scratch):
+                pytest.fail('reader must not create scratch inside source archive')
+
+    monkeypatch.setattr(tempfile, 'tempdir', str(tree))
+    with pytest.raises(ValueError, match='outside the source archive'):
+        with checkpoint_database(descriptor):
+            pytest.fail('default tempdir pointing to source archive must be rejected')
+
+    assert sorted(p.relative_to(tree) for p in tree.rglob('*')) == before

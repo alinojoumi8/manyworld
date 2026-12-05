@@ -39,8 +39,14 @@ def checkpoint_database(path: str | Path, *, max_bytes: int = 64 * 1024**3,
     from engine.incremental_checkpoint import _restore_incremental
     # Reader scratch belongs outside the scientific source tree. TMPDIR can
     # select a private disk location; callers may also pass one explicitly.
-    parent = Path(scratch_dir) if scratch_dir is not None else None
-    with tempfile.TemporaryDirectory(prefix=".manyworld-checkpoint-", dir=parent) as directory:
+    source_dir = source.resolve().parent
+    archive_dir = source_dir / ".checkpoint-v2"
+    effective_parent = Path(
+        scratch_dir if scratch_dir is not None else tempfile.gettempdir()
+    ).resolve()
+    if effective_parent == source_dir or effective_parent.is_relative_to(archive_dir):
+        raise ValueError("checkpoint reader scratch directory must be outside the source archive")
+    with tempfile.TemporaryDirectory(prefix=".manyworld-checkpoint-", dir=effective_parent) as directory:
         target = Path(directory).resolve() / "checkpoint.db"
         # Immutable roots/packs are fully verified without opening a source
         # writer lock. Concurrent pruning may reject this read; every chunk and

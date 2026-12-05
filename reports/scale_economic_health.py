@@ -1024,6 +1024,7 @@ def _resource_evidence(
     database = _json_mapping(runtime_section.get("database")) or {}
     checkpoints = runtime_section.get("checkpoints")
     checkpoints = checkpoints if isinstance(checkpoints, list) else []
+    sampling_error = memory.get("sampling_error")
     peak_rss = _finite_number(memory.get("peak_rss_mb"), minimum=0)
     available = _finite_number(memory.get("min_available_memory_gb"), minimum=0)
     growth = _strict_int(database.get("logical_used_growth_bytes"), minimum=0)
@@ -1047,7 +1048,8 @@ def _resource_evidence(
         row.get("tick") for row in tick_rows if isinstance(row, Mapping)
     ]
     passed = bool(
-        peak_rss is not None and peak_rss <= limits["max_peak_rss_mb"]
+        sampling_error is None
+        and peak_rss is not None and peak_rss <= limits["max_peak_rss_mb"]
         and available is not None and available >= limits["min_available_memory_gb"]
         and growth_per_tick is not None
         and growth_per_tick <= limits["max_database_growth_bytes_per_tick"]
@@ -1058,6 +1060,7 @@ def _resource_evidence(
     return passed, {
         "peak_rss_mb": peak_rss,
         "min_available_memory_gb": available,
+        "sampling_error": sampling_error,
         "database_growth_bytes": growth,
         "database_growth_bytes_per_tick": (
             round(growth_per_tick, 6) if growth_per_tick is not None else None),
