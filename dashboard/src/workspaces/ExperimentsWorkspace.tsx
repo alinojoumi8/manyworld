@@ -1,4 +1,5 @@
 import { Link, useParams, useSearchParams } from "react-router";
+import { CounterfactualStudioWorkspace } from "./CounterfactualStudioWorkspace";
 import { PriceStudyWorkbench } from "./StudyLauncher";
 import {
   experimentActionState,
@@ -23,7 +24,7 @@ type ExperimentsProjection = {
     totals?: {provider_calls: number; cost_usd: number; accepted: number; attempted: number};
     services?: EvidenceRow[]};
 };
-type View = "evidence" | "rehearsals" | "forecasts" | "campaigns" | "inputs" | "price-studies" | "decisions";
+type View = "evidence" | "rehearsals" | "forecasts" | "campaigns" | "inputs" | "price-studies" | "counterfactual-studio" | "decisions";
 
 function text(value: unknown, fallback = "—") {
   return value === null || value === undefined || value === "" ? fallback : String(value).replaceAll("_", " ");
@@ -49,7 +50,7 @@ export function ExperimentsWorkspace() {
   const [searchParams, setSearchParams] = useSearchParams();
   const model = normalizeExperimentsWorkspace(projection.data || {});
   const requested = searchParams.get("view");
-  const view: View = ["evidence", "rehearsals", "forecasts", "campaigns", "inputs", "price-studies", "decisions"].includes(String(requested)) ? requested as View : "evidence";
+  const view: View = ["evidence", "rehearsals", "forecasts", "campaigns", "inputs", "price-studies", "counterfactual-studio", "decisions"].includes(String(requested)) ? requested as View : "evidence";
   const selectedId = validatedSelectedId(experimentId);
   const selected = model.experiments.find(item => Number(item.id) === selectedId) as EvidenceRow | undefined;
   const selectedResults = selected ? model.results.filter(item => Number(item.experiment_id) === Number(selected.id)) : [];
@@ -69,7 +70,7 @@ export function ExperimentsWorkspace() {
     <WorkspaceHeader title="Experiments" kicker="Evidence scope and counterfactual lab"
       sourceLabel="Experiments workspace committed projection" envelope={projection.envelope} />
     <WorkspaceState loading={projection.loading} error={projection.error}>
-      {view !== "price-studies" && <>
+      {view !== "price-studies" && view !== "counterfactual-studio" && <>
       <dl className="world-os-summary-strip" aria-label="Experiment summary">
         <div><dt>Acceptance records</dt><dd>{model.acceptance.length}</dd></div>
         <div><dt>Checkpoints</dt><dd>{model.checkpoints.length}</dd></div>
@@ -85,10 +86,11 @@ export function ExperimentsWorkspace() {
       </aside>
       </>}
       <div className="world-os-view-switch world-os-experiment-tabs" role="group" aria-label="Experiment evidence view">
-        {(["evidence", "rehearsals", "forecasts", "campaigns", "inputs", "price-studies", "decisions"] as View[]).map(item => <button type="button" key={item} aria-pressed={view === item} onClick={() => choose(item)}>{item === "price-studies" ? "Price studies" : text(item)}</button>)}
+        {(["evidence", "rehearsals", "forecasts", "campaigns", "inputs", "price-studies", "counterfactual-studio", "decisions"] as View[]).map(item => <button type="button" key={item} aria-pressed={view === item} onClick={() => choose(item)}>{item === "price-studies" ? "Price studies" : item === "counterfactual-studio" ? "Counterfactual Studio" : text(item)}</button>)}
       </div>
 
       {view === "price-studies" && <PriceStudyWorkbench />}
+      {view === "counterfactual-studio" && <CounterfactualStudioWorkspace />}
       {view === "decisions" && <article className="world-os-workspace-card">
         <header><div><p className="world-os-kicker">Bounded economic choices</p><h3>Agent decisions</h3></div></header>
         <p>Latest {projection.data?.decisions?.items.length || 0} of {projection.data?.decisions?.total || 0} recorded decisions at this tick. Confidence describes answer concentration, not the probability of economic success. Accepted actions passed engine validation.</p>
