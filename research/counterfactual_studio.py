@@ -244,39 +244,39 @@ def _resolve_base_config(spec: CounterfactualStudySpec) -> dict[str, Any]:
 
 
 def _extract_provider_names(config: Mapping[str, Any]) -> list[str]:
+    """Recursively inspect every executable provider route under ``config['llm']``."""
     found: list[str] = []
     llm = config.get("llm")
-    if isinstance(llm, Mapping):
-        for key in ("provider", "fallback_provider"):
-            val = llm.get(key)
-            if isinstance(val, str) and val.strip():
-                found.append(val.strip().lower())
-        dp = llm.get("decision_policy")
-        if isinstance(dp, Mapping):
-            for key in ("provider", "fallback_provider"):
-                val = dp.get(key)
-                if isinstance(val, str) and val.strip():
-                    found.append(val.strip().lower())
-            for nested_key in ("primary", "fallback"):
-                nested = dp.get(nested_key)
-                if isinstance(nested, Mapping):
-                    p = nested.get("provider")
-                    if isinstance(p, str) and p.strip():
-                        found.append(p.strip().lower())
-            providers = dp.get("providers")
-            if isinstance(providers, Sequence) and not isinstance(providers, (str, bytes)):
-                for item in providers:
-                    if isinstance(item, str) and item.strip():
-                        found.append(item.strip().lower())
-                    elif isinstance(item, Mapping):
-                        p = item.get("provider")
-                        if isinstance(p, str) and p.strip():
-                            found.append(p.strip().lower())
+    if not isinstance(llm, Mapping):
+        return found
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, Mapping):
+            for key, val in node.items():
+                k = str(key).strip().lower()
+                if k in {"provider", "fallback_provider"}:
+                    if isinstance(val, str) and val.strip():
+                        found.append(val.strip().lower())
+                elif k == "providers" and isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+                    for item in val:
+                        if isinstance(item, str) and item.strip():
+                            found.append(item.strip().lower())
+                        else:
+                            _walk(item)
+                else:
+                    _walk(val)
+        elif isinstance(node, Sequence) and not isinstance(node, (str, bytes)):
+            for item in node:
+                _walk(item)
+
+    _walk(llm)
     return found
 
 
-def enforce_spend_boundary(spec: CounterfactualStudySpec, resolved_configs: Sequence[Mapping[str, Any]]) -> None:
-    """Block paid external LLM inference unless explicit spend approval is provided."""
+def enforce_spend_boundary(
+    spec: CounterfactualStudySpec, resolved_configs: Sequence[Mapping[str, Any]]
+) -> None:
+    """Block paid external LLM inference until shared cross-worker campaign accounting is wired."""
     paid_detected: set[str] = set()
     for cfg in resolved_configs:
         for provider in _extract_provider_names(cfg):
@@ -284,17 +284,12 @@ def enforce_spend_boundary(spec: CounterfactualStudySpec, resolved_configs: Sequ
                 paid_detected.add(provider)
     if not paid_detected:
         return
-    if (
-        not spec.allow_paid_providers
-        or not spec.spend_approval_token
-        or spec.max_spend_usd <= 0.0
-    ):
-        raise SpendApprovalRequiredError(
-            "Paid external provider(s) detected "
-            f"({', '.join(sorted(paid_detected))}): multi-seed live LLM studies require "
-            "explicit per-campaign spend approval (allow_paid_providers=True, "
-            "spend_approval_token, and max_spend_usd > 0)."
-        )
+    raise SpendApprovalRequiredError(
+        "Paid external provider(s) detected in executable LLM routing "
+        f"({', '.join(sorted(paid_detected))}): Counterfactual Studio executes provider-free "
+        "deterministic/scripted studies only until shared cross-worker CompletionGuard campaign "
+        "budget accounting is enabled."
+    )
 
 
 def _build_arm_config(
@@ -759,16 +754,22 @@ def _summarize_emergence(
     seeds: Sequence[int],
 ) -> dict[str, Any]:
     by_arm: dict[str, list[dict[str, Any]]] = {a: [] for a in arms}
-    gamma_lookup: dict[tuple[str, int], float] = {}
+    panel_lookup: dict[tuple[str, str, int], tuple[float, bool]] = {}
     for cell in cells:
         em = cell.get("emergence")
         if isinstance(em, Mapping):
             arm = str(cell["arm"])
             seed = int(cell["seed"])
             by_arm.setdefault(arm, []).append(dict(em))
-            g = em.get("coupling_gain_gamma")
-            if isinstance(g, (int, float)) and math.isfinite(float(g)):
-                gamma_lookup[(arm, seed)] = float(g)
+            for panel_name in ("bank_withdrawal", "economic_activity"):
+                p_obj = em.get(panel_name)
+                if isinstance(p_obj, Mapping):
+                    g_val = p_obj.get("gamma")
+                    if isinstance(g_val, (int, float)) and math.isfinite(float(g_val)):
+                        panel_lookup[(panel_name, arm, seed)] = (
+                            float(g_val),
+                            bool(p_obj.get("signal_present", False)),
+                        )
 
     arm_summaries = {
         arm: aggregate_arm_emergence(by_arm.get(arm, []), seed=42 + idx)
@@ -778,22 +779,41 @@ def _summarize_emergence(
     for idx, arm in enumerate(arms):
         if arm == baseline_arm:
             continue
-        coupled_vals: list[float] = []
-        base_vals: list[float] = []
-        matched: list[int] = []
-        for s in seeds:
-            c_g = gamma_lookup.get((arm, int(s)))
-            b_g = gamma_lookup.get((baseline_arm, int(s)))
-            if c_g is not None and b_g is not None:
-                coupled_vals.append(c_g)
-                base_vals.append(b_g)
-                matched.append(int(s))
-        pairwise_vs_baseline[arm] = compare_coupled_vs_uncoupled(
-            coupled_vals,
-            base_vals,
-            seeds=matched,
-            seed=100 + idx,
+        by_panel: dict[str, dict[str, Any]] = {}
+        panel_has_signal: dict[str, bool] = {}
+        for p_offset, panel_name in enumerate(("bank_withdrawal", "economic_activity")):
+            coupled_vals: list[float] = []
+            base_vals: list[float] = []
+            matched: list[int] = []
+            any_signal = False
+            for s in seeds:
+                c_entry = panel_lookup.get((panel_name, arm, int(s)))
+                b_entry = panel_lookup.get((panel_name, baseline_arm, int(s)))
+                if c_entry is not None and b_entry is not None:
+                    coupled_vals.append(c_entry[0])
+                    base_vals.append(b_entry[0])
+                    matched.append(int(s))
+                    if c_entry[1] or b_entry[1]:
+                        any_signal = True
+            panel_has_signal[panel_name] = any_signal
+            by_panel[panel_name] = {
+                "panel": panel_name,
+                **compare_coupled_vs_uncoupled(
+                    coupled_vals,
+                    base_vals,
+                    seeds=matched,
+                    seed=100 + idx * 10 + p_offset,
+                ),
+            }
+        # Always compare both arms on the SAME behavioral observable (never cross-panel).
+        chosen_panel = (
+            "bank_withdrawal" if panel_has_signal.get("bank_withdrawal") else "economic_activity"
         )
+        pairwise_vs_baseline[arm] = {
+            **by_panel[chosen_panel],
+            "panel": chosen_panel,
+            "by_panel": by_panel,
+        }
     return {
         "baseline_arm": baseline_arm,
         "by_arm": arm_summaries,
@@ -816,7 +836,7 @@ def _render_report_markdown(summary: Mapping[str, Any], manifest: Mapping[str, A
         f"- **Study ID:** `{study['study_id']}`",
         f"- **Design:** {len(study['seeds'])} seeds × {len(study['arms'])} arms × {study['ticks']} ticks",
         f"- **Design Commitment SHA-256:** `{manifest['design_commitment_sha256']}`",
-        f"- **Bundle SHA-256:** `{manifest['bundle_sha256']}`",
+        f"- **Core Evidence SHA-256:** `{manifest['core_evidence_sha256']}` (final `bundle_sha256` including reports is recorded in `study-manifest.json`)",
         f"- **Verified Cells:** {manifest['counts']['replay_verified_cells']}/{manifest['counts']['total_cells']} offline replay exact, {manifest['counts']['reconciled_cells']}/{manifest['counts']['total_cells']} ledger reconciled",
         "",
         "## Paired Treatment Effects (95% Percentile Bootstrap CI)",
@@ -1136,7 +1156,7 @@ def run_counterfactual_study(
         "reconciled_cells": replay_proofs_doc["reconciled_cells"],
     }
 
-    # Pre-build core manifest to stamp report markdown with real bundle hashes.
+    # Pre-build core evidence manifest (before reports) and commit its exact digest.
     provisional_manifest = {
         "schema": STUDIO_BUNDLE_SCHEMA,
         "study_id": clean.study_id,
@@ -1164,16 +1184,17 @@ def run_counterfactual_study(
             },
         },
     }
-    core_bundle_sha256 = digest_json(provisional_manifest)
-    manifest_with_sha = {**provisional_manifest, "bundle_sha256": core_bundle_sha256}
+    core_evidence_sha256 = digest_json(provisional_manifest)
+    manifest_for_report = {**provisional_manifest, "core_evidence_sha256": core_evidence_sha256}
 
-    report_md = _render_report_markdown(summary_doc, manifest_with_sha)
+    report_md = _render_report_markdown(summary_doc, manifest_for_report)
     report_csv = _render_report_csv(summary_doc)
     md_path = publish_bytes(bundle_dir / "report.md", report_md.encode("utf-8"))
     csv_path = publish_bytes(bundle_dir / "report.csv", report_csv.encode("utf-8"))
 
     final_core = {
         **provisional_manifest,
+        "core_evidence_sha256": core_evidence_sha256,
         "artifacts": {
             **provisional_manifest["artifacts"],
             "report_md": {
@@ -1397,25 +1418,82 @@ def verify_studio_bundle(
         proofs_list = proofs_doc.get("proofs") or []
         total_proofs = len(proofs_list)
         for p in proofs_list:
-            if p.get("replay_exact") and p.get("genesis_hash") and p.get("replay_hash"):
-                replay_verified += 1
-            else:
-                errors.append(f"cell {p.get('arm')}/s{p.get('seed')} lacks exact replay proof")
+            cell_label = f"{p.get('arm')}/s{p.get('seed')}"
+            cell_replay_ok = True
+            if not (p.get("replay_exact") and p.get("genesis_hash") and p.get("replay_hash")):
+                errors.append(f"cell {cell_label} lacks exact replay proof")
+                cell_replay_ok = False
             if p.get("reconciled"):
                 reconciled_count += 1
             else:
-                errors.append(f"cell {p.get('arm')}/s{p.get('seed')} ledger not reconciled")
+                errors.append(f"cell {cell_label} ledger not reconciled")
+
+            cells_present = (root / "cells").is_dir()
             rel_db = p.get("source_database_rel")
             if rel_db:
                 try:
                     db_path = _safe_bundle_child(root, str(rel_db))
                     if db_path.is_file():
                         if file_sha256(db_path) != p.get("source_database_sha256"):
-                            errors.append(
-                                f"source DB sha256 mismatch for {p.get('arm')}/s{p.get('seed')}"
-                            )
+                            errors.append(f"source DB sha256 mismatch for {cell_label}")
+                            cell_replay_ok = False
+                    elif cells_present:
+                        errors.append(f"missing source DB for {cell_label}")
+                        cell_replay_ok = False
                 except CounterfactualStudioError as exc:
                     errors.append(str(exc))
+                    cell_replay_ok = False
+
+            # Validate bound replay-receipt.json and replay database when cell artifacts exist.
+            rel_receipt = p.get("replay_receipt_rel")
+            expected_receipt_sha = p.get("replay_receipt_sha256")
+            if not rel_receipt or not expected_receipt_sha:
+                errors.append(f"cell {cell_label} missing replay_receipt binding")
+                cell_replay_ok = False
+            else:
+                try:
+                    receipt_path = _safe_bundle_child(root, str(rel_receipt))
+                    if receipt_path.is_file():
+                        if file_sha256(receipt_path) != expected_receipt_sha:
+                            errors.append(f"replay_receipt sha256 mismatch for {cell_label}")
+                            cell_replay_ok = False
+                        else:
+                            try:
+                                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                                errors.append(f"unreadable replay_receipt for {cell_label}")
+                                cell_replay_ok = False
+                            else:
+                                comp = receipt.get("comparison") or {}
+                                if not comp.get("exact") or comp.get("replay_hash") != p.get("replay_hash"):
+                                    errors.append(f"replay_receipt comparison mismatch for {cell_label}")
+                                    cell_replay_ok = False
+                                if receipt.get("source_database_sha256") != p.get("source_database_sha256"):
+                                    errors.append(f"replay_receipt source sha mismatch for {cell_label}")
+                                    cell_replay_ok = False
+                                replay_db_raw = receipt.get("replay_database")
+                                replay_db_sha = receipt.get("replay_database_sha256")
+                                if replay_db_raw and replay_db_sha:
+                                    replay_db_path = Path(str(replay_db_raw))
+                                    if not replay_db_path.is_file():
+                                        # Also check relative to receipt_path parent for moved bundles.
+                                        replay_db_path = receipt_path.parent / "replay" / replay_db_path.name
+                                    if replay_db_path.is_file():
+                                        if file_sha256(replay_db_path) != replay_db_sha:
+                                            errors.append(f"replay DB sha256 mismatch for {cell_label}")
+                                            cell_replay_ok = False
+                                    elif cells_present:
+                                        errors.append(f"missing replay DB for {cell_label}")
+                                        cell_replay_ok = False
+                    elif cells_present:
+                        errors.append(f"missing replay_receipt for {cell_label}")
+                        cell_replay_ok = False
+                except CounterfactualStudioError as exc:
+                    errors.append(str(exc))
+                    cell_replay_ok = False
+
+            if cell_replay_ok:
+                replay_verified += 1
         if verify_sqlite_rollups and proofs_list:
             sqlite_errors = _verify_parquet_matches_sqlite(root, proofs_list)
             errors.extend(sqlite_errors)

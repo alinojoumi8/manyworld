@@ -53,10 +53,34 @@ def test_spend_boundary_blocks_paid_llm_providers_without_explicit_approval(tmp_
                 },
             ),
         ),
-        allow_paid_providers=True,  # still missing spend_approval_token and max_spend_usd > 0
+        allow_paid_providers=True,
+        spend_approval_token="tok-123",
+        max_spend_usd=5.0,
     )
     with pytest.raises(SpendApprovalRequiredError, match="anthropic"):
         run_counterfactual_study(spec_nested, output_dir=tmp_path / "out2")
+
+    # Gateway routing keys (default_route / routes / tier_routes) must also be caught.
+    spec_routes = CounterfactualStudySpec(
+        study_id="blocked-gateway-routes",
+        title="Blocked Gateway Routes",
+        seeds=(1, 2),
+        ticks=3,
+        arms=(
+            ArmSpec(name="control", is_baseline=True),
+            ArmSpec(
+                name="routed_arm",
+                config_overrides={
+                    "llm": {
+                        "default_route": {"provider": "google", "model": "gemini-2.5-flash"},
+                        "routes": {"news": {"provider": "openai", "model": "gpt-4o-mini"}},
+                    }
+                },
+            ),
+        ),
+    )
+    with pytest.raises(SpendApprovalRequiredError, match="google"):
+        run_counterfactual_study(spec_routes, output_dir=tmp_path / "out3")
 
 
 def test_parallel_studio_parquet_rollup_matches_sqlite_and_detects_tampering(tmp_path: Path):
@@ -109,10 +133,14 @@ def test_parallel_studio_parquet_rollup_matches_sqlite_and_detects_tampering(tmp
     assert dep_effect["n_pairs"] == 3
     assert dep_effect["mean_difference"] < 0
 
-    # Real bank-run withdrawal signal captured in coupled arm emergence diagnostics.
+    # Real bank-run withdrawal signal captured in coupled arm emergence diagnostics,
+    # and pairwise comparison uses a single consistent observable panel across both arms.
     coupled_em = summary["emergence"]["by_arm"]["coupled_rumor_cascade"]
     assert coupled_em["n_seeds"] == 3
     assert coupled_em["mean_bank_withdrawal_gamma"] is not None
+    pw = summary["emergence"]["pairwise_vs_baseline"]["coupled_rumor_cascade"]
+    assert pw["panel"] == "bank_withdrawal"
+    assert set(pw["by_panel"].keys()) == {"bank_withdrawal", "economic_activity"}
 
     # Fan-chart series populated across ticks 0..7 (genesis + 7 steps) for both arms.
     fan_dep = summary["fan_series"]["bank_deposits:1"]
@@ -129,11 +157,24 @@ def test_parallel_studio_parquet_rollup_matches_sqlite_and_detects_tampering(tmp
     assert verified["reconciled_cells"] == 6
     assert verified["sqlite_rollups_checked"] is True
 
-    # Report artifacts exist and contain commitment hashes.
+    # Report artifacts exist and cite matching core_evidence_sha256 (not mismatched provisional bundle hash).
     md_text = (bundle_dir / "report.md").read_text(encoding="utf-8")
     csv_text = (bundle_dir / "report.csv").read_text(encoding="utf-8")
     assert manifest["design_commitment_sha256"] in md_text
+    assert manifest["core_evidence_sha256"] in md_text
+    assert "Core Evidence SHA-256" in md_text
     assert "bank_deposits:1" in csv_text
+
+    # Tamper test 0: modifying a bound replay-receipt.json must fail replay proof verification!
+    first_proof = proofs["proofs"][0]
+    receipt_path = bundle_dir / first_proof["replay_receipt_rel"]
+    orig_receipt = receipt_path.read_bytes()
+    receipt_path.write_bytes(orig_receipt + b"\n")
+    tampered_receipt = verify_studio_bundle(bundle_dir, verify_sqlite_rollups=False)
+    assert tampered_receipt["ok"] is False
+    assert tampered_receipt["replay_verified_cells"] == 5
+    assert any("replay_receipt sha256 mismatch" in err for err in tampered_receipt["errors"])
+    receipt_path.write_bytes(orig_receipt)
 
     # Tamper test 1: modifying a Parquet file must fail verification closed!
     macro_pq = bundle_dir / "parquet" / "macro_series.parquet"
