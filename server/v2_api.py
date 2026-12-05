@@ -148,6 +148,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
     def projection_principal(
         *, agent_id: int | None = None, disclosure_case_id: int | None = None,
         truth: bool = False, owner_id: str = "local-operator",
+        as_of_tick: int | None = None,
     ) -> tuple[Principal, Any]:
         if getattr(controller, "hosted_safe", False):
             if truth:
@@ -175,7 +176,9 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
             return Principal(
                 f"agent:{int(agent_id)}", agent_id=int(agent_id),
                 disclosure_case_id=disclosure_case_id), None
-        return ordinary_principal_for_store(store, getattr(world, "config", None)), None
+        return ordinary_principal_for_store(
+            store, getattr(world, "config", None), as_of_tick=as_of_tick
+        ), None
 
     def projection_tick(tick: str | int | None, fork_id: str | None) -> int:
         try:
@@ -210,7 +213,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         agent_id: int | None = Query(default=None, gt=0),
     ):
         as_of_tick = projection_tick(tick, fork_id)
-        principal, _ = projection_principal(agent_id=agent_id)
+        principal, _ = projection_principal(agent_id=agent_id, as_of_tick=as_of_tick)
         selected = tuple(sorted({item.strip() for item in domains.split(",") if item.strip()}))
         data = projection_cache.snapshot(
             store, principal, as_of_tick=as_of_tick, domains=selected)
@@ -277,7 +280,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
             raise HTTPException(status_code=422, detail="unsupported search kind")
         selected = tuple(kind for kind in SEARCH_KINDS if kind in set(requested))
         as_of_tick = projection_tick(tick, fork_id)
-        principal, _ = projection_principal()
+        principal, _ = projection_principal(as_of_tick=as_of_tick)
         data = build_search(
             store,
             principal,
@@ -294,7 +297,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         tick: str = Query("live"), fork_id: str | None = None,
     ):
         as_of_tick = projection_tick(tick, fork_id)
-        principal, _ = projection_principal()
+        principal, _ = projection_principal(as_of_tick=as_of_tick)
         data = projection_cache.snapshot(
             store, principal, as_of_tick=as_of_tick, domains=("communications",))[
                 "communications"]
@@ -323,7 +326,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
                 detail="unsealing feed only serves lag-authorized public disclosures",
             )
         as_of_tick = projection_tick(tick, fork_id)
-        principal, _ = projection_principal()
+        principal, _ = projection_principal(as_of_tick=as_of_tick)
         run_lineage = lineage(store)
         cache_key = (
             run_lineage["run_id"],
@@ -370,7 +373,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
                 detail="season broadcast only serves lag-authorized public observer data",
             )
         as_of_tick = projection_tick(tick, fork_id)
-        principal, _ = projection_principal()
+        principal, _ = projection_principal(as_of_tick=as_of_tick)
         run_lineage = lineage(store)
         cache_key = (
             "broadcast",
@@ -421,7 +424,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
                 detail="daily unsealing dossier only serves lag-authorized public disclosures",
             )
         as_of_tick = projection_tick(tick, fork_id)
-        principal, _ = projection_principal()
+        principal, _ = projection_principal(as_of_tick=as_of_tick)
         data = build_daily_dossier(
             store,
             as_of_tick=as_of_tick,
@@ -446,7 +449,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         as_of_tick = projection_tick(tick, fork_id)
         principal, audit = projection_principal(
             agent_id=agent_id, disclosure_case_id=disclosure_case_id,
-            truth=truth, owner_id=x_operator_id)
+            truth=truth, owner_id=x_operator_id, as_of_tick=as_of_tick)
         data = build_threads(
             store, principal, as_of_tick=as_of_tick,
             after_thread_id=after, limit=limit, truth_audit=audit)
@@ -463,7 +466,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         as_of_tick = projection_tick(tick, fork_id)
         principal, audit = projection_principal(
             agent_id=agent_id, disclosure_case_id=disclosure_case_id,
-            truth=truth, owner_id=x_operator_id)
+            truth=truth, owner_id=x_operator_id, as_of_tick=as_of_tick)
         data = build_message(
             store, principal, int(message_id), as_of_tick=as_of_tick,
             include_body=True, truth_audit=audit)
@@ -482,7 +485,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
     ):
         as_of_tick = projection_tick(tick, fork_id)
         principal, audit = projection_principal(
-            agent_id=agent_id, truth=truth, owner_id=x_operator_id)
+            agent_id=agent_id, truth=truth, owner_id=x_operator_id, as_of_tick=as_of_tick)
         try:
             data = build_causal_projection(
                 store, principal, kind, object_id, as_of_tick=as_of_tick, depth=depth,
@@ -1138,7 +1141,17 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
 
     @router.get("/politics")
     async def political_projection(after_id: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
+        from server.projections.workspaces import filter_public_bill_metadata
+
         state = world.economy.politics.state()
+        current_tick = int(store.tick or 0)
+        for bill in state.get("bills") or []:
+            raw_meta = load_json(bill.get("metadata_json"), {})
+            if isinstance(raw_meta, dict) and "lobbying_message_ids" in raw_meta:
+                filtered = filter_public_bill_metadata(
+                    store, raw_meta, config=getattr(world, "config", None), as_of_tick=current_tick
+                )
+                bill["metadata_json"] = json.dumps(filtered, sort_keys=True)
         activities = store.query(
             "SELECT * FROM lobbying_activities WHERE id>? ORDER BY id LIMIT ?", (after_id, limit))
         state["lobbying"] = _page(activities, limit)
@@ -1150,6 +1163,40 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
             world.config.get("llm", {}).get("institutional_role_purposes", False)
         )
         return state
+
+    @router.get("/constitutional/revisions")
+    async def constitutional_revisions_projection(
+        tick: str = Query("live"),
+        fork_id: str | None = None,
+    ):
+        from engine.packs.constitutional_rules import (
+            GovernableParameterRegistry,
+            build_rule_revision_markers,
+        )
+        from server.projections.workspaces import build_public_rule_revisions
+
+        as_of_tick = projection_tick(tick, fork_id)
+        principal, _ = projection_principal(as_of_tick=as_of_tick)
+        revisions = build_public_rule_revisions(
+            store,
+            config=getattr(world, "config", None),
+            as_of_tick=as_of_tick,
+            principal=principal,
+        )
+        markers = build_rule_revision_markers(revisions)
+        registry = GovernableParameterRegistry().describe()
+        pol_cfg = (getattr(world, "config", None) or {}).get("political_model") or {}
+        data = {
+            "constitutional_sandbox_enabled": bool(
+                pol_cfg.get("constitutional_sandbox", False) or bool(revisions)
+            ),
+            "revisions": revisions,
+            "markers": markers,
+            "registry": registry,
+        }
+        return build_envelope(
+            store, principal, "constitutional.revisions", data, as_of_tick=as_of_tick
+        )
 
     @router.get("/information")
     async def information_projection(after_id: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):

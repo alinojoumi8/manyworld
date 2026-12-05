@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from .ledger import Ledger, SYS_GOV
 from .legal import LegalInstitution
+from .packs.constitutional_rules import ConstitutionalSandbox
 from .store import Store
 from .local_participation import is_local
 
@@ -21,7 +22,8 @@ ALLOWED_POLICY_RULES = {
 
 class PoliticalEconomy:
     def __init__(self, store: Store, ledger: Ledger, legal: LegalInstitution,
-                 config: dict | None = None, *, engine_semantics_version: int = 2):
+                 config: dict | None = None, *, engine_semantics_version: int = 2,
+                 constitutional_sandbox: ConstitutionalSandbox | None = None):
         self.store = store
         self.ledger = ledger
         self.legal = legal
@@ -33,6 +35,10 @@ class PoliticalEconomy:
         # actor-bound checks.
         self.actor_bound_authorization = bool(
             self.config.get("actor_bound_authorization", False))
+        self.constitutional_sandbox = constitutional_sandbox or ConstitutionalSandbox()
+        self.constitutional_sandbox_enabled = bool(
+            self.config.get("constitutional_sandbox", False))
+        self.economy: Any = None
         self.house_seats = int(self.config.get("house_seats", 12))
         self.senate_seats = int(self.config.get("senate_seats", 6))
         self.house_interval = int(self.config.get("house_election_interval_ticks", 180))
@@ -124,10 +130,48 @@ class PoliticalEconomy:
         legislator = self._legislator_for_agent(actor_id)
         if not legislator:
             return {"ok": False, "reason": "only an active legislator may sponsor a bill"}
-        changes = dict(data.get("policy_changes", {}))
-        error = self._validate_policy_changes(changes)
+        raw_changes = data.get("policy_changes", {})
+        if not isinstance(raw_changes, dict):
+            return {"ok": False, "reason": "policy_changes must be a mapping"}
+        changes = dict(raw_changes)
+        raw_lag = data.get("effective_lag_ticks")
+        if raw_lag is not None and (isinstance(raw_lag, bool) or not isinstance(raw_lag, int)):
+            return {"ok": False, "reason": "effective_lag_ticks must be an integer"}
+        raw_msg_ids = data.get("lobbying_message_ids")
+        lobbying_message_ids: list[int] = []
+        if raw_msg_ids is not None:
+            if not isinstance(raw_msg_ids, (list, tuple)):
+                return {"ok": False, "reason": "lobbying_message_ids must be a list of message IDs"}
+            for mid in raw_msg_ids:
+                if isinstance(mid, bool) or not isinstance(mid, int) or mid <= 0:
+                    return {"ok": False, "reason": "lobbying_message_ids must contain positive integers"}
+                lobbying_message_ids.append(int(mid))
+            lobbying_message_ids = sorted(set(lobbying_message_ids))
+        use_sandbox = self._uses_constitutional_sandbox(
+            changes,
+            effective_lag_ticks=raw_lag,
+            lobbying_message_ids=lobbying_message_ids,
+        )
+        effective_lag: int | None = None
+        if use_sandbox:
+            effective_lag = (
+                int(raw_lag)
+                if raw_lag is not None
+                else self.constitutional_sandbox.registry.required_lag_for(changes.keys(), requested_lag=1)
+            )
+        error = self._validate_policy_changes(
+            changes,
+            effective_lag_ticks=raw_lag,
+            effective_tick=(int(tick) + effective_lag) if effective_lag is not None else None,
+        )
         if error:
             return {"ok": False, "reason": error}
+        metadata = dict(data.get("metadata", {})) if isinstance(data.get("metadata"), dict) else {}
+        if use_sandbox:
+            metadata["constitutional_sandbox"] = True
+            metadata["effective_lag_ticks"] = effective_lag
+            if lobbying_message_ids:
+                metadata["lobbying_message_ids"] = lobbying_message_ids
         topic = str(data.get("topic", "technology"))
         committee = self._committee_for(str(legislator["chamber"]), topic)
         sequence = int(self.store.scalar("SELECT COALESCE(MAX(id),0)+1 FROM bills", default=1))
@@ -138,16 +182,19 @@ class PoliticalEconomy:
             origin_chamber=legislator["chamber"], committee_id=int(committee["id"]),
             status="committee", current_version=1, introduced_tick=tick,
             policy_changes_json=json.dumps(changes, sort_keys=True),
-            metadata_json=json.dumps(data.get("metadata", {}), sort_keys=True))
+            metadata_json=json.dumps(metadata, sort_keys=True))
         self.store.insert(
             "bill_versions", bill_id=bill_id, version=1, tick=tick,
             author_legislator_id=int(legislator["id"]),
             summary=str(data.get("summary", title))[:1000], text_json=json.dumps({
                 "title": title, "policy_changes": changes}, sort_keys=True))
         self._bill_action(bill_id, tick, "introduced", actor_id, {"committee_id": int(committee["id"])})
-        self.store.log_event(tick, "bill_introduced", {"bill_id": bill_id, "bill_key": bill_key,
+        intro_event_id = self.store.log_event(tick, "bill_introduced", {"bill_id": bill_id, "bill_key": bill_key,
             "title": title, "origin_chamber": legislator["chamber"], "policy_changes": changes},
             phase="EXECUTION", subject_type="bill", subject_id=bill_id, importance=3.0)
+        if use_sandbox:
+            self._merge_bill_metadata(bill_id, {"introduced_event_id": intro_event_id})
+            return {"ok": True, "bill_id": bill_id, "status": "committee", "effective_lag_ticks": effective_lag}
         return {"ok": True, "bill_id": bill_id, "status": "committee"}
 
     def amend_bill(self, tick: int, actor_id: int, bill_id: int,
@@ -158,14 +205,30 @@ class PoliticalEconomy:
             return {"ok": False, "reason": "bill is not amendable"}
         if not legislator:
             return {"ok": False, "reason": "active legislator required"}
+        meta = self._bill_metadata(bill)
         changes = json.loads(bill["policy_changes_json"] or "{}")
         changes.update(dict(amendment.get("policy_changes", {})))
-        error = self._validate_policy_changes(changes)
+        raw_lag = amendment.get("effective_lag_ticks", meta.get("effective_lag_ticks"))
+        if raw_lag is not None and (isinstance(raw_lag, bool) or not isinstance(raw_lag, int)):
+            return {"ok": False, "reason": "effective_lag_ticks must be an integer"}
+        error = self._validate_policy_changes(changes, effective_lag_ticks=raw_lag)
         if error:
             return {"ok": False, "reason": error}
         version = int(bill["current_version"]) + 1
-        self.store.update("bills", bill_id, current_version=version,
-                          policy_changes_json=json.dumps(changes, sort_keys=True), status="committee")
+        update_fields: dict[str, Any] = {
+            "current_version": version,
+            "policy_changes_json": json.dumps(changes, sort_keys=True),
+            "status": "committee",
+        }
+        if self._uses_constitutional_sandbox(changes, effective_lag_ticks=raw_lag, metadata=meta):
+            meta["constitutional_sandbox"] = True
+            meta["effective_lag_ticks"] = (
+                int(raw_lag)
+                if raw_lag is not None
+                else self.constitutional_sandbox.registry.required_lag_for(changes.keys(), requested_lag=1)
+            )
+            update_fields["metadata_json"] = json.dumps(meta, sort_keys=True)
+        self.store.update("bills", bill_id, **update_fields)
         self.store.execute("DELETE FROM legislative_votes WHERE bill_id=?", (bill_id,))
         self.store.insert(
             "bill_versions", bill_id=bill_id, version=version, tick=tick,
@@ -229,10 +292,32 @@ class PoliticalEconomy:
                 "SELECT 1 FROM bill_actions WHERE bill_id=? AND action_type=?", (bill_id, f"{other}_passed"))
             status = "executive" if other_passed else f"floor_{other}"
             self.store.update("bills", bill_id, status=status)
+            if self._bill_uses_constitutional_sandbox(bill):
+                vote_eid = self.store.log_event(
+                    tick,
+                    "bill_vote_passed",
+                    {
+                        "bill_id": bill_id,
+                        "chamber": chamber,
+                        "yes": yes,
+                        "seats": seats,
+                        "next_status": status,
+                    },
+                    phase="EXECUTION",
+                    subject_type="bill",
+                    subject_id=bill_id,
+                    importance=3.2,
+                )
+                meta = self._bill_metadata(bill)
+                vote_ids = list(meta.get("vote_event_ids") or [])
+                vote_ids.append(vote_eid)
+                self._merge_bill_metadata(
+                    bill_id, {"vote_event_id": vote_eid, "vote_event_ids": vote_ids}
+                )
         return {"ok": True, "bill_id": bill_id, "status": status, "yes": yes, "seats": seats}
 
     def executive_action(self, tick: int, actor_id: int, bill_id: int,
-                         action: str, effective_delay_ticks: int = 1) -> dict[str, Any]:
+                         action: str, effective_delay_ticks: int | None = None) -> dict[str, Any]:
         if not is_local(self, actor_id):
             return {"ok": False, "reason": "local executive authority required"}
         actor = self.store.query_one("SELECT role FROM agents WHERE id=? AND alive=1", (actor_id,))
@@ -249,7 +334,28 @@ class PoliticalEconomy:
             self.store.log_event(tick, "bill_vetoed", {"bill_id": bill_id}, phase="EXECUTION",
                                  subject_type="bill", subject_id=bill_id, importance=3.5)
             return {"ok": True, "bill_id": bill_id, "status": "vetoed"}
-        effective_tick = tick + max(1, int(effective_delay_ticks))
+        changes = json.loads(bill["policy_changes_json"] or "{}")
+        meta = self._bill_metadata(bill)
+        use_sandbox = bool(changes) and self._bill_uses_constitutional_sandbox(bill)
+        if use_sandbox:
+            if effective_delay_ticks is not None:
+                if isinstance(effective_delay_ticks, bool) or not isinstance(effective_delay_ticks, int):
+                    return {"ok": False, "reason": "effective_delay_ticks must be an integer"}
+                lag = int(effective_delay_ticks)
+            elif meta.get("effective_lag_ticks") is not None:
+                lag = int(meta["effective_lag_ticks"])
+            else:
+                lag = self.constitutional_sandbox.registry.required_lag_for(changes.keys(), requested_lag=1)
+            effective_tick = tick + lag
+            error = self._validate_policy_changes(
+                changes, effective_lag_ticks=lag, effective_tick=effective_tick
+            )
+            if error:
+                return {"ok": False, "reason": error}
+            self._enact_bill(tick, bill, actor_id, effective_tick, action_type="signed", effective_lag_ticks=lag)
+            return {"ok": True, "bill_id": bill_id, "status": "enacted", "effective_tick": effective_tick}
+        delay = 1 if effective_delay_ticks is None else int(effective_delay_ticks)
+        effective_tick = tick + max(1, delay)
         self._enact_bill(tick, bill, actor_id, effective_tick, action_type="signed")
         return {"ok": True, "bill_id": bill_id, "status": "enacted", "effective_tick": effective_tick}
 
@@ -271,26 +377,66 @@ class PoliticalEconomy:
             "SELECT 1 FROM bill_actions WHERE bill_id=? AND action_type=?",
             (bill_id, f"override_{candidate}_passed")) for candidate in ("house", "senate"))
         if both:
+            changes = json.loads(bill["policy_changes_json"] or "{}")
+            meta = self._bill_metadata(bill)
+            if changes and self._bill_uses_constitutional_sandbox(bill):
+                lag = max(
+                    int(meta.get("effective_lag_ticks") or 1),
+                    self.constitutional_sandbox.registry.required_lag_for(changes.keys(), requested_lag=1),
+                )
+                error = self._validate_policy_changes(
+                    changes, effective_lag_ticks=lag, effective_tick=tick + lag
+                )
+                if error:
+                    return {"ok": False, "reason": error}
+                self._enact_bill(
+                    tick, bill, actor_id, tick + lag, action_type="veto_overridden", effective_lag_ticks=lag
+                )
+                return {"ok": True, "bill_id": bill_id, "status": "enacted", "effective_tick": tick + lag}
             self._enact_bill(tick, bill, actor_id, tick + 1, action_type="veto_overridden")
             return {"ok": True, "bill_id": bill_id, "status": "enacted"}
         return {"ok": True, "bill_id": bill_id, "status": "vetoed", "chamber_yes": yes}
 
     def _enact_bill(self, tick: int, bill, actor_id: int, effective_tick: int,
-                    *, action_type: str) -> None:
+                    *, action_type: str, effective_lag_ticks: int | None = None) -> None:
         changes = json.loads(bill["policy_changes_json"] or "{}")
+        policy_rule_ids: dict[str, int] = {}
         for key, value in sorted(changes.items()):
-            self.store.insert(
+            pr_id = self.store.insert(
                 "policy_rules", bill_id=int(bill["id"]), rule_key=key,
                 value_json=json.dumps(value, sort_keys=True), enacted_tick=tick,
                 effective_tick=effective_tick, status="pending")
+            policy_rule_ids[key] = pr_id
         self.store.update("bills", int(bill["id"]), status="enacted",
                           executive_action_tick=tick, effective_tick=effective_tick)
         self._bill_action(int(bill["id"]), tick, action_type, actor_id,
                           {"effective_tick": effective_tick, "policy_changes": changes})
-        self.store.log_event(tick, "bill_enacted", {"bill_id": int(bill["id"]),
+        enacted_event_id = self.store.log_event(tick, "bill_enacted", {"bill_id": int(bill["id"]),
             "effective_tick": effective_tick, "policy_changes": changes,
             "action_type": action_type}, phase="EXECUTION", subject_type="bill",
             subject_id=int(bill["id"]), importance=4.5)
+        if changes and self._bill_uses_constitutional_sandbox(bill):
+            meta = self._bill_metadata(bill)
+            lag = (
+                int(effective_lag_ticks)
+                if effective_lag_ticks is not None
+                else max(1, int(effective_tick) - int(tick))
+            )
+            self.constitutional_sandbox.record_enacted_revisions(
+                self.store,
+                tick=tick,
+                bill_id=int(bill["id"]),
+                policy_changes=changes,
+                policy_rule_ids=policy_rule_ids,
+                effective_lag_ticks=lag,
+                action_type=action_type,
+                actor_id=actor_id,
+                introduced_event_id=meta.get("introduced_event_id"),
+                vote_event_id=meta.get("vote_event_id"),
+                enacted_event_id=enacted_event_id,
+                lobbying_message_ids=meta.get("lobbying_message_ids") or (),
+                economy=self.economy,
+            )
 
     def _record_vote(self, bill, legislator, stage: str, vote: str, tick: int) -> None:
         self.store.execute(
@@ -323,17 +469,87 @@ class PoliticalEconomy:
             (chamber, f"%{keyword}%"))
 
     @staticmethod
-    def _validate_policy_changes(changes: dict[str, Any]) -> str | None:
-        unknown = sorted(set(changes) - ALLOWED_POLICY_RULES)
-        if unknown:
-            return f"unsupported policy rules: {', '.join(unknown)}"
-        for key, value in changes.items():
-            if key in {"ai.mandatory_acquisition_disclosure", "ai.interoperability_remedy"}:
-                if not isinstance(value, bool):
-                    return f"{key} must be boolean"
-            elif isinstance(value, bool) or not isinstance(value, (int, float)):
-                return f"{key} must be numeric"
-        return None
+    def _bill_metadata(bill: Any) -> dict[str, Any]:
+        raw = bill["metadata_json"] if bill is not None else "{}"
+        try:
+            parsed = json.loads(raw or "{}")
+            return dict(parsed) if isinstance(parsed, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def _merge_bill_metadata(self, bill_id: int, updates: Mapping[str, Any]) -> dict[str, Any]:
+        row = self.store.query_one("SELECT metadata_json FROM bills WHERE id=?", (int(bill_id),))
+        meta = self._bill_metadata(row)
+        meta.update(dict(updates))
+        self.store.update("bills", int(bill_id), metadata_json=json.dumps(meta, sort_keys=True))
+        return meta
+
+    def _uses_constitutional_sandbox(
+        self,
+        changes: Mapping[str, Any],
+        *,
+        effective_lag_ticks: int | None = None,
+        lobbying_message_ids: Sequence[int] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> bool:
+        if self.constitutional_sandbox_enabled:
+            return True
+        if effective_lag_ticks is not None:
+            return True
+        if lobbying_message_ids:
+            return True
+        if metadata and (
+            metadata.get("constitutional_sandbox")
+            or metadata.get("effective_lag_ticks") is not None
+            or metadata.get("lobbying_message_ids")
+        ):
+            return True
+        return any(key not in ALLOWED_POLICY_RULES for key in changes)
+
+    def _bill_uses_constitutional_sandbox(self, bill: Any) -> bool:
+        if bill is None:
+            return False
+        changes = json.loads(bill["policy_changes_json"] or "{}")
+        meta = self._bill_metadata(bill)
+        return self._uses_constitutional_sandbox(changes, metadata=meta)
+
+    def _validate_policy_changes(
+        self,
+        changes: dict[str, Any],
+        *,
+        effective_lag_ticks: int | None = None,
+        enforce_step_delta: bool = True,
+        effective_tick: int | None = None,
+    ) -> str | None:
+        if not isinstance(changes, dict):
+            return "policy_changes must be a mapping"
+        if not changes:
+            if self.constitutional_sandbox_enabled or effective_lag_ticks is not None:
+                return "policy_changes must be a non-empty mapping"
+            return None
+        use_sandbox = self._uses_constitutional_sandbox(
+            changes, effective_lag_ticks=effective_lag_ticks
+        )
+        if not use_sandbox:
+            unknown = sorted(set(changes) - ALLOWED_POLICY_RULES)
+            if unknown:
+                return f"unsupported policy rules: {', '.join(unknown)}"
+            for key, value in changes.items():
+                if key in {"ai.mandatory_acquisition_disclosure", "ai.interoperability_remedy"}:
+                    if not isinstance(value, bool):
+                        return f"{key} must be boolean"
+                elif isinstance(value, bool) or not isinstance(value, (int, float)):
+                    return f"{key} must be numeric"
+            return None
+        error, _, _ = self.constitutional_sandbox.validate_scheduled_changes(
+            self.store,
+            changes,
+            effective_lag_ticks=effective_lag_ticks,
+            effective_tick=effective_tick,
+            enforce_step_delta=enforce_step_delta,
+            economy=self.economy,
+        )
+        return error
 
     # ------------------------------------------------------------------ lobbying
     def lobby(self, tick: int, actor_id: int, data: dict[str, Any]) -> dict[str, Any]:
@@ -359,6 +575,17 @@ class PoliticalEconomy:
         amount = int(data.get("amount_cents", 0))
         if source is None or amount <= 0 or self.ledger.balance(source) < amount:
             return {"ok": False, "reason": "sponsor cannot fund lobbying activity"}
+        raw_message_id = data.get("message_id")
+        message_id: int | None = None
+        if raw_message_id is not None:
+            if isinstance(raw_message_id, bool) or not isinstance(raw_message_id, int) or raw_message_id <= 0:
+                return {"ok": False, "reason": "message_id must be a positive integer"}
+            if self.store.query_one(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='comm_messages'"
+            ) is not None:
+                if not self.store.query_one("SELECT 1 FROM comm_messages WHERE id=?", (raw_message_id,)):
+                    return {"ok": False, "reason": f"lobbying message {raw_message_id} not found"}
+            message_id = int(raw_message_id)
         currency = str(self.store.scalar(
             "SELECT currency_code FROM accounts WHERE id=?", (source,), default="USD") or "USD")
         sink = self.ledger.system_account(SYS_GOV, currency_code=currency)
@@ -372,10 +599,24 @@ class PoliticalEconomy:
             position=str(data.get("position", "support"))[:30], amount_cents=amount,
             transaction_id=txn_id, salience_effect=salience,
             disclosure_tick=tick + self.disclosure_delay, disclosed=0)
-        self.store.log_event(tick, "lobbying_activity", {"activity_id": activity_id,
-            "bill_id": data.get("bill_id"), "position": data.get("position", "support"),
-            "amount_cents": amount, "salience_effect": salience,
-            "disclosure_tick": tick + self.disclosure_delay}, phase="EXECUTION",
+        if message_id is not None and data.get("bill_id") is not None:
+            bill_row = self.store.query_one("SELECT * FROM bills WHERE id=?", (int(data["bill_id"]),))
+            if bill_row is not None:
+                meta = self._bill_metadata(bill_row)
+                existing_msgs = sorted(set(int(m) for m in (meta.get("lobbying_message_ids") or [])) | {message_id})
+                self._merge_bill_metadata(
+                    int(bill_row["id"]),
+                    {"constitutional_sandbox": True, "lobbying_message_ids": existing_msgs},
+                )
+        event_payload: dict[str, Any] = {
+            "activity_id": activity_id,
+            "bill_id": data.get("bill_id"),
+            "position": data.get("position", "support"),
+            "amount_cents": amount,
+            "salience_effect": salience,
+            "disclosure_tick": tick + self.disclosure_delay,
+        }
+        self.store.log_event(tick, "lobbying_activity", event_payload, phase="EXECUTION",
             subject_type="bill", subject_id=data.get("bill_id"), importance=2.0)
         return {"ok": True, "activity_id": activity_id, "transaction_id": txn_id,
                 "salience_effect": salience}
@@ -438,6 +679,10 @@ class PoliticalEconomy:
 
     def _run_nightly(self, tick: int) -> None:
         if not self.enabled:
+            if self.constitutional_sandbox.has_pending_revisions(self.store):
+                self.constitutional_sandbox.apply_due_revisions(
+                    self.store, tick, economy=self.economy, ledger=self.ledger
+                )
             return
         for row in self.store.query(
                 "SELECT id FROM lobbying_activities WHERE disclosed=0 AND disclosure_tick<=? ORDER BY id",
@@ -460,6 +705,10 @@ class PoliticalEconomy:
             self.store.log_event(tick, "policy_rule_effective", {"policy_rule_id": int(rule["id"]),
                 "rule_key": rule["rule_key"], "value": value, "bill_id": rule["bill_id"]},
                 phase="NIGHT_CLOSE", subject_type="bill", subject_id=rule["bill_id"], importance=3.5)
+        if self.constitutional_sandbox.has_pending_revisions(self.store):
+            self.constitutional_sandbox.apply_due_revisions(
+                self.store, tick, economy=self.economy, ledger=self.ledger
+            )
         if getattr(self, "ballots", None) and self.ballots.active(tick):
             return
         if self.house_interval > 0 and tick > 0 and tick % self.house_interval == 0:
