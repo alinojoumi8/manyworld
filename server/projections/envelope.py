@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from communications.policy import Principal, unseal_lag_from_config
+from engine.semantics import semantics_version as resolve_semantics_version
 from engine.store import load_json
 
 
@@ -62,7 +63,7 @@ def validate_fork(store, requested_fork_id: str | None) -> None:
 def semantics_version(store) -> int:
     meta = store.get_meta()
     config = load_json(meta["config_json"], {}) or {}
-    return int(config.get("engine_semantics_version", 1))
+    return resolve_semantics_version(config, default=1)
 
 
 def ordinary_principal_for_store(store, config: dict | None = None) -> Principal:

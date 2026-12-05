@@ -649,9 +649,6 @@ class AgentRuntime:
             f"FROM {self.e.business_control.table} f JOIN agents a ON a.id=f.{self.e.business_control.column} "
             "WHERE f.status IN ('private','listed') AND a.alive=1 "
             "ORDER BY f.id")
-        if self.e.engine_semantics_version >= 21:
-            firms = [firm for firm in firms
-                     if self.e.population.is_local(int(firm["id"]), tick)]
         for founder in firms:
             agent_id = int(founder["id"])
             firm_id = int(founder["recovery_firm_id"])
@@ -741,23 +738,7 @@ class AgentRuntime:
                 offer_id = positive_integer_id(action.get("offer_id"))
                 if offer_id is None:
                     continue
-                if self.e.engine_semantics_version >= 21:
-                    actor_id = positive_integer_id(decision.get("agent_id"))
-                    if actor_id is None:
-                        continue
-                    actor_local = self.e.population.is_local(actor_id, tick)
-                    offer = self.store.query_one(
-                        "SELECT j.firm_id,ap.agent_id FROM job_offers jo "
-                        "JOIN applications ap ON ap.id=jo.application_id "
-                        "JOIN jobs j ON j.id=ap.job_id WHERE jo.id=?", (offer_id,))
-                    if offer is None:
-                        continue
-                    candidate_local = self.e.population.is_local(int(offer["agent_id"]), tick)
-                    if not actor_local or not candidate_local:
-                        continue
-                    firm_id = int(offer["firm_id"])
-                else:
-                    firm_id = self._offer_firm_id(offer_id)
+                firm_id = self._offer_firm_id(offer_id)
                 if firm_id is None or firm_id not in remaining:
                     continue
                 remaining[firm_id] = max(0, remaining[firm_id] - 1)
@@ -827,9 +808,6 @@ class AgentRuntime:
             "ORDER BY ap.agent_id,jo.wage_cents DESC,jo.id")
         for offer in rows:
             candidate_id = int(offer["candidate_agent_id"])
-            if (self.e.engine_semantics_version >= 21
-                    and not self.e.population.is_local(candidate_id, tick)):
-                continue
             firm_id = int(offer["firm_id"])
             if (
                 candidate_id in already_scheduled
@@ -1040,11 +1018,6 @@ class AgentRuntime:
         agent = self.store.query_one(
             "SELECT * FROM agents WHERE id=? AND alive=1", (agent_id,))
         if agent is None:
-            return
-        if int(self.config.get("engine_semantics_version", 1)) >= 21 and (
-                int(agent['age']) < 18 or not self.e.population.is_local(agent_id, tick)):
-            # Outside controls can submit return commands without doing local
-            # memory work or recording attention in the city they have left.
             return
         context = self.ctx.build(agent, tick)
         purpose = str(decision.get("purpose") or context.get("purpose") or "decision")
@@ -1844,12 +1817,6 @@ class AgentRuntime:
         payload_kinds = self._PAYLOAD_OBSERVATION_KINDS
         obs_rows: list[tuple[int, int, str, str, float, str, int, int]] = []
         for kind, subject_type, subject_id, importance_raw, payload_raw in events:
-            if semantics >= 21 and kind in {
-                "participant_control_acquired", "participant_control_released",
-                "participant_action_queued", "participant_action_replaced", "participant_idle",
-            }:
-                # Controller leases are operational input, never lived memories.
-                continue
             needs_payload = (
                 kind in payload_kinds
                 or (
@@ -1953,17 +1920,6 @@ class AgentRuntime:
                 "WHERE tick=? AND kind='summary') ORDER BY agent_id", (tick, tick))
         rollup_every = max(1, int(
             self.config.get("cognition", {}).get("memory_rollup_every", 7)))
-        eligible = None
-        if self.e.engine_semantics_version >= 21:
-            candidates = {int(row['agent_id']) for row in rows}
-            if tick % rollup_every == 0:
-                candidates.update(int(row['agent_id']) for row in self.store.query(
-                    "SELECT DISTINCT agent_id FROM memories WHERE kind='summary' AND demoted=0 "
-                    "AND tick BETWEEN ? AND ? ORDER BY agent_id", (tick - rollup_every + 1, tick)))
-            # Check the complete daily/weekly cohort before writing a summary
-            # or starting a model task. Raw owner observations stay intact.
-            eligible = {aid: is_local(self.e, aid, tick=tick) for aid in sorted(candidates)}
-            rows = [row for row in rows if eligible[int(row['agent_id'])]]
         # Semantics-v5 uses deterministic daily compression for everyone and a
         # model-capable weekly reflection for the core below. Older semantics
         # retain their daily model path unchanged.
@@ -2022,8 +1978,6 @@ class AgentRuntime:
                     "SELECT DISTINCT agent_id,NULL AS population_tier FROM memories "
                     "WHERE kind='summary' AND demoted=0 AND tick BETWEEN ? AND ? "
                     "ORDER BY agent_id", (rollup_start, tick))
-            if eligible is not None:
-                weekly_rows = [row for row in weekly_rows if eligible[int(row['agent_id'])]]
             if int(self.config.get("engine_semantics_version", 1)) >= 15:
                 minors = {int(row["id"]) for row in self.store.query("SELECT id FROM agents WHERE age<18")}
                 weekly_rows = [dict(row, population_tier="periphery") if int(row["agent_id"]) in minors else row

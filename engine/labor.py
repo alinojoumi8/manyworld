@@ -23,11 +23,6 @@ class Labor:
             return True
         actor = self.store.query_one(
             "SELECT alive,retired,age FROM agents WHERE id=?", (agent_id,))
-        if self.engine_semantics_version >= 21:
-            if tick is None:
-                raise ValueError("local work eligibility requires its tick")
-            if not self.population.is_local(agent_id, tick):
-                return False
         return bool(actor and actor["alive"] and not actor["retired"]
                     and (self.engine_semantics_version < 15 or int(actor["age"]) >= 18))
 

@@ -50,9 +50,6 @@ class LegalDecisionAuthority:
         actor = self.store.query_one("SELECT * FROM agents WHERE id=?", (actor_id,))
         if actor is None or not actor["alive"] or actor["age"] < 18 or actor["role"] not in DECISION_ROLES:
             return {"eligible": False, "reason": "only a living adult judge or authorized regulator may decide"}
-        if self.e.engine_semantics_version >= 21 and (
-                not self.e.population.is_available(actor_id) or not self.e.population.is_local(actor_id, tick)):
-            return {"eligible": False, "reason": "decision maker is not locally available"}
         if self.store.scalar("SELECT id FROM estate_cases WHERE completed_event_id IS NULL LIMIT 1"):
             return {"eligible": False, "reason": "estate settlement is still in progress"}
         frontiers = self._frontiers()
@@ -125,9 +122,6 @@ class LegalDecisionAuthority:
             if actor is None or actor["age"] < proof["actor_age"] or proof["actor_role"] not in DECISION_ROLES or (
                     actor["died_tick"] is not None and actor["died_tick"] < proof["tick"]):
                 raise EstateError("legal decision has invalid decision-maker evidence")
-            if self.e.engine_semantics_version >= 21 and not self.e.population.history.is_living_resident(
-                    proof["actor_id"], proof["tick"], event_frontier=proof["event_id"]-1):
-                raise EstateError("legal decision authority was not locally available at its event")
             for field, table, tick_field in (("estate_frontier", "estate_cases", "opened_tick"),
                     ("administration_frontier", "estate_administrations", "started_tick"),
                     ("stewardship_frontier", "firm_stewardships", "started_tick"),

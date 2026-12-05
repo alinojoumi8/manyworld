@@ -192,14 +192,6 @@ class Newsroom:
 
     async def publish(self, tick: int) -> list[dict]:
         desks = None
-        if self.e.engine_semantics_version >= 21:
-            # Admit the complete pending desk cohort before any model or event
-            # effects. Existing articles remain untouched on an exact retry.
-            desks = {int(outlet['id']): {
-                role: self._desk_agent(role, int(outlet['id']), tick=tick)
-                for role in ('reporter', 'editor')}
-                for outlet in self.outlets if not self.store.query_one(
-                    'SELECT id FROM news_articles WHERE tick=? AND outlet_id=?', (tick, outlet['id']))}
         events = self._salient_events(tick)
         if not events and self.daily_news_required:
             events = self._daily_events(tick)
@@ -542,13 +534,6 @@ class Newsroom:
         return out
 
     def _desk_agent(self, role: str, outlet_id: int, *, tick: int | None = None) -> Optional[int]:
-        if self.e.engine_semantics_version >= 21:
-            for row in self.store.query(
-                    "SELECT id FROM agents WHERE role=? AND alive=1 "
-                    "AND json_extract(personality_json,'$.outlet_id')=? ORDER BY id", (role, outlet_id)):
-                if is_local(self.e, int(row['id']), tick=tick):
-                    return int(row['id'])
-            return None
         row = self.store.query_one(
             "SELECT id FROM agents WHERE role=? AND alive=1 "
             "AND json_extract(personality_json,'$.outlet_id')=?", (role, outlet_id))
@@ -557,8 +542,6 @@ class Newsroom:
     async def _report_stories(self, tick: int, outlet: dict, events: list[dict]) -> list[dict]:
         """Reporter stage: draft 2–4 candidate stories from the day's true events."""
         desk_agent = self._desk_agent('reporter', outlet['id'], tick=tick)
-        if self.e.engine_semantics_version >= 21 and desk_agent is None:
-            return []
         context = {"tick": tick, "outlet": outlet, "salient_events": events,
                    "rng_seed": tick * 37 + outlet["id"]}
         if self.e.engine_semantics_version >= 16:
@@ -591,8 +574,6 @@ class Newsroom:
         Falls back to composing directly from events when the reporter came back
         empty (robustness with real LLMs)."""
         desk_agent = self._desk_agent('editor', outlet['id'], tick=tick)
-        if self.e.engine_semantics_version >= 21 and desk_agent is None:
-            return None
         context = {"tick": tick, "outlet": outlet, "salient_events": events,
                    "drafts": drafts or [], "directive": directive,
                    "rng_seed": tick * 31 + outlet["id"]}
@@ -680,16 +661,8 @@ class Conversations:
     async def evening(self, tick: int,
                       pairs: Optional[list[tuple[int, int]]] = None) -> int:
         pairs = self.plan_pairs(tick) if pairs is None else pairs
-        eligible = None
-        if self.e.engine_semantics_version >= 21:
-            # Validate every restored participant before the first model call.
-            # Keep original topic slots when an unavailable pair is skipped.
-            eligible = {aid: is_local(self.e, aid, tick=tick)
-                        for aid in sorted({aid for pair in pairs for aid in pair})}
         count = 0
         for topic_slot, (a, b) in enumerate(pairs):
-            if eligible is not None and not (eligible[a] and eligible[b]):
-                continue
             await self._converse(tick, a, b, topic_slot=topic_slot)
             count += 1
         return count
@@ -722,10 +695,6 @@ class Conversations:
             if sem_ver >= 15:
                 minors = {int(aid) for (aid,) in self.store.query_tuples("SELECT id FROM agents WHERE age<18")}
                 ties = [tie for tie in ties if int(tie[0]) not in minors and int(tie[1]) not in minors]
-            if self.e.engine_semantics_version >= 21:
-                eligible = {aid: is_local(self.e, aid, tick=tick)
-                            for aid in sorted({int(tie[idx]) for tie in ties for idx in (0, 1)})}
-                ties = [tie for tie in ties if eligible[int(tie[0])] and eligible[int(tie[1])]]
         weighted = []
         participation: dict[int, int] = {}
         if self.coverage_first:
@@ -743,132 +712,96 @@ class Conversations:
             "SELECT DISTINCT agent_id FROM memories WHERE tick>=? AND importance>=2.5", (tick - 1,))}
         if not civic_presence:
             skip_minors = sem_ver >= 15
-            check_local = self.e.engine_semantics_version >= 21
-            if not check_local:
-                tie_meta = self.store.query_tuples(
-                    "SELECT COALESCE(MAX(id),0), COUNT(*), "
-                    "COALESCE(SUM(weight),0.0), COALESCE(SUM(weight * id),0.0) "
-                    "FROM social_ties"
-                )[0]
-                pop_sig = self.store.query_tuples(
-                    "SELECT COUNT(*), COALESCE(SUM(id),0), COALESCE(SUM(retired),0), "
-                    "COALESCE(SUM(CASE WHEN age < 18 THEN 1 ELSE 0 END),0) "
-                    "FROM agents WHERE alive=1"
-                )[0]
-                full_sig = (
-                    (int(tie_meta[0]), int(tie_meta[1]), float(tie_meta[2]), float(tie_meta[3])),
-                    pop_sig,
-                    retiree_mult,
-                    skip_minors,
+            tie_meta = self.store.query_tuples(
+                "SELECT COALESCE(MAX(id),0), COUNT(*), "
+                "COALESCE(SUM(weight),0.0), COALESCE(SUM(weight * id),0.0) "
+                "FROM social_ties"
+            )[0]
+            pop_sig = self.store.query_tuples(
+                "SELECT COUNT(*), COALESCE(SUM(id),0), COALESCE(SUM(retired),0), "
+                "COALESCE(SUM(CASE WHEN age < 18 THEN 1 ELSE 0 END),0) "
+                "FROM agents WHERE alive=1"
+            )[0]
+            full_sig = (
+                (int(tie_meta[0]), int(tie_meta[1]), float(tie_meta[2]), float(tie_meta[3])),
+                pop_sig,
+                retiree_mult,
+                skip_minors,
+            )
+            if self._base_pool_sig != full_sig:
+                # Match the exact canonical JOIN scan order (agent_a ASC,
+                # social_ties.id ASC via ix_agents_alive + ix_ties_a) while
+                # avoiding the slow 3-way SQLite nested-loop join.
+                alive_retired: dict[int, bool] = {}
+                minors: set[int] = set()
+                for aid, a_ret, a_age in self.store.query_tuples(
+                    "SELECT id, retired, age FROM agents WHERE alive=1"
+                ):
+                    aid_i = int(aid)
+                    alive_retired[aid_i] = bool(a_ret)
+                    if skip_minors and a_age is not None and int(a_age) < 18:
+                        minors.add(aid_i)
+                raw_ties = self.store.query_tuples(
+                    "SELECT agent_a, id, agent_b, weight FROM social_ties"
                 )
-                if self._base_pool_sig != full_sig:
-                    # Match the exact canonical JOIN scan order (agent_a ASC,
-                    # social_ties.id ASC via ix_agents_alive + ix_ties_a) while
-                    # avoiding the slow 3-way SQLite nested-loop join.
-                    alive_retired: dict[int, bool] = {}
-                    minors: set[int] = set()
-                    for aid, a_ret, a_age in self.store.query_tuples(
-                        "SELECT id, retired, age FROM agents WHERE alive=1"
-                    ):
-                        aid_i = int(aid)
-                        alive_retired[aid_i] = bool(a_ret)
-                        if skip_minors and a_age is not None and int(a_age) < 18:
-                            minors.add(aid_i)
-                    raw_ties = self.store.query_tuples(
-                        "SELECT agent_a, id, agent_b, weight FROM social_ties"
-                    )
-                    raw_ties.sort()
-                    base_pool: list[tuple[float, int, int]] = []
-                    base_raw: list[tuple[float, bool]] = []
-                    adj: dict[int, list[int]] = {}
-                    for a_id, _tid, b_id, w_raw in raw_ties:
-                        a_int = int(a_id)
-                        b_int = int(b_id)
-                        a_ret_b = alive_retired.get(a_int)
-                        if a_ret_b is None:
-                            continue
-                        b_ret_b = alive_retired.get(b_int)
-                        if b_ret_b is None:
-                            continue
-                        if skip_minors and (a_int in minors or b_int in minors):
-                            continue
-                        w = float(w_raw)
-                        has_retiree = retiree_mult != 1.0 and (a_ret_b or b_ret_b)
-                        bw = w * retiree_mult if has_retiree else w
-                        idx = len(base_pool)
-                        base_pool.append((bw, a_int, b_int))
-                        base_raw.append((w, has_retiree))
-                        lst_a = adj.get(a_int)
-                        if lst_a is None:
-                            adj[a_int] = [idx]
-                        else:
-                            lst_a.append(idx)
-                        if b_int != a_int:
-                            lst_b = adj.get(b_int)
-                            if lst_b is None:
-                                adj[b_int] = [idx]
-                            else:
-                                lst_b.append(idx)
-                    self._base_pool = base_pool
-                    self._base_pool_raw = base_raw
-                    self._base_pool_adj = adj
-                    self._base_pool_sig = full_sig
-                if not self._base_pool:
-                    return []
-                if not salient:
-                    weighted = self._base_pool
-                else:
-                    weighted = self._base_pool.copy()
-                    base_raw = self._base_pool_raw
-                    touched: set[int] = set()
-                    adj = self._base_pool_adj
-                    for aid in salient:
-                        idxs = adj.get(aid)
-                        if idxs:
-                            touched.update(idxs)
-                    for idx in touched:
-                        _, a_id, b_id = weighted[idx]
-                        raw_w, has_retiree = base_raw[idx]
-                        # Match original order: salient (*3.0) before retiree_mult.
-                        nw = raw_w * 3.0
-                        if has_retiree:
-                            nw *= retiree_mult
-                        weighted[idx] = (nw, a_id, b_id)
-                precomputed_total: float | None = None
-            else:
-                ties_raw = self.store.query_tuples(
-                    "SELECT t.agent_a, t.agent_b, t.weight, "
-                    "x.retired AS a_retired, y.retired AS b_retired "
-                    "FROM social_ties t "
-                    "JOIN agents x ON x.id=t.agent_a JOIN agents y ON y.id=t.agent_b "
-                    "WHERE x.alive=1 AND y.alive=1"
-                )
-                if not ties_raw:
-                    return []
-                minors = (
-                    {int(aid) for (aid,) in self.store.query_tuples("SELECT id FROM agents WHERE age<18")}
-                    if skip_minors else set()
-                )
-                if skip_minors:
-                    ties_raw = [tie for tie in ties_raw if int(tie[0]) not in minors and int(tie[1]) not in minors]
-                eligible = {
-                    aid: is_local(self.e, aid, tick=tick)
-                    for aid in sorted({int(tie[idx]) for tie in ties_raw for idx in (0, 1)})
-                }
-                for a_id, b_id, w_raw, a_ret, b_ret in ties_raw:
+                raw_ties.sort()
+                base_pool: list[tuple[float, int, int]] = []
+                base_raw: list[tuple[float, bool]] = []
+                adj: dict[int, list[int]] = {}
+                for a_id, _tid, b_id, w_raw in raw_ties:
                     a_int = int(a_id)
                     b_int = int(b_id)
-                    if not (eligible[a_int] and eligible[b_int]):
+                    a_ret_b = alive_retired.get(a_int)
+                    if a_ret_b is None:
+                        continue
+                    b_ret_b = alive_retired.get(b_int)
+                    if b_ret_b is None:
+                        continue
+                    if skip_minors and (a_int in minors or b_int in minors):
                         continue
                     w = float(w_raw)
-                    if a_int in salient or b_int in salient:
-                        w *= 3.0
-                    if retiree_mult != 1.0 and (bool(a_ret) or bool(b_ret)):
-                        w *= retiree_mult
-                    weighted.append((w, a_int, b_int))
-                if not weighted:
-                    return []
-                precomputed_total = None
+                    has_retiree = retiree_mult != 1.0 and (a_ret_b or b_ret_b)
+                    bw = w * retiree_mult if has_retiree else w
+                    idx = len(base_pool)
+                    base_pool.append((bw, a_int, b_int))
+                    base_raw.append((w, has_retiree))
+                    lst_a = adj.get(a_int)
+                    if lst_a is None:
+                        adj[a_int] = [idx]
+                    else:
+                        lst_a.append(idx)
+                    if b_int != a_int:
+                        lst_b = adj.get(b_int)
+                        if lst_b is None:
+                            adj[b_int] = [idx]
+                        else:
+                            lst_b.append(idx)
+                self._base_pool = base_pool
+                self._base_pool_raw = base_raw
+                self._base_pool_adj = adj
+                self._base_pool_sig = full_sig
+            if not self._base_pool:
+                return []
+            if not salient:
+                weighted = self._base_pool
+            else:
+                weighted = self._base_pool.copy()
+                base_raw = self._base_pool_raw
+                touched: set[int] = set()
+                adj = self._base_pool_adj
+                for aid in salient:
+                    idxs = adj.get(aid)
+                    if idxs:
+                        touched.update(idxs)
+                for idx in touched:
+                    _, a_id, b_id = weighted[idx]
+                    raw_w, has_retiree = base_raw[idx]
+                    # Match original order: salient (*3.0) before retiree_mult.
+                    nw = raw_w * 3.0
+                    if has_retiree:
+                        nw *= retiree_mult
+                    weighted[idx] = (nw, a_id, b_id)
+            precomputed_total: float | None = None
         else:
             for agent_a, agent_b, weight_raw, a_ret, b_ret in ties:
                 a_int = int(agent_a)
@@ -1029,10 +962,6 @@ class Conversations:
 
     async def _converse(self, tick: int, a_id: int, b_id: int,
                         *, topic_slot: int = 0) -> None:
-        if self.e.engine_semantics_version >= 21:
-            eligible = [is_local(self.e, aid, tick=tick) for aid in (a_id, b_id)]
-            if not all(eligible):
-                return
         participant_ids = json.dumps([a_id, b_id])
         if self.store.query_one(
                 "SELECT id FROM conversations WHERE tick=? AND participant_ids=?",

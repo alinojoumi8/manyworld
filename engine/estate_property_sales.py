@@ -146,19 +146,12 @@ class EstatePropertySales(EstateAssetCustody):
         transaction = self.store.query_one("SELECT * FROM transactions WHERE id=?", (sale["transaction_id"],))
         legs = {row["account_id"]: row["amount"] for row in self.store.query("SELECT account_id,SUM(delta_cents) amount "
             "FROM ledger_entries WHERE txn_id=? GROUP BY account_id", (sale["transaction_id"],))}
-        expected_legs = {bid["buyer_account_id"]: -bid["amount_cents"], sale["account_id"]: bid["amount_cents"]}
         buyer_wallet = self.store.query_one("SELECT * FROM accounts WHERE id=?", (bid["buyer_account_id"],))
-        if (buyer_wallet["bank_id"] and account["bank_id"] and buyer_wallet["bank_id"] != account["bank_id"]
-                and buyer_wallet["kind"] in ("checking", "savings") and account["kind"] in ("checking", "savings")):
-            source_reserve = self.e.ledger._bank_reserve(buyer_wallet["bank_id"])
-            target_reserve = self.e.ledger._bank_reserve(account["bank_id"])
-            if source_reserve and target_reserve:
-                expected_legs[source_reserve] = -bid["amount_cents"]
-                expected_legs[target_reserve] = bid["amount_cents"]
         before = self.store.scalar("SELECT COALESCE(SUM(delta_cents),0) FROM ledger_entries WHERE account_id=? AND txn_id<?",
                                   (bid["buyer_account_id"], sale["transaction_id"]))
         if (transaction is None or transaction["tick"] != sale["tick"] or transaction["kind"] != "estate_property_sale"
-                or legs != expected_legs
+                or buyer_wallet is None
+                or not self.e.ledger.transfer_matches_legs(legs, buyer_wallet, account, bid["amount_cents"])
                 or before < bid["amount_cents"] or not self.store.scalar("SELECT id FROM estate_receipts WHERE estate_id=? "
                     "AND source_account_id=? AND origin_transaction_id=?", (custody["estate_id"], sale["account_id"], sale["transaction_id"]))):
             raise EstateError("estate property sale lacks actual funded estate receipt")

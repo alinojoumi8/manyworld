@@ -148,10 +148,6 @@ class InformationEconomy:
     def run_nightly(self, tick: int) -> None:
         if not self.enabled:
             return
-        if self.engine_semantics_version >= 21:
-            with self.store.savepoint("population_information_nightly"):
-                self._run_nightly(tick)
-            return
         self._run_nightly(tick)
 
     def _run_nightly(self, tick: int) -> None:
@@ -164,13 +160,10 @@ class InformationEconomy:
             return
         diet_cache: dict[str, frozenset[int]] = {"": frozenset(), "[]": frozenset()}
         agents = []
-        check_local = self.engine_semantics_version >= 21
         for aid, raw_diet in self.store.query_tuples(
             "SELECT id,media_diet_json FROM agents WHERE alive=1 ORDER BY id"
         ):
             aid_int = int(aid)
-            if check_local and not is_local(self, aid_int, tick=tick):
-                continue
             key_diet = raw_diet or ""
             diet = diet_cache.get(key_diet)
             if diet is None:

@@ -29,7 +29,7 @@ from research.artifacts import code_identity, file_sha256, publish_json, safe_ke
 from research.metric_registry import read_metric_observation
 from research.provider_budget import (GatewayBinding, GatewayTarget, ProviderBudget,
     ProviderBudgetContract, gateway_config_identity)
-from run import open_run, replay_headless
+from world.bootstrap import open_run, replay_headless
 from run_config import load_config
 from world.replay_verify import verify_replay
 

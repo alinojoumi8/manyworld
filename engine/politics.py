@@ -390,9 +390,6 @@ class PoliticalEconomy:
 
     # ------------------------------------------------------------------ elections and effective rules
     def hold_election(self, tick: int, election_type: str = "legislative") -> dict[str, Any]:
-        if self.engine_semantics_version >= 21:
-            with self.store.savepoint("resident_federal_election"):
-                return self._hold_election(tick, election_type)
         return self._hold_election(tick, election_type)
 
     def _hold_election(self, tick: int, election_type: str) -> dict[str, Any]:
@@ -409,9 +406,8 @@ class PoliticalEconomy:
             else:
                 enterprise += 1
         parties = self.store.query("SELECT id, name FROM political_parties ORDER BY id")
-        empty = self.engine_semantics_version >= 21 and not voters
-        winner = None if empty else int(parties[0]["id"] if civic >= enterprise else parties[1]["id"])
-        if election_type == "legislative" and not empty:
+        winner = int(parties[0]["id"] if civic >= enterprise else parties[1]["id"])
+        if election_type == "legislative":
             total = max(1, civic + enterprise)
             civic_house = round(self.house_seats * civic / total)
             civic_senate = round(self.senate_seats * civic / total)
@@ -425,13 +421,11 @@ class PoliticalEconomy:
                                       term_start_tick=tick,
                                       term_end_tick=tick + (self.house_interval if chamber == "house"
                                                             else self.house_interval * 3))
-        elif not empty:
+        else:
             self.store.record_metric(tick, "executive_party_id", winner)
         result = {"election_type": election_type, "civic_votes": civic,
                   "enterprise_votes": enterprise, "winner_party_id": winner,
                   "turnout": len(voters)}
-        if empty:
-            result["status"] = "no_resident_voters"
         election_id = self.store.insert("elections", tick=tick, election_type=election_type,
                                         results_json=json.dumps(result, sort_keys=True), turnout=len(voters))
         self.store.log_event(tick, "federal_election_held", {"election_id": election_id, **result},
@@ -440,11 +434,7 @@ class PoliticalEconomy:
         return result
 
     def run_nightly(self, tick: int) -> None:
-        if self.engine_semantics_version >= 21:
-            with self.store.savepoint("resident_political_nightly"):
-                self._run_nightly(tick)
-        else:
-            self._run_nightly(tick)
+        self._run_nightly(tick)
 
     def _run_nightly(self, tick: int) -> None:
         if not self.enabled:

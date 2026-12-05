@@ -269,12 +269,13 @@ class LegalAwards:
                         expected[self.ledger.system_account(SYS_GOV, currency_code=award["currency_code"])] = payment["tax_cents"]
                 elif payment["tax_cents"]:
                     raise EstateError("non-wage cash award cannot invent wage withholding")
-                if not right and source["bank_id"] and target["bank_id"] and source["bank_id"] != target["bank_id"] and source["kind"] in ("checking", "savings") and target["kind"] in ("checking", "savings"):
-                    source_reserve, target_reserve = self.ledger._bank_reserve(source["bank_id"]), self.ledger._bank_reserve(target["bank_id"])
-                    if source_reserve and target_reserve:
-                        expected[source_reserve] = expected.get(source_reserve, 0) - payment["amount_cents"]
-                        expected[target_reserve] = expected.get(target_reserve, 0) + payment["amount_cents"]
-                if self.e.cash_estates._transaction_legs(payment["transaction_id"], payment["tick"], award["currency_code"]) != {k: v for k, v in expected.items() if v}:
+                legs = self.e.cash_estates._transaction_legs(payment["transaction_id"], payment["tick"], award["currency_code"])
+                if right:
+                    matched = legs == {k: v for k, v in expected.items() if v}
+                else:
+                    matched = self.ledger.transfer_matches_legs(
+                        legs, source, target, payment["amount_cents"], base_expected=expected)
+                if not matched:
                     raise EstateError("award payment and settlement legs disagree")
             for loss in self.store.query("SELECT * FROM legal_award_losses WHERE award_id=?", (award["id"],)):
                 firm = self.e.firms.get(award["respondent_id"]) if award["respondent_type"] == "firm" else None

@@ -8,6 +8,7 @@ multiplier stretches citizen cadences under budget pressure.
 """
 from __future__ import annotations
 
+from engine.semantics import semantics_version
 from engine.store import Store, load_json
 
 
@@ -19,7 +20,7 @@ class Scheduler:
         self.event_wake_importance = float(config.get("behavior", {}).get("event_wake_importance", 2.0))
         self.institutional_role_purposes = bool(
             config.get("llm", {}).get("institutional_role_purposes", False))
-        self.engine_semantics_version = int(config.get("engine_semantics_version", 1))
+        self.engine_semantics_version = semantics_version(config, default=1)
         self.periphery_cadence_multiplier = max(1, int(
             config.get("behavior", {}).get("periphery_cadence_multiplier", 2)))
         self.institutional_act_every = max(1, int(
@@ -29,14 +30,14 @@ class Scheduler:
         self.residence = None
 
     def scheduled_agents(self, tick: int, cadence_multiplier: int = 1, citizens_enabled: bool = True) -> list:
-        semantics_version = int(self.config.get("engine_semantics_version", 1))
-        if semantics_version >= 7:
+        sem_ver = semantics_version(self.config, default=1)
+        if sem_ver >= 7:
             # Semantics 11 separates scheduling from cognition: population tier
             # controls wake frequency, while the compute subscription controls
             # the live model. Semantics 7-10 retain their recorded behavior.
             agents = self.store.query(
                 "SELECT * FROM agents WHERE alive=1 ORDER BY id")
-        elif semantics_version >= 5:
+        elif sem_ver >= 5:
             # Preserve the recorded Semantics-5/6 scheduling contract.
             agents = self.store.query(
                 "SELECT * FROM agents WHERE alive=1 AND population_tier='core' ORDER BY id")
@@ -50,15 +51,15 @@ class Scheduler:
         wake_state = self._wake_state(tick)
         out = []
         civic_enabled = (
-            semantics_version >= 12
+            sem_ver >= 12
             and bool(self.config.get("city", {}).get("enabled", False))
         )
         meeting_interval = int(self.config.get("central_bank", {}).get("meeting_interval_ticks", 7))
         liquidity_decision_due = (
-            int(self.config.get("engine_semantics_version", 1)) >= 6
+            sem_ver >= 6
             and self._has_pending_liquidity_request())
         for a in agents:
-            if semantics_version >= 15 and int(a["age"]) < 18:
+            if sem_ver >= 15 and int(a["age"]) < 18:
                 # Children have deterministic needs; adult decision seats start
                 # at majority without conferring employment or a compute grant.
                 continue
@@ -95,7 +96,7 @@ class Scheduler:
                     out.append(a)
                 continue
             agent_cadence_multiplier = max(1, cadence_multiplier)
-            if (semantics_version >= 11
+            if (sem_ver >= 11
                     and str(a["population_tier"] or "periphery") != "core"):
                 agent_cadence_multiplier *= self.periphery_cadence_multiplier
             if self._citizen_wakes(

@@ -348,8 +348,6 @@ class Shocks:
         }
         if research_targeting:
             event_payload.update({"bank_selector": selector, "audience": audience})
-        if self.e.engine_semantics_version >= 21:
-            event_payload["population_scope"] = "resident_citizens"
         self.store.log_event(tick, "rumor", event_payload,
             phase="NIGHT_CLOSE", subject_type="bank", subject_id=bank_id, importance=3.5)
 

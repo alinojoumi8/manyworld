@@ -952,11 +952,7 @@ class RegionalEconomy:
             self.rebalance_tiers(tick)
 
     def rebalance_tiers(self, tick: int) -> None:
-        if self.engine_semantics_version >= 21:
-            with self.store.savepoint("resident_population_tiers"):
-                self._rebalance_tiers(tick)
-        else:
-            self._rebalance_tiers(tick)
+        self._rebalance_tiers(tick)
 
     def _rebalance_tiers(self, tick: int) -> None:
         if not self.enabled:

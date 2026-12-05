@@ -160,14 +160,6 @@ class BusinessControl:
                 "ORDER BY a.id LIMIT 1", (holder["holder_id"],))
             if guardian and self._local_candidate(guardian["id"]):
                 return guardian["id"], "guardian", holder["holder_id"]
-        if self.e.engine_semantics_version >= 21:
-            for manager in self.store.query(
-                    "SELECT a.id FROM agents a JOIN employments e ON e.agent_id=a.id "
-                    "WHERE e.firm_id=? AND e.status='active' AND a.alive=1 AND a.age>=18 "
-                    "AND a.employer_id=? AND a.role IN ('manager','founder') ORDER BY a.id", (firm_id, firm_id)):
-                if self._local_candidate(manager["id"]):
-                    return manager["id"], "employee", None
-            return None, "vacant", None
         manager = self.store.query_one(
             "SELECT a.id FROM agents a JOIN employments e ON e.agent_id=a.id "
             "WHERE e.firm_id=? AND e.status='active' AND a.alive=1 AND a.age>=18 "

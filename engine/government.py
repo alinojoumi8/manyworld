@@ -170,9 +170,6 @@ class Government:
         """Two-platform election: EXPAND (raise tax + benefits) vs AUSTERITY
         (cut both). Ballots derive from beliefs + economic experience; the
         outcome shifts fiscal policy one bounded step."""
-        if self.engine_semantics_version >= 21:
-            with self.store.savepoint("population_fiscal_election"):
-                return self._hold_election(tick)
         return self._hold_election(tick)
 
     def _hold_election(self, tick: int) -> dict:
@@ -222,9 +219,6 @@ class Government:
         new_tax = max(int(self.p["min_tax_bps"]), min(int(self.p["max_tax_bps"]), new_tax))
         new_benefit = max(int(self.p["min_benefit_cents"]),
                           min(int(self.p["max_benefit_cents"]), new_benefit))
-        if self.engine_semantics_version >= 21 and not voters:
-            # An empty local electorate cannot mandate a fiscal change.
-            new_tax, new_benefit, direction = tax, benefit, "no_voters"
         self.store.record_metric(tick, "tax_rate_bps", new_tax)
         self.store.record_metric(tick, "unemployment_benefit_cents", new_benefit)
 
