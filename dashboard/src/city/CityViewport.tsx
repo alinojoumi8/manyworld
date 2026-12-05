@@ -8,8 +8,8 @@ import './city.css';
 import { normalizeCityCamera3d } from '../lib/cityCamera3d.js';
 import type { ObserverViewState } from '../app/observerViewState';
 
-type Props={envelope:unknown;snapshot:unknown;runId:string;tick:string;status:string;stale:boolean;loading:boolean;error:string;onFallback:()=>void;embedded?:boolean;visibleAgentIds?:number[];selectedAgentId?:number|null;onSelect?:(patch:any)=>void;onOpenEvidence?:()=>void;followId?:number|null;proposal?:CityProposal;observerState?:ObserverViewState};
-export default function CityViewport({envelope,snapshot,runId,tick,status,stale,loading,error,onFallback,embedded=false,visibleAgentIds,selectedAgentId,onSelect,onOpenEvidence,followId,proposal,observerState}:Props){
+type Props={envelope:unknown;snapshot:unknown;runId:string;tick:string;status:string;stale:boolean;loading:boolean;error:string;onFallback:()=>void;embedded?:boolean;visibleAgentIds?:number[];selectedAgentId?:number|null;onSelect?:(patch:any)=>void;onOpenEvidence?:()=>void;followId?:number|null;proposal?:CityProposal;observerState?:ObserverViewState;deltaOverlay?:Record<string,'improved'|'distressed'|'unchanged'>|null};
+export default function CityViewport({envelope,snapshot,runId,tick,status,stale,loading,error,onFallback,embedded=false,visibleAgentIds,selectedAgentId,onSelect,onOpenEvidence,followId,proposal,observerState,deltaOverlay=null}:Props){
   const location=useLocation();
   const host=useRef<HTMLDivElement>(null),scene=useRef<CityScene|null>(null);
   const [params,setParams]=useSearchParams();
@@ -59,7 +59,7 @@ export default function CityViewport({envelope,snapshot,runId,tick,status,stale,
     }catch(e){setGraphicsError('3D graphics are unavailable on this device. The 2D atlas remains available.');}
     return()=>{instance?.dispose();scene.current=null;};
   },[]);
-  useEffect(()=>{if(city)scene.current?.update(city,visible,selected?.key||null,events,running);else scene.current?.clear();},[city,visible,selected?.key,events,running]);
+  useEffect(()=>{if(city)scene.current?.update(city,visible,selected?.key||null,events,running,deltaOverlay);else scene.current?.clear();},[city,visible,selected?.key,events,running,deltaOverlay]);
   // Back can cancel an uncommitted router transition after the scene already
   // moved. Reapply on navigation even when the bookmark string is unchanged.
   useEffect(()=>{scene.current?.restoreCamera(cameraBookmark);},[cameraBookmark,ready,location]);
@@ -120,7 +120,7 @@ export default function CityViewport({envelope,snapshot,runId,tick,status,stale,
           <button onClick={()=>camera('north')} aria-label="Pan north">↑</button><button onClick={()=>camera('south')} aria-label="Pan south">↓</button>
           <button onClick={()=>camera('west')} aria-label="Pan west">←</button><button onClick={()=>camera('east')} aria-label="Pan east">→</button>
         </div>
-        <div className="city3d-legend"><span><i className="city3d-blue"/>Selected</span><span><i className="city3d-green"/>Completed</span><span><i className="city3d-red"/>Rejected / cancelled</span><span>Amber: pending · Gray: recorded</span></div>
+        <div className="city3d-legend">{deltaOverlay?<><span><i className="city3d-blue"/>Selected</span><span><i className="city3d-green"/>Improved / survived</span><span><i className="city3d-red"/>Distressed / failed</span><span>Gray: unchanged across timelines</span></>:<><span><i className="city3d-blue"/>Selected</span><span><i className="city3d-green"/>Completed</span><span><i className="city3d-red"/>Rejected / cancelled</span><span>Amber: pending · Gray: recorded</span></>}</div>
         {embedded&&<div className="city3d-focus">
           <button disabled={!selected||!ready||Boolean(failure)} onClick={focusSelection}>Focus {selected?.name||'selection'}</button>
           {!!city?.regions.length&&<button onClick={()=>{scene.current?.focusRegion(city.regions[0].id);persistCamera();}}>District overview</button>}

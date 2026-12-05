@@ -11,6 +11,7 @@ import { MarketsWorkspace } from "../workspaces/MarketsWorkspace";
 import { PoliticsLawWorkspace } from "../workspaces/PoliticsLawWorkspace";
 import { ExperimentsWorkspace } from "../workspaces/ExperimentsWorkspace";
 import { CityOperationsWorkspace } from "../workspaces/CityOperationsWorkspace";
+import { MultiverseDiffWorkspace } from "../workspaces/MultiverseDiffWorkspace";
 import { legacyCityRedirectPath, recordedCityRedirectPath, workspaceFallbackPath } from "../lib/routes";
 import { worldOSIndexWorkspace } from "./worldOSRouting.js";
 
@@ -61,6 +62,7 @@ export function WorldOSApp({ hostedSession = null }: { hostedSession?: HostedSes
         <Route path="politics-law" element={<WorldWorkspace panel="Law & civic life"><PoliticsLawWorkspace /></WorldWorkspace>} />
         <Route path="experiments" element={<WorldWorkspace panel="Research tools"><ExperimentsWorkspace /></WorldWorkspace>} />
         <Route path="experiments/:experimentId" element={<WorldWorkspace panel="Research tools"><ExperimentsWorkspace /></WorldWorkspace>} />
+        <Route path="multiverse" element={<WorldWorkspace panel="Multiverse"><MultiverseDiffWorkspace /></WorldWorkspace>} />
         <Route path="*" element={<WorkspaceFallback />} />
       </Route>
     </Routes>
