@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -24,7 +25,12 @@ from engine.store import Store
 from server.app import create_app
 from world.loop import World
 
-from .bundle import ArenaVerificationResult, export_world_bundle, verify_world_bundle
+from .bundle import (
+    ArenaVerificationResult,
+    _check_install_destination,
+    export_world_bundle,
+    verify_world_bundle,
+)
 from .scenarios import ScenarioSpec, load_scenario
 from .scoring import score_run
 
@@ -215,7 +221,27 @@ class _BoundedStreamDrainer:
     def join_text(self, timeout: float = 5.0) -> str:
         if self._thread is not None:
             self._thread.join(timeout=timeout)
+            if self._thread.is_alive() and self._stream is not None:
+                try:
+                    self._stream.close()
+                except OSError:
+                    pass
+                self._thread.join(timeout=1.0)
         return "".join(self._chunks)
+
+
+def _terminate_process_group(proc: subprocess.Popen[str], *, force: bool = False) -> None:
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if force:
+        proc.kill()
+    else:
+        proc.terminate()
 
 
 def _parse_last_json_object(stdout_text: str) -> dict[str, Any]:
@@ -299,13 +325,16 @@ async def _run_arena_async(
     if norm_transport not in {"rest", "mcp"}:
         raise ValueError(f"transport must be 'rest' or 'mcp', got {transport!r}")
 
+    if output_bundle is not None:
+        target_raw = Path(output_bundle)
+        _check_install_destination(target_raw, target_raw.resolve(), overwrite=overwrite)
+
     temp_ctx = tempfile.TemporaryDirectory(prefix="manyworld-arena-run-") if work_dir is None else None
     run_root = Path(temp_ctx.name) if temp_ctx is not None else Path(work_dir or ".")
     run_root.mkdir(parents=True, exist_ok=True)
     db_path = run_root / "arena-source.db"
 
     config = deepcopy(scenario.config)
-    config["checkpoint_every"] = 0
     store = Store(str(db_path))
     store.init_run_meta(f"arena-{scenario.slug}", scenario.seed, config)
     world = World(store, config)
@@ -406,6 +435,7 @@ async def _run_arena_async(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                start_new_session=(os.name == "posix"),
             )
             stdout_drainer = _BoundedStreamDrainer(proc.stdout)
             stderr_drainer = _BoundedStreamDrainer(proc.stderr)
@@ -472,7 +502,7 @@ async def _run_arena_async(
 
         # Drain external agent cleanly before tearing down the HTTP server.
         if worker_thread is not None:
-            await asyncio.to_thread(worker_thread.join, 5.0)
+            await asyncio.to_thread(worker_thread.join, max(10.0, turn_timeout_seconds + 2.0))
             if worker_error:
                 raise worker_error[0]
         if proc is not None:
@@ -480,11 +510,11 @@ async def _run_arena_async(
             try:
                 await asyncio.to_thread(lambda: active_proc.wait(timeout=10.0))
             except subprocess.TimeoutExpired:
-                active_proc.terminate()
+                _terminate_process_group(active_proc, force=False)
                 try:
                     await asyncio.to_thread(lambda: active_proc.wait(timeout=5.0))
                 except subprocess.TimeoutExpired:
-                    active_proc.kill()
+                    _terminate_process_group(active_proc, force=True)
                     await asyncio.to_thread(lambda: active_proc.wait(timeout=5.0))
             stdout_text = await asyncio.to_thread(
                 lambda: stdout_drainer.join_text(timeout=5.0) if stdout_drainer is not None else ""
@@ -553,11 +583,12 @@ async def _run_arena_async(
         )
     finally:
         if proc is not None and proc.poll() is None:
-            proc.terminate()
+            _terminate_process_group(proc, force=False)
             try:
                 proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                _terminate_process_group(proc, force=True)
+                proc.wait(timeout=2.0)
         if stdout_drainer is not None:
             stdout_drainer.join_text(timeout=2.0)
         if stderr_drainer is not None:

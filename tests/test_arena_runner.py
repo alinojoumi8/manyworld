@@ -426,7 +426,9 @@ def test_runners_skip_unchanged_long_poll_envelopes():
             return {"run_id": "slow-run", "actor_id": 1, "connection_id": "conn-slow"}
 
         def turn(self, *, after_tick: int | None = None, wait_seconds: float = 0) -> dict[str, Any]:
-            tick = self.envelopes[min(self.idx, len(self.envelopes) - 1)]
+            if self.idx >= len(self.envelopes):
+                raise AssertionError("Runner polled past the bounded envelope sequence")
+            tick = self.envelopes[self.idx]
             self.idx += 1
             return {
                 "version": "ae.turn.v1",
@@ -476,7 +478,8 @@ const decided = [];
 const client = {{
   async identity() {{ return {{ run_id: "slow-run", actor_id: 1, connection_id: "conn-slow" }}; }},
   async turn() {{
-    const t = ticks[Math.min(idx++, ticks.length - 1)];
+    if (idx >= ticks.length) throw new Error("TS runner polled past bounded envelope sequence");
+    const t = ticks[idx++];
     return {{ version: "ae.turn.v1", target_tick: t, completed_tick: t - 1, projection_hash: String(t).padStart(64, "0"), action_catalog: [{{ type: "do_nothing" }}], observations: {{}} }};
   }},
   async submitAction(sub) {{
@@ -489,7 +492,13 @@ const runner = new AgentRunner(client, {{ waitSeconds: 0.1, sleepFn: async () =>
 const res = await runner.run((turn) => {{ decided.push(turn.target_tick); return {{ type: "do_nothing" }}; }}, {{ maxTurns: 3 }});
 console.log(JSON.stringify({{ ticks: res.turns.map(t => t.targetTick), decided, submitted }}));
 """
-    proc = subprocess.run([node_bin, "--input-type=module", "-e", js_probe], check=True, capture_output=True, text=True)
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", js_probe],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
     ts_out = json.loads(proc.stdout.strip())
     assert ts_out == {"ticks": [2, 3, 4], "decided": [2, 3, 4], "submitted": [2, 3, 4]}
 
@@ -729,18 +738,48 @@ def test_bundle_scenario_binding_safe_overwrite_and_non_object_manifest(
     assert ver_short_official.ok is False
     assert any("official canonical standard scenario" in err for err in ver_short_official.errors)
 
-    # 3. Non-object JSON manifests (`[]`, `null`) return ok=False cleanly and do not abort `leaderboard --verify`.
+    # A directory with a format marker plus an unrelated file must STILL be refused under overwrite=True.
+    marker_plus_extra = tmp_path / "marker-extra"
+    marker_plus_extra.mkdir()
+    (marker_plus_extra / "arena-manifest.json").write_text(
+        json.dumps({"format": ARENA_BUNDLE_FORMAT}), encoding="utf-8"
+    )
+    (marker_plus_extra / "keep.txt").write_text("unrelated", encoding="utf-8")
+    with pytest.raises(ArenaBundleError, match="non-bundle"):
+        export_world_bundle(
+            valid_bundle / "source.db",
+            marker_plus_extra,
+            scenario=res.scenario,
+            actor_id=res.actor_id,
+            connection_id=res.connection_id,
+            overwrite=True,
+        )
+    assert (marker_plus_extra / "keep.txt").read_text(encoding="utf-8") == "unrelated"
+
+    # 3. Non-object JSON manifests (`[]`, `null`), invalid UTF-8, and float ticks return ok=False cleanly.
     bad_list_dir = tmp_path / "lb" / "bad-list.world"
     bad_list_dir.mkdir(parents=True)
     (bad_list_dir / "arena-manifest.json").write_text("[]\n", encoding="utf-8")
     bad_null_dir = tmp_path / "lb" / "bad-null.world"
     bad_null_dir.mkdir(parents=True)
     (bad_null_dir / "arena-manifest.json").write_text("null\n", encoding="utf-8")
+    bad_utf8_dir = tmp_path / "lb" / "bad-utf8.world"
+    bad_utf8_dir.mkdir(parents=True)
+    (bad_utf8_dir / "arena-manifest.json").write_bytes(b"\xff\xfe\x00")
+    bad_float_dir = tmp_path / "lb" / "bad-float.world"
+    shutil.copytree(valid_bundle, bad_float_dir)
+    float_manifest = json.loads((bad_float_dir / "arena-manifest.json").read_text(encoding="utf-8"))
+    float_manifest["ticks_requested"] = 3.5
+    (bad_float_dir / "arena-manifest.json").write_text(json.dumps(float_manifest), encoding="utf-8")
 
     for bad_dir in (bad_list_dir, bad_null_dir):
         ver_bad = verify_world_bundle(bad_dir, verify_replay_execution=False)
         assert ver_bad.ok is False
         assert any("JSON object" in err for err in ver_bad.errors)
+    assert verify_world_bundle(bad_utf8_dir, verify_replay_execution=False).ok is False
+    ver_float = verify_world_bundle(bad_float_dir, verify_replay_execution=False)
+    assert ver_float.ok is False
+    assert any("ticks_requested must be a positive integer" in err for err in ver_float.errors)
 
     assert arena_cli_main(["arena", "leaderboard", str(tmp_path / "lb"), "--verify", "--skip-replay", "--json"]) == 0
     lb_rows = json.loads(capsys.readouterr().out)
@@ -755,6 +794,8 @@ def test_bundle_scenario_binding_safe_overwrite_and_non_object_manifest(
 
 def test_chatty_external_agent_subprocess_does_not_deadlock(tmp_path: Path):
     """PR #151 regression: concurrent pipe draining prevents deadlock when an agent emits >256 KiB logs."""
+    import shlex
+
     chatty_script = tmp_path / "chatty_agent.py"
     chatty_script.write_text(
         f"""import json, os, sys
@@ -781,7 +822,7 @@ with AgentEconomyClient(base_url, token) as client:
     )
     res = run_arena(
         "bank-run-30d",
-        agent=f"python {chatty_script}",
+        agent=f"python {shlex.quote(str(chatty_script))}",
         ticks=3,
         output_bundle=None,
         turn_timeout_seconds=15.0,

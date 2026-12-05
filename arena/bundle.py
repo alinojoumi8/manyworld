@@ -29,7 +29,7 @@ from research.export_bundle import export_bundle, validate_bundle
 from world.loop import World
 from world.replay_verify import verify_replay
 
-from .scenarios import STANDARD_SCENARIOS, ScenarioSpec, compute_scenario_sha256, load_scenario
+from .scenarios import STANDARD_SCENARIOS, ScenarioSpec, compute_scenario_sha256, load_standard_scenario
 from .scoring import canonical_scorecard_json, score_run
 
 ARENA_BUNDLE_FORMAT = "manyworld-arena-world-v1"
@@ -53,6 +53,7 @@ class ArenaVerificationResult:
     replay_exact: bool | None
     scorecard: dict[str, Any]
     errors: tuple[str, ...] = ()
+    agent_label: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -60,6 +61,7 @@ class ArenaVerificationResult:
             "bundle_path": str(self.bundle_path),
             "bundle_sha256": self.bundle_sha256,
             "scenario_slug": self.scenario_slug,
+            "agent_label": self.agent_label,
             "authoritative_sha256": self.authoritative_sha256,
             "research_bundle_sha256": self.research_bundle_sha256,
             "replay_verified": self.replay_verified,
@@ -91,6 +93,8 @@ def _sqlite_backup(source_db: Path, dest_db: Path) -> None:
         dst = sqlite3.connect(str(dest_db))
         try:
             src.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")
+            dst.commit()
         finally:
             dst.close()
     finally:
@@ -116,6 +120,13 @@ def _connector_track_metadata(connector: str) -> dict[str, str]:
     }
 
 
+def _exact_int(value: Any) -> int | None:
+    """Return an int only for true JSON integers (rejecting bools, floats, NaN/Inf, strings)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def _is_arena_bundle_dir(path: Path) -> bool:
     if path.is_symlink() or not path.is_dir():
         return False
@@ -124,16 +135,34 @@ def _is_arena_bundle_dir(path: Path) -> bool:
         return False
     try:
         parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
-    return isinstance(parsed, dict) and parsed.get("format") == ARENA_BUNDLE_FORMAT
+    if not isinstance(parsed, dict) or parsed.get("format") != ARENA_BUNDLE_FORMAT:
+        return False
+    research_dir_name = str(parsed.get("research_bundle_dir") or "research-bundle")
+    if "/" in research_dir_name or "\\" in research_dir_name or research_dir_name in {"", ".", ".."}:
+        return False
+    if not (path / "source.db").is_file() or not (path / "scorecard.json").is_file():
+        return False
+    research_dir = path / research_dir_name
+    if research_dir.is_symlink() or not research_dir.is_dir():
+        return False
+    if not (research_dir / "manifest.json").is_file():
+        return False
+    expected_entries = {"arena-manifest.json", "source.db", "scorecard.json", research_dir_name}
+    optional_sqlite_sidecars = {"source.db-wal", "source.db-shm", "source.db-journal"}
+    actual_entries = {child.name for child in path.iterdir()}
+    return expected_entries.issubset(actual_entries) and actual_entries.issubset(
+        expected_entries | optional_sqlite_sidecars
+    )
 
 
 @contextmanager
 def _destination_install_lock(target: Path) -> Iterator[None]:
     """Serialize overwrite verification and atomic bundle installation for one target path."""
-    lock_key = hashlib.sha256(str(target).encode("utf-8")).hexdigest()[:24]
-    lock_path = Path(tempfile.gettempdir()) / f".manyworld-arena-install-{lock_key}.lock"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_key = hashlib.sha256(str(target).encode("utf-8")).hexdigest()[:16]
+    lock_path = target.parent / f".manyworld-arena-install-{lock_key}.lock"
     with lock_path.open("a+", encoding="utf-8") as handle:
         if fcntl is not None:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
@@ -236,12 +265,12 @@ def _validate_source_scenario_identity(
 
     if scenario_slug in STANDARD_SCENARIOS:
         if int(ticks_requested) > 0:
-            expected_spec = load_scenario(
+            expected_spec = load_standard_scenario(
                 scenario_slug,
                 ticks_override=int(ticks_requested),
                 seed_override=actual_seed,
             )
-            official_spec = load_scenario(scenario_slug)
+            official_spec = load_standard_scenario(scenario_slug)
             if str(scenario_version) != expected_spec.version:
                 errors.append(
                     f"claimed scenario_version ({scenario_version}) does not match standard "
@@ -521,7 +550,7 @@ def verify_world_bundle(
 
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return ArenaVerificationResult(
             ok=False,
             bundle_path=root,
@@ -580,11 +609,8 @@ def verify_world_bundle(
             continue
         if _sha256_file(file_path) != str(meta.get("sha256")):
             errors.append(f"SHA-256 mismatch for {rel_name}")
-        try:
-            expected_bytes = int(meta.get("bytes", -1))
-        except (TypeError, ValueError):
-            expected_bytes = -1
-        if file_path.stat().st_size != expected_bytes:
+        expected_bytes = _exact_int(meta.get("bytes"))
+        if expected_bytes is None or file_path.stat().st_size != expected_bytes:
             errors.append(f"byte length mismatch for {rel_name}")
 
     raw_scorecard = manifest.get("scorecard")
@@ -597,7 +623,7 @@ def verify_world_bundle(
                 errors.append("scorecard.json disagrees with arena-manifest scorecard")
             if _sha256_text(canonical_scorecard_json(scorecard_file)) != str(manifest.get("scorecard_sha256")):
                 errors.append("scorecard_sha256 mismatch")
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             errors.append(f"scorecard.json is invalid JSON: {exc}")
 
     source_db = root / "source.db"
@@ -607,25 +633,22 @@ def verify_world_bundle(
     scenario_version = str(manifest.get("scenario_version") or "")
     scenario_sha256 = str(manifest.get("scenario_sha256") or "")
     connection_id = str(manifest.get("connection_id") or "")
-    try:
-        actor_id = int(manifest.get("actor_id") or 0)
-    except (TypeError, ValueError):
+    agent_label = str(manifest.get("agent_label") or root.name)
+    parsed_actor_id = _exact_int(manifest.get("actor_id"))
+    if parsed_actor_id is None or parsed_actor_id <= 0:
         actor_id = 0
-        errors.append("manifest actor_id must be an integer")
-    try:
-        ticks_requested = int(manifest.get("ticks_requested") or 0)
-    except (TypeError, ValueError):
-        ticks_requested = 0
-        errors.append("manifest ticks_requested must be an integer")
-    raw_seed = manifest.get("seed")
-    seed: int | None = None
-    if isinstance(raw_seed, bool) or raw_seed is None:
-        errors.append("manifest seed must be an integer")
+        errors.append("manifest actor_id must be a positive integer")
     else:
-        try:
-            seed = int(raw_seed)
-        except (TypeError, ValueError):
-            errors.append("manifest seed must be an integer")
+        actor_id = parsed_actor_id
+    parsed_ticks = _exact_int(manifest.get("ticks_requested"))
+    if parsed_ticks is None or parsed_ticks <= 0:
+        ticks_requested = 0
+        errors.append("manifest ticks_requested must be a positive integer")
+    else:
+        ticks_requested = parsed_ticks
+    seed = _exact_int(manifest.get("seed"))
+    if seed is None:
+        errors.append("manifest seed must be an integer")
     claimed_official_raw = manifest.get("official_standard_scenario")
     claimed_official = bool(claimed_official_raw) if isinstance(claimed_official_raw, bool) else None
     recomputed_scorecard: dict[str, Any] = {}
@@ -713,4 +736,5 @@ def verify_world_bundle(
         replay_exact=replay_exact,
         scorecard=recomputed_scorecard or scorecard_recorded,
         errors=tuple(errors),
+        agent_label=agent_label,
     )

@@ -131,9 +131,17 @@ def _cmd_leaderboard(args: argparse.Namespace) -> int:
             )
             if not ver.ok:
                 continue
+            entries.append(
+                {
+                    "agent_label": ver.agent_label or bundle.name,
+                    "bundle_sha256": ver.bundle_sha256,
+                    "scorecard": ver.scorecard,
+                }
+            )
+            continue
         try:
             manifest = json.loads((bundle / "arena-manifest.json").read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
         if not isinstance(manifest, dict):
             continue

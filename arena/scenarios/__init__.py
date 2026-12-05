@@ -81,6 +81,25 @@ def list_scenarios() -> list[ScenarioSpec]:
     return specs
 
 
+def load_standard_scenario(
+    slug: str,
+    *,
+    ticks_override: int | None = None,
+    seed_override: int | None = None,
+) -> ScenarioSpec:
+    """Load a canonical built-in standard scenario strictly from the packaged registry."""
+    normalized = str(slug).strip()
+    if normalized not in STANDARD_SCENARIOS:
+        known = ", ".join(STANDARD_SCENARIOS)
+        raise FileNotFoundError(
+            f"Unknown standard Arena scenario {slug!r}. Available scenarios: {known}"
+        )
+    path = (SCENARIOS_DIR / f"{normalized}.yaml").resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Packaged standard scenario file missing: {path}")
+    return _load_scenario_from_path(path, ticks_override=ticks_override, seed_override=seed_override)
+
+
 def load_scenario(
     slug_or_path: str | Path,
     *,
@@ -88,16 +107,30 @@ def load_scenario(
     seed_override: int | None = None,
 ) -> ScenarioSpec:
     """Load a standardized scenario by slug or custom YAML path and resolve its world config."""
+    text = str(slug_or_path).strip()
+    if text in STANDARD_SCENARIOS:
+        return load_standard_scenario(
+            text, ticks_override=ticks_override, seed_override=seed_override
+        )
     candidate = Path(slug_or_path)
     if candidate.is_file():
         path = candidate.resolve()
     else:
-        path = (SCENARIOS_DIR / f"{str(slug_or_path).strip()}.yaml").resolve()
+        path = (SCENARIOS_DIR / f"{text}.yaml").resolve()
         if not path.is_file():
             known = ", ".join(STANDARD_SCENARIOS)
             raise FileNotFoundError(
                 f"Unknown Arena scenario {slug_or_path!r}. Available scenarios: {known}"
             )
+    return _load_scenario_from_path(path, ticks_override=ticks_override, seed_override=seed_override)
+
+
+def _load_scenario_from_path(
+    path: Path,
+    *,
+    ticks_override: int | None = None,
+    seed_override: int | None = None,
+) -> ScenarioSpec:
 
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
