@@ -46,10 +46,12 @@ from server.request_limits import (
     LoginRateLimitMiddleware,
     OAuthRegistrationLimitMiddleware,
     RequestBodyLimitMiddleware,
+    SpectatorRateLimitMiddleware,
     client_ip_from_scope,
     parse_trusted_proxies,
     same_origin,
 )
+from world.narrative_director import render_dossier_html
 from hosted.security import (
     CSRF_COOKIE_NAME,
     SESSION_COOKIE_NAME,
@@ -398,6 +400,7 @@ _SAFE_WORLD_PATHS = tuple(
         r"/api/v2/civic/(?:summary|cases)\Z",
         r"/api/v2/city/(?:activity|conversations|news)\Z",
         r"/api/v2/communications/(?:summary|threads|unsealing|messages/[0-9]{1,18})\Z",
+        r"/api/v2/season/(?:broadcast|dossier)\Z",
         r"/api/v2/causal/(?:[0-9]{1,18}|[a-z_]+/[0-9]{1,18})\Z",
         r"/api/v2/entities/[a-z_]+/[0-9]{1,18}\Z",
         r"/api/v2/agents/[0-9]{1,18}/(?:journey|attention)\Z",
@@ -405,6 +408,27 @@ _SAFE_WORLD_PATHS = tuple(
         r"/api/v2/workspaces/(?:world|living-agents|commons|organizations|markets|price-lab|politics-law|experiments)\Z",
     )
 )
+
+# Narrower allowlist for unauthenticated public spectator mode: never exposes
+# per-agent memory endpoints, participant routes, or non-unsealed thread/message routes.
+_SAFE_SPECTATOR_PATHS = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"/api/run/status\Z",
+        r"/api/metrics\Z",
+        r"/api/banks\Z",
+        r"/api/firms\Z",
+        r"/api/news\Z",
+        r"/api/v2/(?:world-map|snapshot)\Z",
+        r"/api/v2/city/(?:activity|news)\Z",
+        r"/api/v2/communications/(?:summary|unsealing)\Z",
+        r"/api/v2/season/(?:broadcast|dossier)\Z",
+        r"/api/v2/causal/[a-z_]+/[0-9]{1,18}\Z",
+        r"/api/v2/workspaces/world\Z",
+    )
+)
+
+_FORBIDDEN_SPECTATOR_QUERY_KEYS = frozenset({"truth", "agent_id", "disclosure_case_id"})
 
 _SECRET_KEYS = {
     "api_key",
@@ -703,6 +727,13 @@ def _safe_world_path(path: str) -> str | None:
     return normalized if any(pattern.fullmatch(normalized) for pattern in _SAFE_WORLD_PATHS) else None
 
 
+def _safe_spectator_path(path: str) -> str | None:
+    if not path or ".." in path or "\\" in path or "%" in path:
+        return None
+    normalized = "/api/" + path.lstrip("/")
+    return normalized if any(pattern.fullmatch(normalized) for pattern in _SAFE_SPECTATOR_PATHS) else None
+
+
 def _safe_external_agent_path(method: str, path: str) -> str | None:
     """Return only the explicitly published external-agent REST surface."""
 
@@ -749,6 +780,7 @@ def create_hosted_app(
     lifespan: Any = None,
     public_base_url: str | None = None,
     trusted_proxies: Any = (),
+    spectator: Any = None,
 ) -> FastAPI:
     """Build the authenticated R22 hosted API from injected service boundaries."""
 
@@ -790,7 +822,22 @@ def create_hosted_app(
         asyncio.Lock() for _ in range(EXTERNAL_MUTATION_LOCK_COUNT)
     )
     app.state.readiness_tasks = {}
+    spectator_enabled = bool(spectator is not None and getattr(spectator, "enabled", False))
+    spectator_tenant_id = UUID(str(spectator.tenant_id)) if spectator_enabled else None
+    spectator_run_id = UUID(str(spectator.run_id)) if spectator_enabled else None
+    spectator_title = str(getattr(spectator, "season_title", "AgentsCity Live Season")) if spectator_enabled else ""
+    spectator_cache_max_age = int(getattr(spectator, "cache_max_age_seconds", 10)) if spectator_enabled else 0
+    spectator_max_agents = getattr(spectator, "max_external_agents_per_season", None) if spectator_enabled else None
+
     app.add_middleware(_RequestBodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
+    if spectator_enabled:
+        app.add_middleware(
+            SpectatorRateLimitMiddleware,
+            global_limit=int(getattr(spectator, "global_rate_limit_per_minute", 1_200)),
+            client_limit=int(getattr(spectator, "rate_limit_per_minute", 120)),
+            window_seconds=60,
+            trusted_proxies=trusted_proxy_networks,
+        )
     app.add_middleware(
         OAuthRegistrationLimitMiddleware,
         trusted_proxies=trusted_proxy_networks,
@@ -833,7 +880,16 @@ def create_hosted_app(
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-        response.headers["Cache-Control"] = "no-store"
+        is_public_spectator_ok = (
+            spectator_enabled
+            and request.method in {"GET", "HEAD"}
+            and request.url.path.startswith("/api/v2/public/")
+            and response.status_code == 200
+            and "cache-control" in response.headers
+            and response.headers["cache-control"].startswith("public,")
+        )
+        if not is_public_spectator_ok:
+            response.headers["Cache-Control"] = "no-store"
         return response
 
     async def authenticate(request: Request | WebSocket) -> Any:
@@ -1071,7 +1127,7 @@ def create_hosted_app(
         profile_names = sorted(
             str(name) for name in profiles.keys()
         ) if isinstance(profiles, Mapping) else []
-        return {
+        payload: dict[str, Any] = {
             "mode": "hosted",
             "hosted": True,
             "api_base": "/api/v2",
@@ -1084,6 +1140,16 @@ def create_hosted_app(
                 "world_mutations": False,
             },
         }
+        if spectator_enabled:
+            payload["spectator"] = {
+                "enabled": True,
+                "season_title": spectator_title,
+                "broadcast_path": "/api/v2/public/season",
+                "dossier_html_path": "/api/v2/public/season/dossier.html",
+                "world_proxy_prefix": "/api/v2/public/season/world",
+                "cache_max_age_seconds": spectator_cache_max_age,
+            }
+        return payload
 
     @app.post("/auth/register", status_code=201)
     async def register_with_invite(body: InviteRegistrationBody) -> dict[str, Any]:
@@ -1395,60 +1461,86 @@ def create_hosted_app(
             raise _generic_error(403, "forbidden")
         handle = await run_handle(tenant_id, body.run_id)
         await admit_run_write(handle)
+        enforce_season_quota = (
+            spectator_enabled
+            and spectator_max_agents is not None
+            and tenant_id == spectator_tenant_id
+            and body.run_id == spectator_run_id
+        )
         created: dict[str, Any] | None = None
-        try:
-            created, audience = await call_external(
-                handle,
-                "create_connection",
-                tenant_id=str(tenant_id), owner_id=str(principal.user_id),
-                display_name=body.display_name, tier=body.tier, scopes=body.scopes,
-                biography=body.biography,
-                preferred_occupation=body.preferred_occupation,
-                wake_interval_ticks=body.wake_interval_ticks)
-            local_connection = created["connection"]
-            credential = created["credential"]
-            connection_id = UUID(str(local_connection["id"]))
-            expires_at = datetime.fromisoformat(
-                str(credential["expires_at"]).replace("Z", "+00:00"))
-            record, _credential_record = await _invoke(
-                catalog.create_external_agent_with_credential,
-                tenant_id, owner_user_id=principal.user_id, run_id=body.run_id,
-                run_connection_id=connection_id, external_agent_id=connection_id,
-                display_name=body.display_name, biography=body.biography,
-                preferred_occupation=body.preferred_occupation, tier=body.tier,
-                scopes=local_connection["scopes"],
-                token_hash=_hash_external_credential(str(credential["token"])),
-                credential_expires_at=expires_at,
-                audience=audience)
-        except HTTPException:
-            raise
-        except ExternalAgentError as exc:
-            raise _generic_error(exc.status_code, exc.code) from None
-        except CatalogConflict:
-            # Quota and authorization refusals are the caller's conflict, not a
-            # service outage; the run-local connection is rolled back below.
-            if created is not None:
-                try:
-                    await call_external(
-                        handle, "update_connection", created["connection"]["id"],
-                        owner_id=str(principal.user_id), tenant_id=str(tenant_id),
-                        status="revoked", admin=True)
-                except Exception:
-                    pass
-            raise _generic_error(409, "external_agent_conflict") from None
-        except Exception:
-            if created is not None:
-                try:
-                    await call_external(
-                        handle, "update_connection", created["connection"]["id"],
-                        owner_id=str(principal.user_id), tenant_id=str(tenant_id),
-                        status="revoked", admin=True)
-                except Exception:
-                    pass
-            raise _generic_error(503, "service_unavailable") from None
-        return {"connection": _public_external_agent(record),
-                # The secret is intentionally disclosed exactly once.
-                "credential": credential}
+
+        async def _create_agent_inner() -> dict[str, Any]:
+            nonlocal created
+            if enforce_season_quota:
+                assert spectator_max_agents is not None
+                existing_agents = await _invoke(
+                    catalog.list_external_agents_for_run, tenant_id, body.run_id
+                )
+                active_count = sum(
+                    1
+                    for rec in existing_agents
+                    if str(_attribute(rec, "status", default="")) != "revoked"
+                )
+                if active_count >= int(spectator_max_agents):
+                    raise _generic_error(409, "season_agent_quota_reached")
+            try:
+                created, audience = await call_external(
+                    handle,
+                    "create_connection",
+                    tenant_id=str(tenant_id), owner_id=str(principal.user_id),
+                    display_name=body.display_name, tier=body.tier, scopes=body.scopes,
+                    biography=body.biography,
+                    preferred_occupation=body.preferred_occupation,
+                    wake_interval_ticks=body.wake_interval_ticks)
+                local_connection = created["connection"]
+                credential = created["credential"]
+                connection_id = UUID(str(local_connection["id"]))
+                expires_at = datetime.fromisoformat(
+                    str(credential["expires_at"]).replace("Z", "+00:00"))
+                record, _credential_record = await _invoke(
+                    catalog.create_external_agent_with_credential,
+                    tenant_id, owner_user_id=principal.user_id, run_id=body.run_id,
+                    run_connection_id=connection_id, external_agent_id=connection_id,
+                    display_name=body.display_name, biography=body.biography,
+                    preferred_occupation=body.preferred_occupation, tier=body.tier,
+                    scopes=local_connection["scopes"],
+                    token_hash=_hash_external_credential(str(credential["token"])),
+                    credential_expires_at=expires_at,
+                    audience=audience)
+            except HTTPException:
+                raise
+            except ExternalAgentError as exc:
+                raise _generic_error(exc.status_code, exc.code) from None
+            except CatalogConflict:
+                # Quota and authorization refusals are the caller's conflict, not a
+                # service outage; the run-local connection is rolled back below.
+                if created is not None:
+                    try:
+                        await call_external(
+                            handle, "update_connection", created["connection"]["id"],
+                            owner_id=str(principal.user_id), tenant_id=str(tenant_id),
+                            status="revoked", admin=True)
+                    except Exception:
+                        pass
+                raise _generic_error(409, "external_agent_conflict") from None
+            except Exception:
+                if created is not None:
+                    try:
+                        await call_external(
+                            handle, "update_connection", created["connection"]["id"],
+                            owner_id=str(principal.user_id), tenant_id=str(tenant_id),
+                            status="revoked", admin=True)
+                    except Exception:
+                        pass
+                raise _generic_error(503, "service_unavailable") from None
+            return {"connection": _public_external_agent(record),
+                    # The secret is intentionally disclosed exactly once.
+                    "credential": credential}
+
+        if enforce_season_quota:
+            async with external_mutation_lock(body.run_id):
+                return await _create_agent_inner()
+        return await _create_agent_inner()
 
     @app.patch("/api/v2/tenants/{tenant_id}/agent-connections/{connection_id}")
     async def update_external_connection(
@@ -1466,21 +1558,56 @@ def create_hosted_app(
                     owner_user_id=owner_filter)
                 if record is None:
                     raise _generic_error(404, "not_found")
-                handle = await run_handle(tenant_id, _uuid_attribute(record, "run_id"))
+                record_run_id = _uuid_attribute(record, "run_id")
+                prior_status = str(_attribute(record, "status", default=""))
+                enforce_reactivation_quota = (
+                    spectator_enabled
+                    and spectator_max_agents is not None
+                    and tenant_id == spectator_tenant_id
+                    and record_run_id == spectator_run_id
+                    and prior_status == "revoked"
+                    and body.status != "revoked"
+                )
+                handle = await run_handle(tenant_id, record_run_id)
                 if body.status not in {"revoked", "suspended"}:
                     await admit_run_write(handle)
-                await call_external(
-                    handle,
-                    "update_connection",
-                    str(_uuid_attribute(record, "run_connection_id", "id")),
-                    owner_id=str(principal.user_id), tenant_id=str(tenant_id),
-                    status=body.status, admin=principal.role == ROLE_ADMIN)
-                updated = await _invoke(
-                    catalog.set_external_agent_status, tenant_id, connection_id,
-                    owner_user_id=principal.user_id, status=body.status,
-                    admin=principal.role == ROLE_ADMIN)
-                if updated is None:
-                    raise _generic_error(404, "not_found")
+
+                async def _apply_update() -> Any:
+                    if enforce_reactivation_quota:
+                        assert spectator_max_agents is not None
+                        existing_agents = await _invoke(
+                            catalog.list_external_agents_for_run, tenant_id, record_run_id
+                        )
+                        active_count = sum(
+                            1
+                            for rec in existing_agents
+                            if str(_attribute(rec, "status", default="")) != "revoked"
+                        )
+                        if active_count >= int(spectator_max_agents):
+                            raise _generic_error(409, "season_agent_quota_reached")
+                    await call_external(
+                        handle,
+                        "update_connection",
+                        str(_uuid_attribute(record, "run_connection_id", "id")),
+                        owner_id=str(principal.user_id), tenant_id=str(tenant_id),
+                        status=body.status, admin=principal.role == ROLE_ADMIN)
+                    result = await _invoke(
+                        catalog.set_external_agent_status, tenant_id, connection_id,
+                        owner_user_id=principal.user_id, status=body.status,
+                        admin=principal.role == ROLE_ADMIN)
+                    if result is None:
+                        raise _generic_error(404, "not_found")
+                    return result
+
+                if enforce_reactivation_quota:
+                    run_lock = external_mutation_lock(record_run_id)
+                    if run_lock is external_mutation_lock(connection_id):
+                        updated = await _apply_update()
+                    else:
+                        async with run_lock:
+                            updated = await _apply_update()
+                else:
+                    updated = await _apply_update()
             except HTTPException:
                 raise
             except Exception:
@@ -1736,6 +1863,243 @@ def create_hosted_app(
             status_code=upstream_status,
             content=sanitize_public_payload(data),
         )
+
+    @app.api_route(
+        "/api/v2/tenants/{tenant_id}/runs/{run_id}/season/dossier.html",
+        methods=["GET", "HEAD"],
+    )
+    async def tenant_season_dossier_html(
+        tenant_id: UUID,
+        run_id: UUID,
+        request: Request,
+    ) -> Response:
+        await authorize(request, tenant_id)
+        query_items = [
+            (k, v)
+            for k, v in request.query_params.multi_items()
+            if k.lower() != "format"
+        ]
+        if (
+            len(request.url.query.encode("utf-8")) > MAX_PROXY_QUERY_BYTES
+            or len(query_items) > MAX_PROXY_QUERY_FIELDS
+        ):
+            raise _generic_error(413, "query_too_large")
+        handle = await run_handle(tenant_id, run_id)
+        worker = getattr(handle, "worker", None)
+        run_app = getattr(handle, "app", None)
+        if worker is None and run_app is None:
+            raise _generic_error(503, "service_unavailable")
+        slots: asyncio.Semaphore = app.state.world_proxy_slots
+        try:
+            try:
+                await asyncio.wait_for(slots.acquire(), timeout=0.05)
+            except asyncio.TimeoutError:
+                raise _generic_error(429, "world_read_capacity") from None
+            try:
+                if worker is not None:
+                    upstream_status, upstream_body, _ = await worker.request_bounded(
+                        "GET",
+                        "/api/v2/season/dossier",
+                        params=query_items,
+                        headers={"accept": "application/json"},
+                        timeout=10.0,
+                        max_bytes=MAX_PROXY_RESPONSE_BYTES,
+                    )
+                else:
+                    transport = httpx.ASGITransport(app=_bounded_world_response(run_app))
+                    async with httpx.AsyncClient(
+                        transport=transport,
+                        base_url="http://run.internal",
+                        timeout=httpx.Timeout(10.0),
+                    ) as client:
+                        upstream = await client.request(
+                            "GET",
+                            "/api/v2/season/dossier",
+                            params=query_items,
+                            headers={"accept": "application/json"},
+                        )
+                    upstream_status = upstream.status_code
+                    upstream_body = upstream.content
+            finally:
+                slots.release()
+            try:
+                data = sanitize_public_payload(json.loads(upstream_body.decode("utf-8")))
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                raise _generic_error(502, "invalid_upstream_response") from None
+        except (_ProxyResponseLimitExceeded, WorkerResponseTooLarge):
+            raise _generic_error(502, "upstream_response_too_large") from None
+        except HTTPException:
+            raise
+        except Exception:
+            raise _generic_error(502, "upstream_unavailable") from None
+        if upstream_status != 200 or not isinstance(data, dict):
+            raise _generic_error(502, "upstream_unavailable")
+        dossier_data = data.get("data") if isinstance(data.get("data"), dict) else data
+        html_doc = render_dossier_html(dossier_data)
+        private_headers = {"Cache-Control": "private, no-store"}
+        if request.method == "HEAD":
+            return Response(status_code=200, media_type="text/html", headers=private_headers)
+        return HTMLResponse(content=html_doc, headers=private_headers)
+
+    if spectator_enabled:
+        assert spectator_tenant_id is not None and spectator_run_id is not None
+        _spec_tid = spectator_tenant_id
+        _spec_rid = spectator_run_id
+        _spec_cache = (
+            f"public, max-age={spectator_cache_max_age}, stale-while-revalidate={spectator_cache_max_age}"
+            if spectator_cache_max_age > 0
+            else "no-store"
+        )
+
+        async def _spectator_proxy_json(
+            upstream_path: str, query_items: list[tuple[str, str]], *, method: str = "GET"
+        ) -> tuple[int, Any]:
+            for key, _val in query_items:
+                if key.lower() in _FORBIDDEN_SPECTATOR_QUERY_KEYS:
+                    raise _generic_error(403, "spectator_forbidden_query")
+            handle = await run_handle(_spec_tid, _spec_rid)
+            worker = getattr(handle, "worker", None)
+            run_app = getattr(handle, "app", None)
+            if worker is None and run_app is None:
+                raise _generic_error(503, "service_unavailable")
+            slots: asyncio.Semaphore = app.state.world_proxy_slots
+            try:
+                try:
+                    await asyncio.wait_for(slots.acquire(), timeout=0.05)
+                except asyncio.TimeoutError:
+                    raise _generic_error(429, "world_read_capacity") from None
+                try:
+                    if worker is not None:
+                        upstream_status, upstream_body, _ = await worker.request_bounded(
+                            "GET" if method == "HEAD" else method,
+                            upstream_path,
+                            params=query_items,
+                            headers={"accept": "application/json"},
+                            timeout=10.0,
+                            max_bytes=MAX_PROXY_RESPONSE_BYTES,
+                        )
+                    else:
+                        transport = httpx.ASGITransport(app=_bounded_world_response(run_app))
+                        async with httpx.AsyncClient(
+                            transport=transport,
+                            base_url="http://run.internal",
+                            timeout=httpx.Timeout(10.0),
+                        ) as client:
+                            upstream = await client.request(
+                                "GET" if method == "HEAD" else method,
+                                upstream_path,
+                                params=query_items,
+                                headers={"accept": "application/json"},
+                            )
+                        upstream_status = upstream.status_code
+                        upstream_body = upstream.content
+                finally:
+                    slots.release()
+                try:
+                    data = json.loads(upstream_body.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                    raise _generic_error(502, "invalid_upstream_response") from None
+            except (_ProxyResponseLimitExceeded, WorkerResponseTooLarge):
+                raise _generic_error(502, "upstream_response_too_large") from None
+            except HTTPException:
+                raise
+            except Exception:
+                raise _generic_error(502, "upstream_unavailable") from None
+            return upstream_status, sanitize_public_payload(data)
+
+        @app.api_route("/api/v2/public/season", methods=["GET", "HEAD"])
+        async def public_season_broadcast(request: Request) -> Response:
+            query_items = list(request.query_params.multi_items())
+            if (
+                len(request.url.query.encode("utf-8")) > MAX_PROXY_QUERY_BYTES
+                or len(query_items) > MAX_PROXY_QUERY_FIELDS
+            ):
+                raise _generic_error(413, "query_too_large")
+            status_code, payload = await _spectator_proxy_json(
+                "/api/v2/season/broadcast", query_items, method=request.method
+            )
+            if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                season_block = payload["data"].get("season")
+                if isinstance(season_block, dict):
+                    season_block["title"] = spectator_title
+            if request.method == "HEAD":
+                return Response(
+                    status_code=status_code,
+                    media_type="application/json",
+                    headers={"Cache-Control": _spec_cache},
+                )
+            return JSONResponse(
+                status_code=status_code,
+                content=payload,
+                headers={"Cache-Control": _spec_cache},
+            )
+
+        @app.api_route("/api/v2/public/season/dossier.html", methods=["GET", "HEAD"])
+        async def public_season_dossier_html(request: Request) -> Response:
+            query_items = [
+                (k, v)
+                for k, v in request.query_params.multi_items()
+                if k.lower() != "format"
+            ]
+            if (
+                len(request.url.query.encode("utf-8")) > MAX_PROXY_QUERY_BYTES
+                or len(query_items) > MAX_PROXY_QUERY_FIELDS
+            ):
+                raise _generic_error(413, "query_too_large")
+            status_code, payload = await _spectator_proxy_json(
+                "/api/v2/season/dossier", query_items, method=request.method
+            )
+            if status_code != 200 or not isinstance(payload, dict):
+                raise _generic_error(502, "upstream_unavailable")
+            dossier_data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+            html_doc = render_dossier_html(dossier_data)
+            if request.method == "HEAD":
+                return Response(
+                    status_code=200,
+                    media_type="text/html",
+                    headers={"Cache-Control": _spec_cache},
+                )
+            return HTMLResponse(content=html_doc, headers={"Cache-Control": _spec_cache})
+
+        @app.api_route(
+            "/api/v2/public/season/world/{world_path:path}",
+            methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+        )
+        async def public_season_world_proxy(world_path: str, request: Request) -> Response:
+            if request.method not in {"GET", "HEAD"}:
+                raise _generic_error(405, "spectator_read_only")
+            upstream_path = _safe_spectator_path(world_path)
+            if upstream_path is None:
+                raise _generic_error(404, "not_found")
+            query_items = list(request.query_params.multi_items())
+            if upstream_path == "/api/v2/season/dossier":
+                query_items = [(k, v) for k, v in query_items if k.lower() != "format"]
+            if (
+                len(request.url.query.encode("utf-8")) > MAX_PROXY_QUERY_BYTES
+                or len(query_items) > MAX_PROXY_QUERY_FIELDS
+            ):
+                raise _generic_error(413, "query_too_large")
+            status_code, payload = await _spectator_proxy_json(
+                upstream_path, query_items, method=request.method
+            )
+            if request.method == "HEAD":
+                return Response(
+                    status_code=status_code,
+                    media_type="application/json",
+                    headers={"Cache-Control": _spec_cache},
+                )
+            return JSONResponse(
+                status_code=status_code,
+                content=payload,
+                headers={"Cache-Control": _spec_cache},
+            )
+
+        @app.api_route(
+            "/api/v2/public/{rest:path}",
+            methods=["POST", "PUT", "PATCH", "DELETE"],
+        )
+        async def public_spectator_reject_mutations(rest: str) -> Response:
+            raise _generic_error(405, "spectator_read_only")
 
     async def proxy_external_protocol(
         request: Request, connection_id: UUID, upstream_path: str,

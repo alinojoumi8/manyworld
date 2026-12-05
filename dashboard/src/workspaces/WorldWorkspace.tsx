@@ -26,6 +26,7 @@ const PANELS = [
   ['politics-law','Law & civic life'],['news-communications','Conversations & news'],
   ['investigations','Evidence'],
   ['multiverse','Multiverse'],
+  ['season','Season'],
 ];
 
 function CityDetailPanel({title,children,onClose}:{title:string;children:ReactNode;onClose:()=>void}) {

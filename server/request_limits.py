@@ -220,6 +220,24 @@ class LoginRateLimitMiddleware(OAuthRegistrationLimitMiddleware):
             trusted_proxies=trusted_proxies)
 
 
+class SpectatorRateLimitMiddleware(OAuthRegistrationLimitMiddleware):
+    """Per-IP and global sliding-window rate limiter for unauthenticated /api/v2/public/* spectator routes."""
+
+    protected_prefix = "/api/v2/public/"
+
+    def __init__(self, app, *, global_limit=1200, client_limit=120,
+                 window_seconds=60, clock=time.monotonic,
+                 trusted_proxies: Sequence[str] | Iterable[str] | str | None = ()):
+        super().__init__(
+            app, global_limit=global_limit, client_limit=client_limit,
+            window_seconds=window_seconds, clock=clock,
+            trusted_proxies=trusted_proxies)
+
+    def _protected(self, scope) -> bool:
+        path = str(scope.get("path", ""))
+        return path.startswith(self.protected_prefix) or path == self.protected_prefix.rstrip("/")
+
+
 def same_origin(origin: str, url: Any) -> bool:
     """Compare browser origins including scheme and effective port."""
     from urllib.parse import urlsplit

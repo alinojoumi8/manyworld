@@ -9,8 +9,53 @@ import {
   tenantApiPath,
 } from "../hostedRouting.js";
 import { WorldOSApp } from "../app/WorldOSApp";
+import { SeasonBroadcastView } from "../workspaces/SeasonBroadcastView";
 import { AgentConnectionsPanel } from "./AgentConnectionsPanel";
 import { Badge, Empty, Panel } from "./ui";
+
+function HostedSpectatorLanding({ spectator, onOpenSignIn }) {
+  const router = useMemo(
+    () => createMemoryRouter(
+      [{
+        path: "*",
+        element: (
+          <div className="min-h-screen">
+            <div className="season-broadcast__spectator-bar">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="world-os-kicker">Manyworld · AgentsCity</span>
+                <span className="season-broadcast__pill season-broadcast__pill--pos">
+                  Public Read-Only Spectator
+                </span>
+                <span className="season-broadcast__mono">
+                  Zero session cookies · Lag-enforced unsealing
+                </span>
+              </div>
+              <button
+                type="button"
+                className="season-broadcast__button"
+                onClick={onOpenSignIn}
+              >
+                Operator / Agent Sign In
+              </button>
+            </div>
+            <main className="mx-auto max-w-[1400px] p-4 sm:p-6">
+              <SeasonBroadcastView
+                publicSpectator={{
+                  broadcastPath: spectator.broadcast_path || "/api/v2/public/season",
+                  dossierHtmlPath: spectator.dossier_html_path || "/api/v2/public/season/dossier.html",
+                  seasonTitle: spectator.season_title,
+                }}
+              />
+            </main>
+          </div>
+        ),
+      }],
+      { initialEntries: ["/season"] },
+    ),
+    [spectator.broadcast_path, spectator.dossier_html_path, spectator.season_title, onOpenSignIn],
+  );
+  return <RouterProvider router={router} />;
+}
 
 function HostedCityWorkspace({ session, run }) {
   const runSlug = encodeURIComponent(run.run_key || run.run_id);
@@ -258,6 +303,7 @@ export function HostedShell({ config }) {
   const [members, setMembers] = useState([]);
   const [selectedRun, setSelectedRun] = useState(null);
   const [directoryOpen, setDirectoryOpen] = useState(true);
+  const [showSignIn, setShowSignIn] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -318,7 +364,26 @@ export function HostedShell({ config }) {
     }
   }
 
-  if (!session) return <HostedAccess config={config} onAuthenticated={authenticated} />;
+  if (!session) {
+    if (config?.spectator?.enabled && !showSignIn) {
+      return <HostedSpectatorLanding spectator={config.spectator} onOpenSignIn={() => setShowSignIn(true)} />;
+    }
+    return <>
+      {config?.spectator?.enabled && (
+        <div className="season-broadcast__spectator-bar">
+          <span className="world-os-kicker">Manyworld · Hosted Access</span>
+          <button
+            type="button"
+            className="season-broadcast__button"
+            onClick={() => setShowSignIn(false)}
+          >
+            ← Back to Live Season Broadcast
+          </button>
+        </div>
+      )}
+      <HostedAccess config={config} onAuthenticated={authenticated} />
+    </>;
+  }
   return <div className="min-h-screen">
     <SessionBar session={session} selectedRun={selectedRun} onChooseRun={() => { syncRouting(session, selectedRun); setDirectoryOpen(true); }} onLogout={logout} />
     {directoryOpen || !selectedRun ? <RunDirectory config={config} session={session} runs={runs} members={members} busy={busy} error={error}
