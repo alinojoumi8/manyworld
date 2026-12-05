@@ -117,6 +117,7 @@ def wire_core_institutions(
         local_currency_action_surfaces=local_currency_action_surfaces,
         engine_semantics_version=semantics,
     )
+    economy.regions.world_state = economy.world_state
     economy.startups = StartupLifecycle(
         store, economy.ledger, economy.legal, config.get("startup")
     )

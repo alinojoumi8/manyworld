@@ -19,10 +19,43 @@ class Metrics:
 
     def _snapshot(self, tick: int, *, population: dict | None = None) -> dict:
         out = {}
-        out["gdp_proxy"] = self._gdp_proxy(tick)
+        # Single scan of recent goods_sale events feeds gdp_proxy, gdp_proxy_30d, and hhi.
         if self.semantics_version >= 3:
+            sales_today = 0.0
+            sales_30d = 0.0
+            hhi_by_firm: dict[int, float] = {}
+            min_30d_gdp = max(1, tick - 29)
+            min_30d_hhi = max(0, tick - 29)
+            for ev_tick, fid, total_c in self.store.query_tuples(
+                "SELECT tick, CAST(json_extract(payload_json,'$.firm_id') AS INTEGER), "
+                "COALESCE(json_extract(payload_json,'$.total_cents'), 0) "
+                "FROM events WHERE kind='goods_sale' AND tick BETWEEN ? AND ?",
+                (min_30d_hhi, tick),
+            ):
+                val = float(total_c or 0)
+                t_i = int(ev_tick)
+                if t_i == tick:
+                    sales_today += val
+                if t_i >= min_30d_gdp:
+                    sales_30d += val
+                if self.semantics_version >= 4:
+                    key = int(fid) if fid is not None else -1
+                    hhi_by_firm[key] = hhi_by_firm.get(key, 0.0) + val
+            out["gdp_proxy"] = sales_today / 100.0
             out["labor_income"] = self._labor_income(tick)
-            out["gdp_proxy_30d"] = self._gdp_proxy_30d(tick)
+            out["gdp_proxy_30d"] = sales_30d / 100.0
+            if self.semantics_version >= 4:
+                ordered_revs = [hhi_by_firm[fid] for fid in sorted(hhi_by_firm)]
+                hhi_total = sum(max(0.0, rev) for rev in ordered_revs)
+                cached_hhi = (
+                    sum((rev / hhi_total * 100.0) ** 2 for rev in ordered_revs)
+                    if hhi_total > 0.0 else 0.0
+                )
+            else:
+                cached_hhi = None
+        else:
+            out["gdp_proxy"] = self._gdp_proxy(tick)
+            cached_hhi = None
         out["cpi"] = self._cpi()
         if self.semantics_version >= 3:
             if tick >= 30:
@@ -47,38 +80,66 @@ class Metrics:
             out["index"] = idx
             out["index_change_10"] = self._index_change(tick, idx, 10)
         out["policy_rate"] = self.e.policy_rate_bps()
-        for bank in self.store.query("SELECT id FROM banks"):
-            bid = int(bank["id"])
-            out[f"bank_deposits:{bid}"] = self.e.bank.deposits(bid) / 100.0
-            out[f"bank_reserve_ratio:{bid}"] = self.e.bank.reserve_ratio(bid)
+        bank_deps = {
+            int(bid): int(dep or 0)
+            for bid, dep in self.store.query_tuples(
+                "SELECT bank_id, COALESCE(SUM(balance_cents),0) "
+                "FROM accounts WHERE bank_id IS NOT NULL "
+                "AND kind IN ('checking','savings') GROUP BY bank_id"
+            )
+        }
+        for bid, res_bal in self.store.query_tuples(
+            "SELECT b.id, COALESCE(a.balance_cents, 0) "
+            "FROM banks b LEFT JOIN accounts a ON a.id=b.reserve_account_id"
+        ):
+            bid_i = int(bid)
+            dep = bank_deps.get(bid_i, 0)
+            out[f"bank_deposits:{bid_i}"] = dep / 100.0
+            out[f"bank_reserve_ratio:{bid_i}"] = (int(res_bal) / dep) if dep else 1.0
         # Fiscal + health economy (P1 R12/R17).
         if self.e.gov.enabled:
             out["gov_balance"] = self.e.gov.treasury_balance() / 100.0
             out["tax_rate_bps"] = self.e.gov.tax_rate_bps()
             out["unemployment_benefit_cents"] = self.e.gov.benefit_cents()
-        out["insured_count"] = float(self.store.scalar(
-            "SELECT COUNT(*) FROM insurance_policies WHERE status='active'", default=0))
-        out["epidemic_multiplier"] = self.store.metric_latest("epidemic_multiplier", 1.0)
         if self.semantics_version >= 4:
-            out["hhi"] = self._market_hhi(tick)
-            out["innovation_rate_30d"] = float(self.store.scalar(
-                "SELECT COUNT(*) FROM ip_assets WHERE registered_tick BETWEEN ? AND ?",
-                (max(0, tick - 29), tick), default=0))
-            out["litigation_burden"] = float(self.store.scalar(
-                "SELECT COUNT(*) FROM legal_matters WHERE status NOT IN ('settled','decided','dismissed')",
-                default=0)) / max(1.0, float(self.store.scalar(
-                    "SELECT COUNT(*) FROM firms WHERE status<>'bankrupt'", default=0)))
-            out["lobbying_spend_30d"] = float(self.store.scalar(
-                "SELECT COALESCE(SUM(amount_cents),0) FROM lobbying_activities WHERE tick BETWEEN ? AND ?",
-                (max(0, tick - 29), tick), default=0)) / 100.0
-            out["narrative_distortion"] = float(self.store.scalar(
-                "SELECT COALESCE(AVG(distortion),0) FROM information_items WHERE tick BETWEEN ? AND ?",
-                (max(0, tick - 29), tick), default=0) or 0)
-            out["firm_entries"] = float(self.store.scalar(
-                "SELECT COUNT(*) FROM firms WHERE founded_tick=?", (tick,), default=0))
-            out["firm_exits"] = float(self.store.scalar(
-                "SELECT COUNT(*) FROM events WHERE tick=? AND kind IN ('bankruptcy','merger_closed')",
-                (tick,), default=0))
+            lo_30 = max(0, tick - 29)
+            (
+                insured_c,
+                innov_c,
+                lit_c,
+                active_firms_c,
+                lobby_c,
+                distort_c,
+                entries_c,
+                exits_c,
+                fx_vol_c,
+            ) = self.store.query_tuples(
+                "SELECT "
+                "(SELECT COUNT(*) FROM insurance_policies WHERE status='active'), "
+                "(SELECT COUNT(*) FROM ip_assets WHERE registered_tick BETWEEN ? AND ?), "
+                "(SELECT COUNT(*) FROM legal_matters WHERE status NOT IN ('settled','decided','dismissed')), "
+                "(SELECT COUNT(*) FROM firms WHERE status<>'bankrupt'), "
+                "(SELECT COALESCE(SUM(amount_cents),0) FROM lobbying_activities WHERE tick BETWEEN ? AND ?), "
+                "(SELECT COALESCE(AVG(distortion),0) FROM information_items WHERE tick BETWEEN ? AND ?), "
+                "(SELECT COUNT(*) FROM firms WHERE founded_tick=?), "
+                "(SELECT COUNT(*) FROM events WHERE tick=? AND kind IN ('bankruptcy','merger_closed')), "
+                "(SELECT COALESCE(SUM(base_qty),0) FROM fx_trades WHERE tick=?)",
+                (lo_30, tick, lo_30, tick, lo_30, tick, tick, tick, tick),
+            )[0]
+            out["insured_count"] = float(insured_c or 0)
+            out["epidemic_multiplier"] = self.store.metric_latest("epidemic_multiplier", 1.0)
+            out["hhi"] = cached_hhi if cached_hhi is not None else self._market_hhi(tick)
+            out["innovation_rate_30d"] = float(innov_c or 0)
+            out["litigation_burden"] = float(lit_c or 0) / max(1.0, float(active_firms_c or 0))
+            out["lobbying_spend_30d"] = float(lobby_c or 0) / 100.0
+            out["narrative_distortion"] = float(distort_c or 0)
+            out["firm_entries"] = float(entries_c or 0)
+            out["firm_exits"] = float(exits_c or 0)
+        else:
+            out["insured_count"] = float(self.store.scalar(
+                "SELECT COUNT(*) FROM insurance_policies WHERE status='active'", default=0))
+            out["epidemic_multiplier"] = self.store.metric_latest("epidemic_multiplier", 1.0)
+            fx_vol_c = None
         entrepreneurship = self.e.config.get("entrepreneurship")
         activation_tick = (
             max(0, int(entrepreneurship.get("activation_tick", 0)))
@@ -89,8 +150,10 @@ class Metrics:
                      or tick >= activation_tick)):
             out.update(self._entrepreneurship_metrics(tick))
         if self.semantics_version >= 5:
-            out["fx_volume"] = float(self.store.scalar(
-                "SELECT COALESCE(SUM(base_qty),0) FROM fx_trades WHERE tick=?", (tick,), default=0))
+            out["fx_volume"] = float(
+                fx_vol_c if fx_vol_c is not None else self.store.scalar(
+                    "SELECT COALESCE(SUM(base_qty),0) FROM fx_trades WHERE tick=?", (tick,), default=0)
+            )
         if population is not None:
             out.update(population)
             # Empty denominators are unavailable, not zero unemployment/mood.
@@ -98,8 +161,8 @@ class Metrics:
             for name in ('unemployment', 'resident_unemployment', 'sentiment', 'resident_sentiment'):
                 if name not in out:
                     self.store.execute('DELETE FROM metrics WHERE tick=? AND name=?', (tick, name))
-        for name, value in out.items():
-            if population is not None:
+        if population is not None:
+            for name, value in out.items():
                 # Keep row identities stable on FINALIZE retry. Historical
                 # semantics retain their original delete/insert behavior below.
                 rows = self.store.query('SELECT id,value FROM metrics WHERE tick=? AND name=?', (tick, name))
@@ -109,11 +172,19 @@ class Metrics:
                     if rows[0]['value'] != float(value):
                         self.store.execute('UPDATE metrics SET value=? WHERE id=?', (float(value), rows[0]['id']))
                     continue
+                self.store.record_metric(tick, name, float(value))
+        elif out:
             if self.semantics_version >= 2:
-                # FINALIZE may be safely replayed after an interrupted boundary.
+                names = list(out.keys())
+                marks = ",".join("?" for _ in names)
                 self.store.execute(
-                    "DELETE FROM metrics WHERE tick=? AND name=?", (tick, name))
-            self.store.record_metric(tick, name, float(value))
+                    f"DELETE FROM metrics WHERE tick=? AND name IN ({marks})",
+                    (tick, *names),
+                )
+            self.store.executemany(
+                "INSERT INTO metrics (tick, name, value) VALUES (?,?,?)",
+                [(tick, name, float(value)) for name, value in out.items()],
+            )
         return out
 
     def _entrepreneurship_metrics(self, tick: int) -> dict[str, float]:
@@ -266,14 +337,27 @@ class Metrics:
         return max(0.0, 1.0 - working / int(labor_force))
 
     def _gini(self) -> float:
-        rows = self.store.query(
-            "SELECT COALESCE(SUM(a.balance_cents),0) AS w FROM agents ag "
-            "LEFT JOIN accounts a ON a.owner_type='agent' AND a.owner_id=ag.id "
-            "WHERE ag.alive=1 AND ag.kind='citizen' GROUP BY ag.id")
-        wealth = sorted(max(0, int(r["w"])) for r in rows)
-        n = len(wealth)
+        citizens = [
+            int(aid)
+            for (aid,) in self.store.query_tuples(
+                "SELECT id FROM agents WHERE alive=1 AND kind='citizen'"
+            )
+        ]
+        n = len(citizens)
+        if n == 0:
+            return 0.0
+        balances: dict[int, int] = {
+            int(oid): int(bal or 0)
+            for oid, bal in self.store.query_tuples(
+                "SELECT owner_id, SUM(balance_cents) FROM accounts "
+                "WHERE owner_type='agent' GROUP BY owner_id"
+            )
+            if oid is not None
+        }
+        wealth = [max(0, balances.get(cid, 0)) for cid in citizens]
+        wealth.sort()
         total = sum(wealth)
-        if n == 0 or total == 0:
+        if total == 0:
             return 0.0
         weighted = 0.0
         for i, w in enumerate(wealth, start=1):
