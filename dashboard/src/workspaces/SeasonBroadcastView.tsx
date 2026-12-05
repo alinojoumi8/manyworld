@@ -2,8 +2,10 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "react-router";
 import { projectionApi } from "../app/api";
 import { projectionScopeParams, useObserverViewState } from "../app/observerViewState";
+import { apiRouting } from "../hostedRouting.js";
 import {
   bankStressTone,
+  buildDossierHtmlHref,
   formatBpsPercent,
   formatCents,
   formatStoryCitations,
@@ -125,9 +127,11 @@ export function SeasonBroadcastView({
   const banks = (weather?.banks || []) as BankWeather[];
   const stories = (dossier?.stories || []) as DossierStory[];
 
-  const dossierHtmlHref = publicSpectator
-    ? publicSpectator.dossierHtmlPath
-    : `/api/v2/season/dossier?format=html&tick=${encodeURIComponent(String(season?.tick ?? observerState.tick))}`;
+  const dossierHtmlHref = buildDossierHtmlHref({
+    publicSpectator,
+    routing: apiRouting(),
+    tick: season?.tick ?? observerState.tick,
+  });
 
   return (
     <section
@@ -226,8 +230,9 @@ export function SeasonBroadcastView({
               <dt>Day {season.tick} Settled Flow</dt>
               <dd>{formatCents(weather?.recent_ledger_volume_cents || 0)}</dd>
               <p className="season-broadcast__stat-sub">
-                Compute mix: {weatherSummary.computeMix.local}L / {weatherSummary.computeMix.flash}F /{" "}
-                {weatherSummary.computeMix.premium}P
+                {weatherSummary.computeMixAvailable
+                  ? `Compute mix: ${weatherSummary.computeMix.local}L / ${weatherSummary.computeMix.flash}F / ${weatherSummary.computeMix.premium}P`
+                  : "Compute mix: current committed tick only"}
               </p>
             </div>
           </dl>
@@ -352,7 +357,13 @@ export function SeasonBroadcastView({
                 </span>
               </div>
 
-              {leaderboard.length === 0 ? (
+              {data.leaderboard_scope === "current_only_omitted" ? (
+                <div className="season-broadcast__notice">
+                  <strong>Historical view — standings omitted.</strong>{" "}
+                  {data.leaderboard_omitted_reason ||
+                    "External agent equity shares and active loan balances are current-state tables; return to the latest committed tick to inspect live audited standings."}
+                </div>
+              ) : leaderboard.length === 0 ? (
                 <div className="season-broadcast__notice">
                   No external agents have arrived in this season yet. Connect agents via the
                   Manyworld Python, TypeScript, or MCP SDK to appear on the live audited standings.

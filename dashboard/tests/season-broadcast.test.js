@@ -4,6 +4,7 @@ import test from "node:test";
 
 import {
   bankStressTone,
+  buildDossierHtmlHref,
   formatBpsPercent,
   formatCents,
   formatStoryCitations,
@@ -102,4 +103,29 @@ test("SeasonBroadcastView and HostedShell preserve cookie-free read-only spectat
   assert.doesNotMatch(viewSource, /truth=true/);
   assert.match(hostedShellSource, /HostedSpectatorLanding/);
   assert.match(hostedShellSource, /config\?\.spectator\?\.enabled/);
+});
+
+test("buildDossierHtmlHref routes local, hosted signed-in, and public spectator downloads accurately", () => {
+  assert.equal(
+    buildDossierHtmlHref({ tick: 7 }),
+    "/api/v2/season/dossier?format=html&tick=7",
+  );
+  assert.equal(
+    buildDossierHtmlHref({
+      routing: {
+        hosted: true,
+        tenantId: "11111111-1111-4111-8111-111111111111",
+        runId: "22222222-2222-4222-8222-222222222222",
+      },
+      tick: 7,
+    }),
+    "/api/v2/tenants/11111111-1111-4111-8111-111111111111/runs/22222222-2222-4222-8222-222222222222/season/dossier.html?tick=7",
+  );
+  assert.equal(
+    buildDossierHtmlHref({
+      publicSpectator: { dossierHtmlPath: "/api/v2/public/season/dossier.html" },
+      tick: 7,
+    }),
+    "/api/v2/public/season/dossier.html?tick=7",
+  );
 });

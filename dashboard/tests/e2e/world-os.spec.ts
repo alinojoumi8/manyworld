@@ -1237,8 +1237,8 @@ test("command navigation, tick travel, and rail controls stay interactive", asyn
   const command = page.getByRole("dialog", { name: "Navigate and inspect" });
   await expect(command).toBeVisible();
   await expect(command.getByRole("group", { name: "Routes" })).toBeVisible();
-  /* Ten destinations: the city renderers now share one workspace. */
-  await expect(command.getByRole("option")).toHaveCount(9);
+  /* Ten destinations: including Season Broadcast; the city renderers share one workspace. */
+  await expect(command.getByRole("option")).toHaveCount(10);
   const commandSearch = command.getByPlaceholder("Search routes, people, firms, events…");
   await commandSearch.fill("communications");
   await commandSearch.press("Enter");

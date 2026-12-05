@@ -13,7 +13,9 @@ from dataclasses import dataclass
 import hashlib
 from html import escape
 import json
+import math
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
 
@@ -95,25 +97,51 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+_SQL_WRITE_KEYWORD_RE = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|REPLACE|DROP|ALTER|CREATE|ATTACH|DETACH|VACUUM|REINDEX|SAVEPOINT|RELEASE|ROLLBACK|COMMIT|BEGIN)\b",
+    re.IGNORECASE,
+)
+
+
 def _assert_read_only_sql(sql: str) -> None:
-    stripped = sql.lstrip()
-    upper = stripped[:16].upper()
-    if upper.startswith("SELECT ") or upper.startswith("SELECT\n") or upper.startswith("WITH "):
-        return
+    stripped = sql.strip()
+    if ";" in stripped.rstrip(";"):
+        raise PermissionError(f"NarrativeDirector refused multi-statement SQL: {stripped[:40]!r}")
+    upper = stripped[:18].upper()
     if upper.startswith("PRAGMA TABLE_INFO") or upper.startswith("PRAGMA QUERY_ONLY"):
         return
-    raise PermissionError(f"NarrativeDirector refused non-read-only SQL: {stripped[:40]!r}")
+    if not (
+        upper.startswith("SELECT ")
+        or upper.startswith("SELECT\n")
+        or upper.startswith("WITH ")
+        or upper.startswith("WITH\n")
+    ):
+        raise PermissionError(f"NarrativeDirector refused non-read-only SQL: {stripped[:40]!r}")
+    if _SQL_WRITE_KEYWORD_RE.search(stripped):
+        raise PermissionError(f"NarrativeDirector refused write-capable SQL: {stripped[:40]!r}")
 
 
 class _ReadOnlyStore:
     """SELECT-only Store-compatible adapter guaranteeing zero simulation writes."""
 
-    def __init__(self, conn: sqlite3.Connection, *, owns_connection: bool = False) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        owns_connection: bool = False,
+        in_read_tx: bool = False,
+    ) -> None:
         self.conn = conn
         self._owns_connection = owns_connection
+        self._in_read_tx = in_read_tx
 
     def close(self) -> None:
         if self._owns_connection:
+            try:
+                if self._in_read_tx:
+                    self.conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             self.conn.close()
 
     def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
@@ -146,16 +174,31 @@ class _ReadOnlyStore:
         raise PermissionError("NarrativeDirector is strictly read-only")
 
 
+def _open_dedicated_ro_file(path: Path) -> _ReadOnlyStore:
+    resolved = path.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Simulation database does not exist: {resolved}")
+    conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN DEFERRED")
+    except BaseException:
+        conn.close()
+        raise
+    return _ReadOnlyStore(conn, owns_connection=True, in_read_tx=True)
+
+
 def _open_read_only(database: Any) -> tuple[_ReadOnlyStore, bool]:
     if isinstance(database, _ReadOnlyStore):
         return database, False
     if isinstance(database, (str, Path)):
-        path = Path(database).resolve()
-        if not path.is_file():
-            raise FileNotFoundError(f"Simulation database does not exist: {path}")
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        conn.row_factory = sqlite3.Row
-        return _ReadOnlyStore(conn, owns_connection=True), True
+        return _open_dedicated_ro_file(Path(database)), True
+    db_path = getattr(database, "db_path", None)
+    if isinstance(db_path, (str, Path)) and str(db_path) != ":memory:":
+        candidate = Path(db_path)
+        if candidate.is_file():
+            return _open_dedicated_ro_file(candidate), True
     raw_conn = getattr(database, "conn", database)
     if not isinstance(raw_conn, sqlite3.Connection):
         raise TypeError("database must be a database path, Store, or sqlite3.Connection")
@@ -171,6 +214,12 @@ def _table_exists(store: _ReadOnlyStore, name: str) -> bool:
         )
         is not None
     )
+
+
+def _table_columns(store: _ReadOnlyStore, name: str) -> set[str]:
+    if not _table_exists(store, name):
+        return set()
+    return {str(row["name"]) for row in store.query(f"PRAGMA table_info({name})")}
 
 
 def _resolved_unseal_lag(config: dict[str, Any], override: int | None) -> int | None:
@@ -530,14 +579,26 @@ def _story_impact_score(
     )
 
 
-def _agent_cash_at_tick(store: _ReadOnlyStore, actor_id: int, tick: int) -> int:
+def _agent_primary_currency(store: _ReadOnlyStore, actor_id: int) -> str:
+    cur = store.scalar(
+        "SELECT currency_code FROM accounts "
+        "WHERE owner_type='agent' AND owner_id=? AND kind='checking' ORDER BY id LIMIT 1",
+        (int(actor_id),),
+        default=None,
+    )
+    return str(cur or "USD")
+
+
+def _agent_cash_at_tick(
+    store: _ReadOnlyStore, actor_id: int, tick: int, *, currency_code: str = "USD"
+) -> int:
     return int(
         store.scalar(
             "SELECT COALESCE(SUM(le.delta_cents), 0) "
             "FROM ledger_entries le JOIN accounts a ON a.id = le.account_id "
-            "WHERE a.owner_type='agent' AND a.owner_id=? "
+            "WHERE a.owner_type='agent' AND a.owner_id=? AND a.currency_code=? "
             "AND a.kind IN ('checking','savings','fx') AND le.tick <= ?",
-            (int(actor_id), int(tick)),
+            (int(actor_id), str(currency_code), int(tick)),
             default=0,
         )
         or 0
@@ -592,12 +653,14 @@ def _build_external_leaderboard(
         connection_id = str(row["connection_id"])
         arrived_tick = int(row["arrived_tick"] or 0)
         alive = bool(row["alive"])
+        primary_currency = _agent_primary_currency(store, actor_id)
         checking = int(
             store.scalar(
                 "SELECT COALESCE(SUM(le.delta_cents), 0) FROM ledger_entries le "
                 "JOIN accounts a ON a.id = le.account_id "
-                "WHERE a.owner_type='agent' AND a.owner_id=? AND a.kind='checking' AND le.tick <= ?",
-                (actor_id, int(as_of_tick)),
+                "WHERE a.owner_type='agent' AND a.owner_id=? AND a.kind='checking' "
+                "AND a.currency_code=? AND le.tick <= ?",
+                (actor_id, primary_currency, int(as_of_tick)),
                 default=0,
             )
             or 0
@@ -606,8 +669,9 @@ def _build_external_leaderboard(
             store.scalar(
                 "SELECT COALESCE(SUM(le.delta_cents), 0) FROM ledger_entries le "
                 "JOIN accounts a ON a.id = le.account_id "
-                "WHERE a.owner_type='agent' AND a.owner_id=? AND a.kind='savings' AND le.tick <= ?",
-                (actor_id, int(as_of_tick)),
+                "WHERE a.owner_type='agent' AND a.owner_id=? AND a.kind='savings' "
+                "AND a.currency_code=? AND le.tick <= ?",
+                (actor_id, primary_currency, int(as_of_tick)),
                 default=0,
             )
             or 0
@@ -616,12 +680,25 @@ def _build_external_leaderboard(
             store.scalar(
                 "SELECT COALESCE(SUM(le.delta_cents), 0) FROM ledger_entries le "
                 "JOIN accounts a ON a.id = le.account_id "
-                "WHERE a.owner_type='agent' AND a.owner_id=? AND a.kind='fx' AND le.tick <= ?",
-                (actor_id, int(as_of_tick)),
+                "WHERE a.owner_type='agent' AND a.owner_id=? AND a.kind='fx' "
+                "AND a.currency_code=? AND le.tick <= ?",
+                (actor_id, primary_currency, int(as_of_tick)),
                 default=0,
             )
             or 0
         )
+        fx_other_currencies = {
+            str(r["currency_code"]): int(r["bal"] or 0)
+            for r in store.query(
+                "SELECT a.currency_code, COALESCE(SUM(le.delta_cents), 0) AS bal "
+                "FROM ledger_entries le JOIN accounts a ON a.id = le.account_id "
+                "WHERE a.owner_type='agent' AND a.owner_id=? AND a.currency_code <> ? "
+                "AND a.kind IN ('checking','savings','fx') AND le.tick <= ? "
+                "GROUP BY a.currency_code",
+                (actor_id, primary_currency, int(as_of_tick)),
+            )
+            if int(r["bal"] or 0) != 0
+        }
         equity, untraded_shares = _agent_equity_at_tick(store, actor_id, int(as_of_tick))
         debt = int(
             store.scalar(
@@ -632,7 +709,9 @@ def _build_external_leaderboard(
             )
             or 0
         )
-        initial_nw = _agent_cash_at_tick(store, actor_id, arrived_tick)
+        initial_nw = _agent_cash_at_tick(
+            store, actor_id, arrived_tick, currency_code=primary_currency
+        )
         final_nw = checking + savings + fx + equity - debt
         delta_nw = final_nw - initial_nw
 
@@ -689,6 +768,8 @@ def _build_external_leaderboard(
             "final_net_worth_cents": final_nw,
             "initial_net_worth_cents": initial_nw,
             "net_worth_delta_cents": delta_nw,
+            "currency_code": primary_currency,
+            "fx_other_currencies": fx_other_currencies,
             "checking_cents": checking,
             "savings_cents": savings,
             "equity_holdings_cents": equity,
@@ -724,24 +805,74 @@ def _build_macro_weather(
     store: _ReadOnlyStore,
     *,
     as_of_tick: int,
+    committed_tick: int,
     comm_summary: dict[str, Any],
     reconciled: bool,
 ) -> dict[str, Any]:
-    population_alive = int(
-        store.scalar("SELECT COUNT(*) FROM agents WHERE alive=1 AND arrived_tick<=?", (int(as_of_tick),), default=0)
-        or 0
-    )
-    firms_active = int(
-        store.scalar("SELECT COUNT(*) FROM firms WHERE status != 'bankrupt'", default=0) or 0
-    )
-    firms_bankrupt = int(
-        store.scalar("SELECT COUNT(*) FROM firms WHERE status = 'bankrupt'", default=0) or 0
-    )
+    is_historical = int(as_of_tick) < int(committed_tick)
+    agent_cols = _table_columns(store, "agents")
+    if "died_tick" in agent_cols:
+        population_alive = int(
+            store.scalar(
+                "SELECT COUNT(*) FROM agents WHERE arrived_tick<=? "
+                "AND (died_tick IS NULL OR died_tick>?)",
+                (int(as_of_tick), int(as_of_tick)),
+                default=0,
+            )
+            or 0
+        )
+    else:
+        population_alive = int(
+            store.scalar(
+                "SELECT COUNT(*) FROM agents WHERE alive=1 AND arrived_tick<=?",
+                (int(as_of_tick),),
+                default=0,
+            )
+            or 0
+        )
+    firm_cols = _table_columns(store, "firms")
+    if "founded_tick" in firm_cols and "bankrupt_tick" in firm_cols:
+        firms_active = int(
+            store.scalar(
+                "SELECT COUNT(*) FROM firms WHERE founded_tick<=? "
+                "AND (bankrupt_tick IS NULL OR bankrupt_tick>?)",
+                (int(as_of_tick), int(as_of_tick)),
+                default=0,
+            )
+            or 0
+        )
+        firms_bankrupt = int(
+            store.scalar(
+                "SELECT COUNT(*) FROM firms WHERE bankrupt_tick IS NOT NULL AND bankrupt_tick<=?",
+                (int(as_of_tick),),
+                default=0,
+            )
+            or 0
+        )
+    else:
+        firms_active = int(
+            store.scalar("SELECT COUNT(*) FROM firms WHERE status != 'bankrupt'", default=0) or 0
+        )
+        firms_bankrupt = int(
+            store.scalar("SELECT COUNT(*) FROM firms WHERE status = 'bankrupt'", default=0) or 0
+        )
     banks_out: list[dict[str, Any]] = []
     if _table_exists(store, "banks"):
-        for row in store.query("SELECT id, name, status, reserve_account_id FROM banks ORDER BY id"):
+        bank_cols = _table_columns(store, "banks")
+        select_failed = ", failed_tick" if "failed_tick" in bank_cols else ", NULL AS failed_tick"
+        for row in store.query(
+            f"SELECT id, name, status, reserve_account_id{select_failed} FROM banks ORDER BY id"
+        ):
             bank_id = int(row["id"])
-            status = str(row["status"] or "open")
+            failed_tick = row["failed_tick"]
+            if is_historical:
+                status = (
+                    "failed"
+                    if failed_tick is not None and int(failed_tick) <= int(as_of_tick)
+                    else "open"
+                )
+            else:
+                status = str(row["status"] or "open")
             reserves = int(
                 store.scalar(
                     "SELECT COALESCE(SUM(delta_cents), 0) FROM ledger_entries "
@@ -780,15 +911,20 @@ def _build_macro_weather(
                 "stress_level": stress,
             })
 
-    compute_tiers = {"local": 0, "flash": 0, "premium": 0}
-    if _table_exists(store, "agents"):
-        for row in store.query(
-            "SELECT COALESCE(model_tier, 'local') AS tier, COUNT(*) AS cnt "
-            "FROM agents WHERE alive=1 AND arrived_tick<=? GROUP BY tier",
-            (int(as_of_tick),),
-        ):
-            tier = str(row["tier"] or "local").lower()
-            compute_tiers[tier] = compute_tiers.get(tier, 0) + int(row["cnt"])
+    compute_tiers: dict[str, int] | None
+    if is_historical:
+        # agents.model_tier is current-only mutable state; omit on historical ticks.
+        compute_tiers = None
+    else:
+        compute_tiers = {"local": 0, "flash": 0, "premium": 0}
+        if _table_exists(store, "agents"):
+            for row in store.query(
+                "SELECT COALESCE(model_tier, 'local') AS tier, COUNT(*) AS cnt "
+                "FROM agents WHERE alive=1 AND arrived_tick<=? GROUP BY tier",
+                (int(as_of_tick),),
+            ):
+                tier = str(row["tier"] or "local").lower()
+                compute_tiers[tier] = compute_tiers.get(tier, 0) + int(row["cnt"])
 
     recent_ledger_volume_cents = int(
         store.scalar(
@@ -806,11 +942,21 @@ def _build_macro_weather(
         placeholders = ",".join("?" for _ in _PUBLIC_MACRO_METRIC_KEYS)
         for row in store.query(
             f"SELECT m.name, m.value FROM metrics m "
-            f"JOIN (SELECT name, MAX(tick) AS mt FROM metrics WHERE tick<=? AND name IN ({placeholders}) GROUP BY name) latest "
-            "ON latest.name=m.name AND latest.mt=m.tick",
+            f"JOIN (SELECT name, MAX(tick) AS mt FROM metrics WHERE tick<=? AND value IS NOT NULL "
+            f"      AND name IN ({placeholders}) GROUP BY name) latest "
+            "ON latest.name=m.name AND latest.mt=m.tick "
+            "WHERE m.value IS NOT NULL",
             (int(as_of_tick), *_PUBLIC_MACRO_METRIC_KEYS),
         ):
-            metrics_snapshot[str(row["name"])] = round(float(row["value"]), 4)
+            raw_val = row["value"]
+            if raw_val is None:
+                continue
+            try:
+                num_val = float(raw_val)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(num_val):
+                metrics_snapshot[str(row["name"])] = round(num_val, 4)
 
     return {
         "population_alive": population_alive,
@@ -899,8 +1045,14 @@ def build_daily_dossier(
                 )
                 authorities = sorted(set(impact["authority_labels"]) | {"public_unsealing"})
                 all_authorities.update(authorities)
-                sender_name = str(row["sender_name"] or f"Agent {row['sender_agent_id']}")
-                subject = str(authorized.get("subject") or row["subject"] or f"Message #{msg_id}")
+                auth_sender_id = authorized.get("sender_agent_id")
+                sender_id = int(auth_sender_id) if auth_sender_id is not None else None
+                sender_name = (
+                    str(row["sender_name"] or f"Agent {sender_id}")
+                    if sender_id is not None
+                    else "Citizen"
+                )
+                subject = str(authorized.get("subject") or f"Message #{msg_id}")
                 stories.append({
                     "story_id": f"unsealed-message:{msg_id}",
                     "story_kind": "unsealed_message",
@@ -918,10 +1070,10 @@ def build_daily_dossier(
                     "untrusted_world_data": True,
                     "message": {
                         "message_id": msg_id,
-                        "thread_id": int(row["thread_id"]),
-                        "sender_agent_id": int(row["sender_agent_id"]),
+                        "thread_id": int(authorized.get("thread_id") or row["thread_id"]),
+                        "sender_agent_id": sender_id,
                         "sender_name": sender_name,
-                        "sender_role": str(row["sender_role"] or "citizen"),
+                        "sender_role": str(row["sender_role"] or "citizen") if sender_id is not None else "citizen",
                         "subject": subject,
                         "body_text": str(authorized["body_text"]),
                         "access_basis": AccessBasis.PUBLIC_UNSEALING.value,
@@ -949,7 +1101,7 @@ def build_daily_dossier(
             kind_placeholders = ",".join("?" for _ in sorted(SALIENT_EVENT_KINDS))
             ev_rows = store.query(
                 "SELECT id, tick, phase, kind, subject_type, subject_id, importance, payload_json "
-                f"FROM events WHERE tick <= ? AND (kind IN ({kind_placeholders}) OR importance >= 0.75) "
+                f"FROM events WHERE tick <= ? AND kind IN ({kind_placeholders}) "
                 "ORDER BY tick DESC, importance DESC, id DESC LIMIT 60",
                 (tick, *sorted(SALIENT_EVENT_KINDS)),
             )
@@ -1206,15 +1358,30 @@ def build_season_broadcast(
         weather = _build_macro_weather(
             store,
             as_of_tick=tick,
+            committed_tick=committed_tick,
             comm_summary=comm_summary,
             reconciled=reconciled,
         )
-        leaderboard = _build_external_leaderboard(
-            store,
-            as_of_tick=tick,
-            reconciled=reconciled,
-            limit=leaderboard_limit,
-        )
+        is_historical = tick < committed_tick
+        if is_historical:
+            # Share quantities, active loan principal, and skill XP are mutable
+            # current-state tables; omit historical leaderboard rather than mixing
+            # historical cash with current positions.
+            leaderboard: list[dict[str, Any]] = []
+            leaderboard_scope = "current_only_omitted"
+            leaderboard_omitted_reason: str | None = (
+                "External agent equity share quantities, loan principal balances, and skill XP "
+                "are current-state tables; standings are published only at the latest committed tick."
+            )
+        else:
+            leaderboard = _build_external_leaderboard(
+                store,
+                as_of_tick=tick,
+                reconciled=reconciled,
+                limit=leaderboard_limit,
+            )
+            leaderboard_scope = "current_full_balance_sheet"
+            leaderboard_omitted_reason = None
         next_unseal = comm_summary.get("next_unseal_tick")
         ticks_until = (
             max(0, int(next_unseal) - tick) if next_unseal is not None else None
@@ -1239,6 +1406,8 @@ def build_season_broadcast(
             "macro_weather": weather,
             "dossier": dossier,
             "leaderboard": leaderboard,
+            "leaderboard_scope": leaderboard_scope,
+            "leaderboard_omitted_reason": leaderboard_omitted_reason,
         }
     finally:
         if should_close:

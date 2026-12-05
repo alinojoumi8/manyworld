@@ -30,6 +30,7 @@ from world.narrative_director import (
     NarrativeDirector,
     _open_read_only,
     build_daily_dossier,
+    build_season_broadcast,
     render_dossier_html,
 )
 from world.replay_verify import verify_replay
@@ -323,6 +324,12 @@ def test_hosted_public_spectator_isolation_rate_limits_and_unsealing_privacy(tmp
 
             # 5. Authenticated tenant routes remain strictly isolated without session cookie.
             assert client.get(f"/api/v2/tenants/{TENANT_A}/runs").status_code == 401
+            assert (
+                client.get(
+                    f"/api/v2/tenants/{TENANT_A}/runs/{handle.public_run_id}/season/dossier.html"
+                ).status_code
+                == 401
+            )
             assert client.post(
                 f"/api/v2/tenants/{TENANT_A}/runs/{handle.public_run_id}/control",
                 json={"action": "step"},
@@ -333,8 +340,17 @@ def test_hosted_public_spectator_isolation_rate_limits_and_unsealing_privacy(tmp
             assert 429 in statuses
 
             # 7. Per-season external-agent onboarding quota (max_external_agents_per_season=2)
-            # including reactivation after revocation.
+            # including reactivation after revocation, plus signed-in HTML dossier download.
             login(client, tenant_id=TENANT_A)
+            auth_html = client.get(
+                f"/api/v2/tenants/{TENANT_A}/runs/{handle.public_run_id}/season/dossier.html?tick=2"
+            )
+            assert auth_html.status_code == 200
+            assert "text/html" in auth_html.headers["content-type"]
+            assert "no-store" in auth_html.headers["cache-control"]
+            assert "Manyworld · AgentsCity Daily Unsealing Dossier" in auth_html.text
+            for body in sealed_bodies:
+                assert body not in auth_html.text
             headers = csrf_headers(client)
             conn_ids: list[str] = []
             for idx in range(2):
@@ -471,6 +487,31 @@ def test_closed_14_day_rehearsal_season_with_five_external_agents_and_archive_ex
             assert d_html.status_code == 200
             assert "Manyworld · AgentsCity Daily Unsealing Dossier" in d_html.text
             assert local_client.get("/api/v2/season/broadcast?truth=true").status_code == 403
+
+            # Historical tick broadcast omits current-only mutable leaderboard positions & compute mix.
+            hist_resp = local_client.get("/api/v2/season/broadcast?tick=5")
+            assert hist_resp.status_code == 200
+            hist_broadcast = hist_resp.json()["data"]
+            assert hist_broadcast["season"]["tick"] == 5
+            assert hist_broadcast["season"]["committed_tick"] == 14
+            assert hist_broadcast["leaderboard"] == []
+            assert hist_broadcast["leaderboard_scope"] == "current_only_omitted"
+            assert hist_broadcast["macro_weather"]["compute_tiers"] is None
+
+            # Future tick parameter is rejected with 409 (cannot force early unsealing).
+            future_resp = local_client.get("/api/v2/season/broadcast?tick=999")
+            assert future_resp.status_code == 409
+            # Direct library call with future tick clamps strictly to committed tick.
+            clamped = build_season_broadcast(handle.world.store, as_of_tick=999)
+            assert clamped["season"]["tick"] == 14
+
+            # CTE write attempts are rejected even via WITH prefix.
+            from world.narrative_director import _assert_read_only_sql
+
+            with pytest.raises(PermissionError):
+                _assert_read_only_sql("WITH x AS (SELECT 1) UPDATE run_meta SET tick=99")
+            with pytest.raises(PermissionError):
+                _assert_read_only_sql("SELECT 1; DELETE FROM run_meta")
 
         # Export refuses in-progress partial tick (`active_tick IS NOT NULL`).
         from hosted.supervisor import HostedRunError

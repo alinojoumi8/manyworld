@@ -11,7 +11,27 @@ export function normalizeSeasonBroadcast(raw) {
     macro_weather: data.macro_weather || {},
     dossier: data.dossier || { stories: [], authority_labels: [] },
     leaderboard: Array.isArray(data.leaderboard) ? data.leaderboard : [],
+    leaderboard_scope: data.leaderboard_scope || "current_full_balance_sheet",
+    leaderboard_omitted_reason: data.leaderboard_omitted_reason || null,
   };
+}
+
+/**
+ * @param {{
+ *   publicSpectator?: { dossierHtmlPath?: string | null } | null;
+ *   routing?: { hosted?: boolean; tenantId?: string | null; runId?: string | null } | null;
+ *   tick?: string | number | null;
+ * }} [options]
+ */
+export function buildDossierHtmlHref({ publicSpectator = null, routing = null, tick = "latest" } = {}) {
+  const encodedTick = encodeURIComponent(String(tick ?? "latest"));
+  if (publicSpectator?.dossierHtmlPath) {
+    return `${publicSpectator.dossierHtmlPath}?tick=${encodedTick}`;
+  }
+  if (routing?.hosted && routing.tenantId && routing.runId) {
+    return `/api/v2/tenants/${encodeURIComponent(String(routing.tenantId))}/runs/${encodeURIComponent(String(routing.runId))}/season/dossier.html?tick=${encodedTick}`;
+  }
+  return `/api/v2/season/dossier?format=html&tick=${encodedTick}`;
 }
 
 export function formatCents(cents, { signed = false } = {}) {
@@ -124,10 +144,11 @@ export function summarizeMacroWeather(weather) {
   const stressedBanks = banks.filter((b) =>
     ["strained", "critical", "failed"].includes(String(b?.stress_level || "").toLowerCase()),
   );
-  const tiers = weather?.compute_tiers || {};
-  const local = Number(tiers.local || 0);
-  const flash = Number(tiers.flash || 0);
-  const premium = Number(tiers.premium || 0);
+  const tiers = weather?.compute_tiers;
+  const hasTiers = tiers !== null && tiers !== undefined && typeof tiers === "object";
+  const local = hasTiers ? Number(tiers.local || 0) : 0;
+  const flash = hasTiers ? Number(tiers.flash || 0) : 0;
+  const premium = hasTiers ? Number(tiers.premium || 0) : 0;
   const totalTiers = local + flash + premium;
   return {
     bankCount: banks.length,
@@ -136,6 +157,7 @@ export function summarizeMacroWeather(weather) {
       stressedBanks.length > 0
         ? `${stressedBanks.length} bank${stressedBanks.length === 1 ? "" : "s"} under solvency stress`
         : "Banking system within reserve bounds",
+    computeMixAvailable: hasTiers,
     computeMix: {
       local,
       flash,

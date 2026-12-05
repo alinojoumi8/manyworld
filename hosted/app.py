@@ -1864,6 +1864,83 @@ def create_hosted_app(
             content=sanitize_public_payload(data),
         )
 
+    @app.api_route(
+        "/api/v2/tenants/{tenant_id}/runs/{run_id}/season/dossier.html",
+        methods=["GET", "HEAD"],
+    )
+    async def tenant_season_dossier_html(
+        tenant_id: UUID,
+        run_id: UUID,
+        request: Request,
+    ) -> Response:
+        await authorize(request, tenant_id)
+        query_items = [
+            (k, v)
+            for k, v in request.query_params.multi_items()
+            if k.lower() != "format"
+        ]
+        if (
+            len(request.url.query.encode("utf-8")) > MAX_PROXY_QUERY_BYTES
+            or len(query_items) > MAX_PROXY_QUERY_FIELDS
+        ):
+            raise _generic_error(413, "query_too_large")
+        handle = await run_handle(tenant_id, run_id)
+        worker = getattr(handle, "worker", None)
+        run_app = getattr(handle, "app", None)
+        if worker is None and run_app is None:
+            raise _generic_error(503, "service_unavailable")
+        slots: asyncio.Semaphore = app.state.world_proxy_slots
+        try:
+            try:
+                await asyncio.wait_for(slots.acquire(), timeout=0.05)
+            except asyncio.TimeoutError:
+                raise _generic_error(429, "world_read_capacity") from None
+            try:
+                if worker is not None:
+                    upstream_status, upstream_body, _ = await worker.request_bounded(
+                        "GET",
+                        "/api/v2/season/dossier",
+                        params=query_items,
+                        headers={"accept": "application/json"},
+                        timeout=10.0,
+                        max_bytes=MAX_PROXY_RESPONSE_BYTES,
+                    )
+                else:
+                    transport = httpx.ASGITransport(app=_bounded_world_response(run_app))
+                    async with httpx.AsyncClient(
+                        transport=transport,
+                        base_url="http://run.internal",
+                        timeout=httpx.Timeout(10.0),
+                    ) as client:
+                        upstream = await client.request(
+                            "GET",
+                            "/api/v2/season/dossier",
+                            params=query_items,
+                            headers={"accept": "application/json"},
+                        )
+                    upstream_status = upstream.status_code
+                    upstream_body = upstream.content
+            finally:
+                slots.release()
+            try:
+                data = sanitize_public_payload(json.loads(upstream_body.decode("utf-8")))
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                raise _generic_error(502, "invalid_upstream_response") from None
+        except (_ProxyResponseLimitExceeded, WorkerResponseTooLarge):
+            raise _generic_error(502, "upstream_response_too_large") from None
+        except HTTPException:
+            raise
+        except Exception:
+            raise _generic_error(502, "upstream_unavailable") from None
+        if upstream_status != 200 or not isinstance(data, dict):
+            raise _generic_error(502, "upstream_unavailable")
+        dossier_data = data.get("data") if isinstance(data.get("data"), dict) else data
+        html_doc = render_dossier_html(dossier_data)
+        private_headers = {"Cache-Control": "private, no-store"}
+        if request.method == "HEAD":
+            return Response(status_code=200, media_type="text/html", headers=private_headers)
+        return HTMLResponse(content=html_doc, headers=private_headers)
+
     if spectator_enabled:
         assert spectator_tenant_id is not None and spectator_run_id is not None
         _spec_tid = spectator_tenant_id
