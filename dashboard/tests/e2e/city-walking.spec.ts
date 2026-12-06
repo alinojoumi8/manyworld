@@ -3,6 +3,11 @@ import { installCityFixture } from './fixtures/city';
 
 test.use({launchOptions:{args:['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader']}});
 const probe=(page:Page)=>page.evaluate(()=>(window as any).__city3dProbe?.());
+async function pauseAndSettle(page:Page){
+  await page.getByRole('button',{name:'Pause recorded day',exact:true}).click();
+  await expect.poll(async()=>(await probe(page)).playing).toBe(false);
+  await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+}
 async function open(page:Page,width=1440,agents=24,places=12){
   await page.setViewportSize({width,height:1000});
   await installCityFixture(page,{agents,places,recordedDay:true});
@@ -18,8 +23,7 @@ test('walking, gait, pause, restart and speed are presentation-only',async({page
   await page.getByRole('button',{name:'Play recorded day',exact:true}).focus();
   await page.keyboard.press('Enter');
   await expect.poll(async()=>(await probe(page)).elapsed).toBeGreaterThan(1500);
-  await page.getByRole('button',{name:'Pause recorded day',exact:true}).click();
-  await expect.poll(async()=>(await probe(page)).playing).toBe(false);
+  await pauseAndSettle(page);
   const moved=await probe(page),person=moved.citizens.find((c:any)=>c.id===1),start=initial.citizens.find((c:any)=>c.id===1);
   expect(person.position).not.toEqual(start.position);expect(person.legMatrix).not.toEqual(start.legMatrix);
   expect(moved.citizens.find((c:any)=>c.id===2).position).toEqual(initial.citizens.find((c:any)=>c.id===2).position);
@@ -92,7 +96,7 @@ test('a moving citizen remains selectable and camera follow tracks the rendered 
   await page.getByRole('button',{name:'Focus Citizen 1',exact:true}).click();
   await page.getByRole('button',{name:'Play recorded day',exact:true}).click();
   await expect.poll(async()=>(await probe(page)).elapsed).toBeGreaterThan(1500);
-  await page.getByRole('button',{name:'Pause recorded day',exact:true}).click();
+  await pauseAndSettle(page);
   const citizen=(await probe(page)).citizens.find((c:any)=>c.id===1);
   const box=await page.getByTestId('city-canvas').boundingBox();
   await page.mouse.click(box!.x+citizen.head.x,box!.y+citizen.head.y);
