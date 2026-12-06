@@ -100,3 +100,10 @@ def valuation_anchor(listing: dict) -> int:
         return int(listing.get("last_price") or listing.get("disclosed_cash_per_share_cents") or 0)
     return int(listing.get("last_price") or max(int(listing.get("book_value_per_share") or 0),
                                                  int(listing.get("goods_price") or 0)))
+
+
+def cancel_open_ipo_books(store, firm_id: int, tick: int) -> None:
+    """Retire unclosed IPO commitments when an issuer ceases to operate."""
+    store.execute("UPDATE ipo_bids SET status='cancelled' WHERE status='open' AND offering_id IN "
+                  "(SELECT id FROM ipo_offerings WHERE firm_id=? AND status='building')", (firm_id,))
+    store.execute("UPDATE ipo_offerings SET status='cancelled',closed_tick=? WHERE firm_id=? AND status='building'", (tick, firm_id))

@@ -10,6 +10,7 @@ from engine.ledger import SYS_EXTERNAL
 from research.firm_finance import firm_finance_receipt
 from research.production_network_experiment import _open
 from run_config import load_config
+from tests.test_semantics20_estate_cases import estate_case  # noqa: F401 (pytest fixture)
 
 
 @pytest.fixture
@@ -63,6 +64,8 @@ def test_public_disclosure_uses_prior_day_and_never_live_private_books(world):
     assert disclosure["ok"]
     assert disclosure["facts"]["operating_inflow_cents"] == 30_000
     assert _listing(w, 1) == first
+    s.set_meta(tick=1)
+    assert not executor.execute_action(1, owner, action)["ok"]  # Cannot rewrite a committed day.
     published = _listing(w, 2)
     assert published["disclosure"]["facts"]["revenue_cents"] == 30_000
     e.ledger.transfer(2, account, e.ledger.system_account(SYS_EXTERNAL), 500, kind="production_input")
@@ -182,6 +185,9 @@ def test_primary_ipo_cash_and_dilution_are_dated(world):
     assert all(row["firm_id"] != 2 for row in public_listings(s, 32))
     assert firm_finance_receipt(s, 2, 31)["shares_outstanding"] == before["shares_outstanding"]
     assert e.ledger.reconcile()[0]
+    s.update("ipo_offerings", offering, clearing_price_cents=121)
+    with pytest.raises(ValueError, match="IPO allocation reference"):
+        firm_finance_receipt(s, 2, 32)
 
 
 def test_disclosure_cash_flow_reconciles_to_publication_not_same_day_close(world):
@@ -453,6 +459,9 @@ def test_world_state_effective_version_and_currency_reads_share_hydrated_boundar
     cached.hydrate(2, semantics_version=26)
     all_listings = cached.listed_firms(2)
     assert all_listings == public_listings(w.store, 2)
+    legacy = WorldState(w.store, {"engine_semantics_version": 26})
+    legacy.hydrate(2, semantics_version=25)
+    assert "cash" in legacy.listed_firms(2)[0] and "disclosure" not in legacy.listed_firms(2)[0]
     # In a deliberately altered fixture, prove currency gets the same frozen
     # information set, not another query into the live backing table.
     w.store.update("firms", 1, bankrupt_tick=1, status="bankrupt")
@@ -484,3 +493,122 @@ def test_merger_payout_receipt_rejects_a_different_owner_at_close(world):
     s.update("events", event["id"], payload_json=json.dumps(payload))
     with pytest.raises(ValueError, match="do not match ownership at closing frontier"):
         firm_finance_receipt(s, 1, 2)
+
+
+def test_founder_keeps_household_action_when_only_disclosure_due(monkeypatch):
+    from agents import policies
+
+    household = {"type":"buy_goods", "firm_id":9, "qty":1}
+    disclosure = {"type":"publish_disclosure", "firm_id":1, "lookback_ticks":30}
+    monkeypatch.setattr(policies, "citizen_decision", lambda *a, **k: {
+        "actions":[household], "reasoning":"buying food", "belief_updates":[]})
+    context = {"my_firm":{"firm_id":1,"inventory":20,"price":288,"unit_cost":180,"cash":0,
+                          "employees":0,"is_private":False}, "firm_disclosure_action":disclosure}
+    result = policies.founder_decision(context)
+    assert result["actions"] == [household, disclosure]
+
+
+def test_merger_direct_close_rolls_back_cash_order_and_status_on_failure(world, monkeypatch):
+    w = world
+    e, s = w.economy, w.store
+    acquirer_owner = e.business_control.operator_at(2)
+    target_owner = e.business_control.operator_at(1)
+    proposed = e.startups.propose_merger(1, acquirer_owner, {"acquirer_firm_id":2,"target_firm_id":1,"price_cents":10001})
+    merger = proposed["merger_id"]
+    assert e.startups.approve_merger(1,target_owner,merger)["ok"]
+    s.update("mergers",merger,status="approved")
+    order = e.exchange.place_order(1,target_owner,1,"sell",1,100)
+    account = e.firms.get(2)["account_id"]
+    cash = e.ledger.balance(account)
+    real_execute = s.execute
+    def fail_cancel(sql, *args, **kwargs):
+        if sql.startswith("UPDATE orders SET status='cancelled'"):
+            raise RuntimeError("synthetic cancellation fault")
+        return real_execute(sql,*args,**kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(s,"execute",fail_cancel)
+        with pytest.raises(RuntimeError,match="cancellation fault"):
+            e.startups.close_merger(2,acquirer_owner,merger)
+    assert e.ledger.balance(account) == cash
+    assert e.firms.get(1)["status"] == "listed"
+    assert s.scalar("SELECT status FROM orders WHERE id=?", (order,)) == "open"
+    assert s.scalar("SELECT status FROM mergers WHERE id=?", (merger,)) == "approved"
+    assert not s.scalar("SELECT COUNT(*) FROM transactions WHERE kind='merger_close'")
+    assert e.startups.close_merger(2,acquirer_owner,merger)["ok"]
+    assert e.ledger.reconcile()[0]
+
+
+@pytest.mark.parametrize("close_kind", ["merger","bankruptcy"])
+def test_retired_private_issuer_releases_open_ipo_commitments(world, close_kind):
+    w = world
+    e, s = w.economy, w.store
+    issuer2, issuer3, acquirer = [e.business_control.operator_at(fid) for fid in (2,3,1)]
+    bidder = s.scalar("SELECT id FROM agents WHERE kind='citizen' AND age>=18 AND id NOT IN (?,?,?) ORDER BY id LIMIT 1",(issuer2,issuer3,acquirer))
+    cash = e.ledger.balance(e.ledger.agent_checking_id(bidder))
+    first = e.firms.open_ipo(30,issuer2,2,100,100)["offering_id"]
+    second = e.firms.open_ipo(30,issuer3,3,100,100)["offering_id"]
+    placed = e.firms.place_ipo_bid(31,bidder,first,1,cash-1)
+    assert placed["ok"]
+    assert not e.firms.place_ipo_bid(31,bidder,second,1,100)["ok"]
+    if close_kind == "merger":
+        merger = e.startups.propose_merger(31,acquirer,{"acquirer_firm_id":1,"target_firm_id":2,"price_cents":1000})["merger_id"]
+        assert e.startups.approve_merger(31,issuer2,merger)["ok"]
+        s.update("mergers",merger,status="approved")
+        assert e.startups.close_merger(32,acquirer,merger)["ok"]
+    else:
+        e.firms.bankrupt_firm(32,2)
+    assert s.scalar("SELECT status FROM ipo_offerings WHERE id=?", (first,)) == "cancelled"
+    assert s.scalar("SELECT status FROM ipo_bids WHERE id=?", (placed["bid_id"],)) == "cancelled"
+    assert e.firms.place_ipo_bid(32,bidder,second,1,100)["ok"]
+    assert not e.firms.place_ipo_bid(32,bidder,first,1,100)["ok"]
+    assert e.ledger.reconcile()[0]
+
+
+def test_loan_reconciliation_is_per_loan_not_only_aggregate(world):
+    w = world
+    owner, buyer, account = _actors(w)
+    e, s = w.economy, w.store
+    bank = s.scalar("SELECT bank_id FROM accounts WHERE id=?", (account,))
+    e.ledger.transfer(1,e.ledger.agent_checking_id(buyer),account,100000,kind="goods_purchase")
+    loan1 = e.bank.disburse_loan(2,bank,"firm",1,LoanTerms(10000,0,30),collateral={"cash":1000})
+    loan2 = e.bank.disburse_loan(2,bank,"firm",1,LoanTerms(20000,0,30),collateral={"cash":2000})
+    assert loan1 and loan2
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s,1,2)["active_principal_cents"] == 30000
+    s.update("loans",loan1,outstanding_cents=15000)
+    s.update("loans",loan2,outstanding_cents=15000)
+    with pytest.raises(ValueError,match="by loan ID"):
+        firm_finance_receipt(s,1,2)
+
+
+def test_estate_sale_receipt_uses_actual_bid_and_cash_legs(estate_case):
+    from research.firm_finance import _movement_updates
+    from tests.test_semantics20_unlisted_sales import sale_case, bid, accept
+
+    c = sale_case(estate_case)
+    placed = bid(c)
+    assert placed["ok"]
+    assert accept(c, placed["bid_id"])["ok"]
+    movement = dict(c.store.query_one("SELECT * FROM share_movements WHERE movement_type='estate_unlisted_sale'"))
+    firm = c.e.firms.get(c.firm)
+    assert _movement_updates(c.store,movement,firm) == [(("agent",c.owner),-10),(("agent",c.buyer),10)]
+    with pytest.raises(ValueError,match="reference or consideration"):
+        _movement_updates(c.store,{**movement,"amount_cents":movement["amount_cents"]+1},firm)
+
+
+def test_negative_prior_day_ownership_cannot_be_hidden_by_later_transfer(world):
+    w = world
+    e,s = w.economy,w.store
+    owner, buyer, _ = _actors(w)
+    outsider = s.scalar("SELECT id FROM agents WHERE kind='citizen' AND id NOT IN (SELECT holder_id FROM shares WHERE firm_id=1 AND holder_type='agent') ORDER BY id LIMIT 1")
+    # Disposable contradictory fixture: a missing issuance makes the earlier
+    # sale appear funded in mutable holdings, then a later succession covers it.
+    e.exchange._adjust_shares(1,"agent",outsider,1)
+    e.exchange.place_order(1,outsider,1,"sell",1,100)
+    e.exchange.place_order(1,buyer,1,"buy",1,100)
+    assert e.exchange.match_firm(1,1)
+    e.business_control.distribute_shares(2,owner,[(outsider,1)],firm_id=1)
+    e.exchange._adjust_shares(1,"agent",outsider,-1)
+    s.set_meta(tick=2)
+    with pytest.raises(ValueError,match="negative ownership at tick 1"):
+        firm_finance_receipt(s,1,2)

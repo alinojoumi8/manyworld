@@ -15,6 +15,7 @@ from typing import Optional
 from .ledger import Ledger, Leg, SYS_COMMODITY, SYS_GOV
 from .store import Store, load_json
 from .semantics import FIRM_FINANCE_SEMANTICS_VERSION
+from .firm_finance import cancel_open_ipo_books
 
 DEFAULT_PRODUCT = {
     "product": "goods",
@@ -601,6 +602,8 @@ class Firms:
         self.store.execute(
             "UPDATE orders SET status='cancelled' WHERE firm_id=? AND status IN ('open','partial')",
             (firm_id,))
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+            cancel_open_ipo_books(self.store, firm_id, tick)
         self.store.update("firms", firm_id, status="bankrupt", bankrupt_tick=tick,
                           shares_outstanding=0)
         self._invalidate_firm_cache(firm_id)

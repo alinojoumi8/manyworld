@@ -47,6 +47,16 @@ def _script(world, baseline, publication_tick):
 
     for purpose in ("decision", "citizen", "founder"):
         world.gateway.scripted.register(purpose, decide)
+    # Freeze non-observer economic seats. In particular the default lawyer
+    # policy can otherwise independently enter the stock book and take the
+    # declared investor's fill. Editorial/conversation/memory policies are
+    # unchanged in both arms but cannot submit economic orders.
+    for purpose in ("credit_officer", "central_banker", "vc_partner", "lawyer",
+                    "exchange", "gov_official", "legislator_house", "legislator_senate",
+                    "regulator", "competition_regulator", "labor_regulator", "executive",
+                    "lobbyist", "permit_clerk", "judge"):
+        world.gateway.scripted.register(purpose, lambda _ctx: {
+            "reasoning":"Declared inactive economic seat", "actions":[{"type":"do_nothing"}]})
 
 
 def run(output: Path) -> dict:
@@ -67,16 +77,36 @@ def run(output: Path) -> dict:
             if not world.economy.ledger.reconcile()[0]:
                 raise RuntimeError("cash ledger did not reconcile")
             snapshots = [firm_finance_receipt(store, 1, tick) for tick in range(DAYS + 1)]
-            actual = store.query("SELECT tick,qty,price_cents FROM trades WHERE firm_id=1 ORDER BY tick,id")
-            if len(actual) != 1 or actual[0]["tick"] != publication_tick + 1 or actual[0]["qty"] != 2:
-                raise RuntimeError(f"expected one prior-disclosure-driven fill: {list(map(dict,actual))}")
+            world.economy.production_network.check_invariants()
+            supplier = store.query("SELECT id,tick,actor_id,buyer_firm_id,supplier_firm_id,quantity,unit_price_cents,status,transaction_id "
+                                   "FROM supplier_orders WHERE request_key='sale-2' ORDER BY id")
+            if len(supplier) != 1:
+                raise RuntimeError("declared supplier purchase missing or duplicated")
+            sale = dict(supplier[0])
+            if (sale["tick"], sale["actor_id"],sale["buyer_firm_id"],sale["supplier_firm_id"],sale["quantity"],sale["unit_price_cents"],sale["status"]) != (
+                    2, baseline["owners"][2], 3, 1, 20, 4000, "fulfilled") or sale["transaction_id"] is None:
+                raise RuntimeError(f"declared supplier purchase did not settle: {sale}")
+            actual = store.query("SELECT tick,qty,price_cents,buyer_id,seller_id,buy_order_id,sell_order_id FROM trades WHERE firm_id=1 ORDER BY tick,id")
+            anchor = valuation_anchor(snapshots[publication_tick]["public_listing"])
+            if len(actual) != 1:
+                raise RuntimeError("expected exactly one prior-disclosure-driven fill")
+            trade = actual[0]
+            if (trade["tick"],trade["qty"],trade["price_cents"],trade["buyer_id"],trade["seller_id"]) != (
+                    publication_tick + 1, 2, anchor, baseline["consumer"], baseline["owners"][0]):
+                raise RuntimeError(f"fill not attributable to declared observer orders: {dict(trade)}")
+            if store.scalar("SELECT COUNT(*) FROM orders WHERE firm_id=1") != 2:
+                raise RuntimeError("unexpected non-observer stock order")
+            for order_id, actor, side in ((trade["buy_order_id"],baseline["consumer"],"buy"),(trade["sell_order_id"],baseline["owners"][0],"sell")):
+                order = store.query_one("SELECT firm_id,agent_id,tick,side,qty,limit_price_cents,status FROM orders WHERE id=?", (order_id,))
+                if order is None or tuple(order) != (1, actor, publication_tick+1, side, 2, anchor, "filled"):
+                    raise RuntimeError("disclosure-driven accepted order does not match the recorded fill")
             if any(snapshot["public_listing"]["disclosure"] for snapshot in snapshots[:publication_tick]):
                 raise RuntimeError("future disclosure leaked")
             paid = store.scalar("SELECT COALESCE(SUM(cost_usd),0.0) FROM llm_calls", default=0)
             if paid:
                 raise RuntimeError("provider-free contract breached")
             report = {"baseline":baseline, "publication_tick":publication_tick, "trades":list(map(dict,actual)),
-                      "snapshots":snapshots, "canonical_hashes":canonical_hashes(store), "provider_cost_usd":paid}
+                      "snapshots":snapshots, "supplier_purchase":sale, "canonical_hashes":canonical_hashes(store), "provider_cost_usd":paid}
             prng_state = tuple(store.get_meta()[key] for key in ("prng_state", "lifecycle_prng_state"))
         finally:
             world.close()
@@ -105,6 +135,7 @@ def run(output: Path) -> dict:
         raise RuntimeError("paired declaration differs")
     result = {"claim":"publication timing changes when a declared observer may place an order",
               "seed":config["seed"], "days":DAYS, "arms":arms,
+              "background_policy":"non-observer economic seats decline all actions; identical editorial and conversation policies",
               "limitations":["One deterministic synthetic fixture; not causal empirical evidence.",
                              "Declared cash per share is a heuristic, not an intrinsic value.",
                              "Daily matching only; no intraday, HFT, or total-return claims."]}

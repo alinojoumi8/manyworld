@@ -155,7 +155,7 @@ class WorldState:
         cohort_ids: Optional[Iterable[int]] = None,
         business_control_table: str = "firms",
         business_control_column: str = "founder_agent_id",
-        semantics_version: int = 2,
+        semantics_version: int | None = None,
         include_memories: bool = True,
     ) -> None:
         """Bulk-load the tick's shared and per-agent state in one SQL pass."""
@@ -163,6 +163,9 @@ class WorldState:
             self.invalidate()
             return
         tick = int(tick)
+        if semantics_version is None:
+            configured = int(self.config.get("engine_semantics_version") or 2)
+            semantics_version = configured if configured >= FIRM_FINANCE_SEMANTICS_VERSION else 2
         self.invalidate()
         self.tick = tick
         self.version += 1
@@ -172,8 +175,7 @@ class WorldState:
         narrow_cohort = cohort_list is not None and 0 < len(cohort_list) <= 400
         self.cohort_agent_ids = set(cohort_list) if narrow_cohort else None
         with s.transaction_lock():
-            self._public_firm_finance = (semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION
-                    or int(self.config.get("engine_semantics_version") or 2) >= FIRM_FINANCE_SEMANTICS_VERSION)
+            self._public_firm_finance = semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION
             if self._public_firm_finance:
                 self._public_listings_snapshot = public_listings(s, tick)
             # 1. Latest metric per name (SQLite bare-column MAX() avoids sorting all rows)

@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from typing import Any
 
-from .firm_finance import firm_cash_flow
+from .firm_finance import firm_cash_flow, cancel_open_ipo_books
 from .semantics import FIRM_FINANCE_SEMANTICS_VERSION
 from .ledger import Leg, Ledger
 from .legal import LegalInstitution
@@ -268,7 +269,7 @@ class StartupLifecycle:
             if firm["status"] not in {"private", "listed"}:
                 return {"ok": False, "reason": "firm is no longer operating"}
             active = self.store.active_tick
-            if tick != (active if active is not None else self.store.tick):
+            if active is None or tick != active:
                 return {"ok": False, "reason": "disclosure requires the current execution tick"}
         start = max(0, tick - max(1, lookback_ticks) + 1)
         sales = self.store.query(
@@ -481,19 +482,22 @@ class StartupLifecycle:
             legs.append(Leg(target_account, price, "target consideration"))
         frontiers = ({table: int(self.store.scalar(f"SELECT COALESCE(MAX(id),0) FROM {table}"))
                       for table in ("share_movements", "funding_rounds", "trades", "events")} if modern else {})
-        txn_id = self.ledger.post(tick, "merger_close", legs, memo=f"merger {merger_id}")
-        self.store.update("firms", target_id, status="acquired", bankrupt_tick=None)
-        if modern:
-            self.store.execute("UPDATE orders SET status='cancelled' WHERE firm_id=? AND status IN ('open','partial')", (target_id,))
-        self.store.execute("UPDATE ip_assets SET firm_id=? WHERE firm_id=?", (acquirer_id, target_id))
-        self.store.update("mergers", merger_id, status="closed", closed_tick=tick)
-        self.store.log_event(tick, "merger_closed", {"merger_id": merger_id,
-            "acquirer_firm_id": acquirer_id, "target_firm_id": target_id,
-            "price_cents": price, "transaction_id": txn_id,
-            **({"settlement_payouts": payouts, "closing_shares": total_shares,
-                "ownership_frontiers": frontiers} if modern else {})}, phase="EXECUTION",
-            subject_type="merger", subject_id=merger_id, importance=4.5)
-        return {"ok": True, "merger_id": merger_id, "transaction_id": txn_id, "status": "closed"}
+        with self.store.savepoint("firm_merger_close") if modern else nullcontext():
+            txn_id = self.ledger.post(tick, "merger_close", legs, memo=f"merger {merger_id}")
+            self.store.update("firms", target_id, status="acquired", bankrupt_tick=None)
+            if modern:
+                self.store.execute("UPDATE orders SET status='cancelled' WHERE firm_id=? AND status IN ('open','partial')", (target_id,))
+                cancel_open_ipo_books(self.store, target_id, tick)
+            self.store.execute("UPDATE ip_assets SET firm_id=? WHERE firm_id=?", (acquirer_id, target_id))
+            self.store.update("mergers", merger_id, status="closed", closed_tick=tick)
+            self.store.log_event(tick, "merger_closed", {"merger_id": merger_id,
+                "acquirer_firm_id": acquirer_id, "target_firm_id": target_id,
+                "price_cents": price, "transaction_id": txn_id,
+                **({"settlement_payouts": payouts, "closing_shares": total_shares,
+                    "ownership_frontiers": frontiers} if modern else {})}, phase="EXECUTION",
+                subject_type="merger", subject_id=merger_id, importance=4.5)
+            return {"ok": True, "merger_id": merger_id, "transaction_id": txn_id, "status": "closed"}
+
 
     def _holder_account(self, holder) -> int | None:
         if holder["holder_type"] == "agent":

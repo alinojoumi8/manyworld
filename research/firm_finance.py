@@ -57,8 +57,24 @@ def _movement_updates(store, r, firm):
         raise ValueError("invalid genesis distribution reference")
     if kind == "estate_inheritance" and ((r["reference_type"], r["reference_id"]) != ("deceased_agent", source[1]) or not store.scalar("SELECT 1 FROM estate_share_transfers WHERE movement_id=? AND qty=?", (r["id"], qty))):
         raise ValueError("invalid estate inheritance reference")
-    if kind == "estate_unlisted_sale" and (target[0] != "agent" or r["reference_type"] != "estate_unlisted_bid" or r["amount_cents"] <= 0 or not store.scalar("SELECT 1 FROM estate_unlisted_sales WHERE movement_id=? AND bid_id=? AND transaction_id=? AND qty=?", (r["id"], r["reference_id"], r["transaction_id"], qty))):
-        raise ValueError("invalid estate sale reference")
+    if kind == "estate_unlisted_sale":
+        sale = store.query_one(
+            "SELECT s.account_id,s.transaction_id,s.qty,s.tick,s.bid_id,b.buyer_agent_id,b.buyer_account_id,"
+            "b.amount_cents,l.firm_id,c.deceased_agent_id FROM estate_unlisted_sales s "
+            "JOIN estate_unlisted_bids b ON b.id=s.bid_id JOIN estate_security_lots l ON l.id=s.lot_id "
+            "JOIN estate_cases c ON c.id=l.estate_id WHERE s.movement_id=?", (r["id"],))
+        if (target[0] != "agent" or r["reference_type"] != "estate_unlisted_bid" or r["amount_cents"] <= 0
+                or sale is None or (sale["bid_id"], sale["tick"],sale["firm_id"],sale["transaction_id"],sale["qty"],
+                    sale["amount_cents"],sale["buyer_agent_id"],sale["deceased_agent_id"])
+                    != (r["reference_id"],r["tick"],firm["id"],r["transaction_id"],qty,r["amount_cents"],target[1],source[1])):
+            raise ValueError("invalid estate sale reference or consideration")
+        if (not _owner_matches(store, sale["buyer_account_id"], "agent", target[1])
+                or not _owner_matches(store, sale["account_id"], "agent", source[1])):
+            raise ValueError("estate sale settlement account ownership mismatch")
+        legs = _assert_firm_leg(store, r["transaction_id"], firm["account_id"], r["tick"], "estate_unlisted_sale", 0)
+        if Counter((leg["account_id"], leg["delta_cents"]) for leg in legs) != Counter([
+                (sale["buyer_account_id"], -r["amount_cents"]), (sale["account_id"], r["amount_cents"])]):
+            raise ValueError("estate sale cash consideration mismatch")
     if kind != "estate_unlisted_sale" and (r["transaction_id"] is not None or r["amount_cents"] != 0):
         raise ValueError("noncash share transfer has cash consideration")
     return [(source, -qty), (target, qty)]
@@ -82,6 +98,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         raise ValueError("firm does not exist at requested tick")
     account = firm["account_id"]
     positions = defaultdict(int)
+    daily_deltas = defaultdict(Counter)
     closing_positions = defaultdict(int)
     merger = store.query_one("SELECT id,closed_tick,price_cents,acquirer_firm_id FROM mergers WHERE target_firm_id=? AND closed_tick<=? ORDER BY closed_tick,id LIMIT 1", (firm_id, tick))
     merger_payload = None
@@ -102,6 +119,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     def accumulate(table, row, updates):
         for key, delta in updates:
             positions[key] += delta
+            daily_deltas[row["tick"]][key] += delta
             if merger and row["tick"] <= merger["closed_tick"] and row["id"] <= frontiers[table]:
                 closing_positions[key] += delta
 
@@ -130,7 +148,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             if r["price_cents"] * qty != r["amount_cents"]:
                 raise ValueError("IPO quantity and consideration mismatch")
             claim_primary(r["transaction_id"], r["tick"], "ipo_subscription", r["amount_cents"], r["to_holder_id"])
-            if not store.scalar("SELECT 1 FROM ipo_bids b JOIN ipo_offerings i ON i.id=b.offering_id WHERE b.id=? AND i.firm_id=? AND b.bidder_agent_id=? AND b.qty_allocated=? AND i.closed_tick=?", (r["reference_id"], firm_id, r["to_holder_id"], qty, r["tick"])):
+            if not store.scalar("SELECT 1 FROM ipo_bids b JOIN ipo_offerings i ON i.id=b.offering_id WHERE b.id=? AND i.firm_id=? AND b.bidder_agent_id=? AND b.qty_allocated=? AND i.closed_tick=? AND i.clearing_price_cents=?", (r["reference_id"], firm_id, r["to_holder_id"], qty, r["tick"], r["price_cents"])):
                 raise ValueError("IPO allocation reference mismatch")
             ipo_shares += qty
             ipo_cash += r["amount_cents"]
@@ -199,8 +217,11 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     ipo = store.query_one("SELECT id,closed_tick,shares_sold,proceeds_cents FROM ipo_offerings WHERE firm_id=? AND closed_tick<=? AND shares_sold>0", (firm_id, tick))
     if (ipo_shares, ipo_cash) != ((ipo["shares_sold"], ipo["proceeds_cents"]) if ipo else (0, 0)):
         raise ValueError("IPO book does not reconcile to issued shares and proceeds")
-    if any(qty < 0 for qty in positions.values()):
-        raise ValueError("share journal reconstructed negative ownership")
+    daily_positions = Counter()
+    for day in sorted(daily_deltas):
+        daily_positions.update(daily_deltas[day])
+        if any(qty < 0 for qty in daily_positions.values()):
+            raise ValueError(f"share journal reconstructed negative ownership at tick {day}")
     if merger:
         payload = merger_payload
         payouts = payload.get("settlement_payouts")
@@ -299,7 +320,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     if origin_receipts != set(principal):
         raise ValueError("missing loan origination receipt")
     loss_transactions = set()
-    closed_loans = set()
+    closed_loans = {}
     for r in store.query("SELECT tick,kind,payload_json FROM events WHERE kind IN ('bank_loan_payment','loan_default') AND tick<=? ORDER BY tick,id", (tick,)):
         p = load_json(r["payload_json"], {})
         loan_id = p.get("loan_id")
@@ -322,7 +343,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             if principal[loan_id] != p["remaining_principal_cents"] or principal[loan_id] < 0:
                 raise ValueError("loan principal after payment does not reconcile")
             if not principal[loan_id]:
-                closed_loans.add(loan_id)
+                closed_loans[loan_id] = "paid"
         else:
             recovered, charged = p["recovered_cents"], p["charged_off_cents"]
             absorbed, unabsorbed = p["ledger_charged_off_cents"], p["unabsorbed_loss_cents"]
@@ -345,7 +366,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             elif p["chargeoff_transaction_id"] is not None:
                 raise ValueError("zero absorbed loss must not claim a cash transaction")
             principal[loan_id] = 0
-            closed_loans.add(loan_id)
+            closed_loans[loan_id] = "default"
     actual_credit = {r["txn_id"] for r in store.query("SELECT DISTINCT l.txn_id,t.kind FROM ledger_entries l JOIN transactions t ON t.id=l.txn_id WHERE l.account_id=? AND l.tick<=?", (account, tick)) if r["kind"] in DEBT_KINDS}
     if actual_credit != loan_transactions:
         raise ValueError("credit cash has no matching loan receipt")
@@ -356,9 +377,11 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             raise ValueError("committed ownership does not reconcile")
         if cash_flow["closing_cash_cents"] != store.scalar("SELECT balance_cents FROM accounts WHERE id=?", (account,)):
             raise ValueError("committed issuer cash does not reconcile")
-        actual = store.scalar("SELECT COALESCE(SUM(outstanding_cents),0) FROM loans WHERE borrower_type='firm' AND borrower_id=? AND status='active'", (firm_id,))
-        if sum(principal.values()) != actual:
-            raise ValueError("committed active credit principal does not reconcile")
+        actual = {r["id"]: (r["outstanding_cents"], r["status"]) for r in store.query(
+            "SELECT id,outstanding_cents,status FROM loans WHERE borrower_type='firm' AND borrower_id=?", (firm_id,))}
+        expected = {loan_id: (amount, closed_loans.get(loan_id, "active")) for loan_id, amount in principal.items()}
+        if actual != expected:
+            raise ValueError("committed credit principal or status does not reconcile by loan ID")
     if any(qty < 0 for qty in principal.values()):
         raise ValueError("negative principal")
     return {"firm_id": firm_id, "as_of_tick": tick, "status": status, "currency_code": firm["currency_code"],

@@ -1479,13 +1479,17 @@ def founder_decision(context: dict, *, consumption_probe: dict | None = None) ->
             actions.append(dict(opportunities[0]["action"]))
             reasons.append("shipping against a funded cross-border contract")
 
-    if context.get("firm_disclosure_action"):
-        actions.append(dict(context["firm_disclosure_action"]))
-        reasons.append("publishing recorded firm financials")
-
+    disclosure = context.get("firm_disclosure_action")
     if not actions:
-        # Founder still consumes as a household.
-        return citizen_decision(context, consumption_probe=consumption_probe)
+        # Founder still consumes as a household, including on disclosure days.
+        decision = citizen_decision(context, consumption_probe=consumption_probe)
+        if disclosure:
+            decision["actions"] = [a for a in decision["actions"] if a["type"] != "do_nothing"] + [dict(disclosure)]
+            decision["reasoning"] += "; publishing recorded firm financials"
+        return decision
+    if disclosure:
+        actions.append(dict(disclosure))
+        reasons.append("publishing recorded firm financials")
     return _env(None, actions, [], "; ".join(reasons))
 
 

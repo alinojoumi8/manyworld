@@ -13,9 +13,10 @@ behavior. There is no new schema or change to the hash-contract-v14 table set.
   zero or a synthetic first price. Same-day publication, trades and listing
   changes become visible in the following morning information set.
 - The controller may use the existing `publish_disclosure` action to publish
-  measured facts only at the current execution boundary (not a future date).
+  measured facts only during the active execution day (not a committed or future day).
   The normal scripted founder reviews publication when there
-  is no previous disclosure or it is at least 30 days old; typed and participant
+  is no previous disclosure or it is at least 30 days old, without replacing an
+  otherwise needed household decision; typed and participant
   paths offer the same authorized choice. There is no automatic omniscient
   release. Published cash-per-share is explicitly a stale-able cash heuristic,
   **not** book equity, a guaranteed redemption value, or a fair-value estimate.
@@ -51,9 +52,9 @@ without writing it using `python -m research.firm_finance --database PATH --firm
 Keep its holder-level records in private evidence storage.
 
 IPO allocation reconciles issued quantity times clearing price to the issuer's
-ledger proceeds. Bankruptcy extinguishes shares and cancels open orders;
+ledger proceeds. Bankruptcy extinguishes shares and cancels open orders and unclosed IPO commitments;
 historical snapshots still include the earlier security. The existing cash
-merger closes the target listing, cancels resting orders, verifies the target
+merger closes the target listing, cancels resting orders and open IPO commitments, verifies the target
 cap table and records exact holder-level consideration/rounding and ownership
 journal frontiers with the balanced cash transaction. The private receipt
 reconstructs the payout owners at closing, even when a later same-day
@@ -78,8 +79,11 @@ python -m research.firm_finance_experiment --output /path/to/new-evidence-dir
 
 The fixed initial declaration, issuer and investor, supplier order, decision
 rule and daily schedule are identical; only the authorized issuer publication
-day changes (2 vs 4). Observers submit the same two-share order rule **only**
-when the completed-day disclosure is visible. Check actual market fill timing,
+day changes (2 vs 4). Non-observer economic seats explicitly decline actions
+in both arms. Verify the actual 20-unit, 4,000-cent supplier purchase and its
+settlement transaction; only the declared observing investor and issuer
+controller place orders. Observers submit the same two-share order rule **only**
+when the completed-day disclosure is visible. Check actual market fill timing and linked accepted order participants/limits,
 committed issuer cash, financing and share records, exact source/replay
 comparison, PRNG state and zero paid provider cost. The experiment is a local
 wiring/known-answer rehearsal, not statistical evidence that disclosure has a
