@@ -51,6 +51,11 @@ automatic renewal, debt, or charge to other members:
 {"type":"rent_construction_home","project_id":1,"quoted_rent_cents":300,"dedupe_key":"rent-0001"}
 ```
 
+In Participant Mode, a living sole original owner specifying a private home
+can leave the daily-rent field blank for owner occupancy, or enter a positive
+whole-cent rental quote. The prepared material terms and project identity remain
+fixed to the catalog offer.
+
 Only one booking per project, household and payer each day can settle. The
 recorded sole original owner receives the rent via balanced ledger transfer.
 Owner households cannot rent their own offered home. If title becomes shared

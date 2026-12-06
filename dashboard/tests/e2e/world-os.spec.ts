@@ -2016,3 +2016,35 @@ test("socket closure is visibly reconnecting before the next hello", async ({ pa
   ))).toBeGreaterThan(initialConnections);
   await expect(freshness).toContainText("Live");
 });
+
+test("participant owner may leave rent blank or enter a whole-cent rental offer", async ({ page }, testInfo) => {
+  await page.goto("/runs/run-demo/overview");
+  await page.evaluate(async () => {
+    const { mountParticipantHarness } = await import("/tests/e2e/fixtures/participantHarness.jsx");
+    const container = document.createElement("div");
+    container.id = "participant-rental-test-root";
+    document.body.append(container);
+    (window as any).__rentalHarness = mountParticipantHarness(container, {
+      enabled: true, active: true, running: false, completed_tick: 1, next_tick: 2,
+      controlled_agent: { id: 18, name: "Home owner", occupation: "citizen", health: "healthy" },
+      action_catalog: [{ type: "specify_construction_materials", variant: "construction-material-1", label: "Specify construction material terms", enabled: true,
+        fields: [{ name: "project_id", kind: "hidden", default: 1 },
+          { name: "daily_rent_cents", kind: "number", label: "Daily rent (cents; blank for owner occupancy)", required: false, default: "", min: 1, max: 1000000000 }] }],
+    }, { acceptActions: true });
+  });
+  const harness = page.locator("#participant-rental-test-root");
+  const rent = harness.getByLabel("Daily rent (cents; blank for owner occupancy)");
+  const queue = harness.getByRole("button", { name: "Queue action for next day" });
+  await expect(rent).toBeVisible();
+  await expect(rent).toHaveValue("");
+  await queue.click();
+  await expect(queue).toBeEnabled();
+  await rent.fill("300");
+  await harness.screenshot({ path: testInfo.outputPath("rental-terms.png") });
+  await queue.click();
+  const payloads = await page.evaluate(() => (window as any).__rentalHarness.payloads);
+  expect(payloads.map(item => item.action)).toEqual([
+    { type: "specify_construction_materials", variant: "construction-material-1", project_id: 1 },
+    { type: "specify_construction_materials", variant: "construction-material-1", project_id: 1, daily_rent_cents: 300 },
+  ]);
+});

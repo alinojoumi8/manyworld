@@ -489,11 +489,21 @@ class ParticipantService:
                     isinstance(action, dict)
                     and action.get("type") in PARTICIPANT_TYPES
                 ):
-                    items.append(exact_action(
-                        action,
-                        "Advance an authorized construction project",
-                        f"construction-{index}",
-                    ))
+                    if action["type"] == "specify_construction_materials":
+                        descriptor = exact_action(action, "Specify construction material terms",
+                                                  f"construction-{action['dedupe_key']}")
+                        housing = self.ctx.e.housing
+                        project = self.ctx.e.construction._project(action["project_id"])
+                        if (project is not None and project["target_place_type"] == "private_home"
+                                and housing._landlord(project) == agent_id):
+                            descriptor["fields"].append({
+                                "name": "daily_rent_cents", "label": "Daily rent (cents; blank for owner occupancy)",
+                                "kind": "number", "required": False, "default": "", "min": 1, "max": 1_000_000_000,
+                            })
+                    else:
+                        descriptor = exact_action(action, "Advance an authorized construction project",
+                                                  f"construction-{index}")
+                    items.append(descriptor)
         for action in (ctx.get("housing_rental") or {}).get("eligible_actions", []):
             items.append(exact_action(action,
                 f"Book one rental day for {action['quoted_rent_cents']} cents",
@@ -913,9 +923,9 @@ class ParticipantService:
                 nested_allowed.setdefault(path[0], set()).add(path[1])
             kind = field.get("kind")
             exact_production = action_type in {"purchase_production_input", "install_production_capital"}
-            exact_housing = action_type == "rent_construction_home"
+            exact_housing = action_type in {"rent_construction_home", "specify_construction_materials"}
             if kind == 'hidden' and exact_housing:
-                # A quote is a capability for the exact home, amount and day.
+                # A housing capability binds the exact project, terms and day.
                 # Missing fields must not inherit a different current offer.
                 if _path_value(action, path, None) != field.get("default"):
                     raise ParticipantError(409, f'{name} is stale or unavailable')
@@ -937,8 +947,9 @@ class ParticipantService:
             elif kind == "number":
                 if isinstance(value, bool):
                     raise ParticipantError(400, f"{name} must be an integer")
-                # Bid prices and deadlines must never be rounded by form coercion.
-                if exact_bid_terms and not isinstance(value, (int, str)):
+                # Exact prices and deadlines must never be rounded by form coercion.
+                strict_number = exact_bid_terms or (exact_housing and name == "daily_rent_cents")
+                if strict_number and not isinstance(value, (int, str)):
                     raise ParticipantError(400, f"{name} must be an integer")
                 try:
                     value = int(value)
@@ -946,7 +957,7 @@ class ParticipantService:
                     raise ParticipantError(400, f"{name} must be an integer") from None
                 if value < int(field.get("min", value)):
                     raise ParticipantError(400, f"{name} must be at least {field['min']}")
-                if exact_bid_terms and value > int(field.get("max", value)):
+                if strict_number and value > int(field.get("max", value)):
                     raise ParticipantError(400, f"{name} must be at most {field['max']}")
             elif kind == "select":
                 values = [option["value"] for option in field.get("options", [])]

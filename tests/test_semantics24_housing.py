@@ -565,3 +565,69 @@ def test_finalize_refresh_clears_departed_household_member_evening_presence(worl
     assert s.scalar(query, (17,)) == home
     assert s.scalar(query, (19,)) != home
     e.housing.check_invariants(tick=5, completed_through=5)
+
+
+def test_participant_owner_can_set_optional_rent_without_retargeting_material_terms(world):
+    from agents.participant import ParticipantError, ParticipantService
+
+    s = world.store
+    world.economy.construction.config["agent_initiation"] = True
+    project = _propose(world)["project_id"]
+    s.set_meta(tick=1)
+    participant = ParticipantService(s, world.runtime.ctx, world.config)
+    descriptor = next(item for item in participant.action_catalog(18) if item["type"] == "specify_construction_materials")
+    rent_field = next(field for field in descriptor["fields"] if field["name"] == "daily_rent_cents")
+    assert rent_field["kind"] == "number" and not rent_field["required"]
+    action = descriptor["action"]
+    assert "daily_rent_cents" not in participant.normalize_action(18, action)
+    for invalid in (0, -1, 1.5, True, 1_000_000_001):
+        with pytest.raises(ParticipantError):
+            participant.normalize_action(18, {**action, "daily_rent_cents": invalid})
+    with pytest.raises(ParticipantError, match="stale"):
+        participant.normalize_action(18, {**action, "project_id": project+1})
+    normalized = participant.normalize_action(18, {**action, "daily_rent_cents": "300"})
+    assert normalized["daily_rent_cents"] == 300
+    assert world.runtime.executor.execute_action(2, 18, normalized)["ok"]
+    assert world.economy.housing.terms(project)["daily_rent_cents"] == 300
+    for day in (1,2):
+        item = build_construction_projects(s, as_of_tick=day)["projects"]["items"][0]
+        assert item["updated_tick"] == day
+        assert ("material_contract" in item) == (day == 2)
+
+
+def test_legacy_causal_source_uses_safe_typed_decision_summary(world):
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from server.v2_api import install_v2_routes
+
+    s = world.store
+    event = s.log_event(1,"typed_decision",{
+        "status":"selected", "selected_candidate":"ordinary", "candidates":[
+            {"id":"ordinary","actions":[{"type":"do_nothing"}]},
+            {"id":"private","actions":[{"type":"rent_construction_home","project_id":93,"quoted_rent_cents":311}]}]},
+        phase="DECISIONS",subject_type="agent",subject_id=17)
+    s.set_meta(tick=1)
+    app=FastAPI()
+    install_v2_routes(app,world,SimpleNamespace(hosted_safe=False))
+    with TestClient(app) as client:
+        source=client.get(f"/api/v2/causal/{event}").json()["source_event"]
+        assert "payload_json" not in source
+        assert source["payload"]["candidate_count"] == 2
+        assert source["payload"]["action_types"] == ["do_nothing"]
+        assert "candidates" not in source["payload"] and "quoted_rent_cents" not in repr(source)
+
+
+def test_housing_settlement_failure_uses_reconciliation_halt(world, monkeypatch):
+    import asyncio
+    from engine.ledger import ReconciliationError
+
+    asyncio.run(world.step(pause_after_phase="MEMORY"))
+
+    def fail(tick):
+        raise ProductionError("invalid housing settlement")
+
+    monkeypatch.setattr(world.economy.city, "finalize_housing", fail)
+    with pytest.raises(ReconciliationError, match="FINALIZE: invalid housing settlement"):
+        asyncio.run(world.step())
+    assert world.status == "halted"

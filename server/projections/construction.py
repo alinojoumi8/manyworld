@@ -284,6 +284,7 @@ def _raw_projects(store, tick: int) -> list[dict[str, Any]]:
                 "JOIN construction_projects p ON p.id=t.project_id JOIN accounts a ON a.id=p.escrow_account_id "
                 "WHERE t.project_id=? AND t.tick<=?", (row["id"],tick))
             if terms:
+                updated_tick = max(updated_tick, int(terms["tick"]))
                 delivery = store.query_one(
                     "SELECT COALESCE(SUM(d.quantity),0) AS units,COALESCE(SUM(d.quantity*d.unit_price_cents),0) AS paid "
                     "FROM construction_material_deliveries d JOIN construction_contributions c ON c.id=d.contribution_id "

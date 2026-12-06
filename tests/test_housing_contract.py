@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from contextlib import closing
 import sqlite3
 
@@ -12,7 +13,7 @@ from engine.commands.registry import CommandValidationError, default_registry
 from engine.migrations import registry
 from engine.migrations.v033_housing_construction import TABLES
 from engine.store import Store
-from research.hashing import canonical_hashes, verify_hash_contract
+from research.hashing import HashContractError, canonical_hashes, load_hash_contract, verify_hash_contract
 from research.export_bundle import export_bundle, validate_bundle
 
 
@@ -74,3 +75,14 @@ def test_new_commands_are_strictly_prospective():
     assert "supplier_firm_id" in definition.model.model_fields
     assert validated["supplier_firm_id"] == 3
     assert "supplier_firm_id" not in commands.resolve("perform_construction_work",23).model.model_fields
+
+
+def test_v14_cannot_remove_maintained_housing_redactions(tmp_path):
+    modified = load_hash_contract("research/hash-contract-v14.json")
+    modified["default_export_redactions"].pop("housing_rent_settlements")
+    path = tmp_path / "altered-contract.json"
+    path.write_text(json.dumps(modified), encoding="utf-8")
+    with closing(Store(str(tmp_path / "housing.db"))) as store:
+        store.init_run_meta("housing", 1, {"engine_semantics_version": 24})
+        with pytest.raises(HashContractError, match="requires hash-contract-v14"):
+            export_bundle(store, tmp_path / "exports", contract_path=path)
