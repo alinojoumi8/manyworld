@@ -352,6 +352,9 @@ def test_participant_loan_catalog_supports_personal_and_company_pledges(open_wor
         for invalid in (True, 1.5, -1, 10001):
             with pytest.raises(ParticipantError):
                 service.normalize_action(founder, {**action,"cash_collateral_cents":invalid})
+        for invalid in (True, float(bank)):
+            with pytest.raises(ParticipantError, match="bank_id must be an integer"):
+                service.normalize_action(founder, {**action,"bank_id":invalid})
         assert w.runtime.executor.execute_action(1, founder, normalized)["ok"]
 
 
@@ -584,3 +587,52 @@ def test_native_and_participant_personal_loan_use_primary_account_bank(open_worl
                       if item["type"] == "apply_loan" and item["variant"] == "default")
     field = next(f for f in descriptor["fields"] if f["name"] == "bank_id")
     assert [o["value"] for o in field["options"]] == [bank]
+
+
+def test_native_loan_choices_respect_existing_pledged_cash(open_world):
+    from agents.policies import founder_decision
+    from tests.test_jev_domains import domain_config
+
+    w = open_world()
+    _operating_sale(w)
+    account, bank, founder = _firm(w)
+    assert _loan(w) is not None
+    assert w.economy.bank.prior_pledged_cents("firm", 1) == 1000
+    actor = w.store.query_one("SELECT * FROM agents WHERE id=?", (founder,))
+    builder = w.runtime.ctx
+    initial = builder.build(actor, 2, read_only=True)
+    amount = max(30_000, initial["my_firm"]["payroll"] * 2)
+    new_pledge = (amount + 9)//10
+    ledger = w.economy.ledger
+    cash = new_pledge + 500
+    ledger.transfer(3, account, ledger.system_account(SYS_EXTERNAL), ledger.balance(account)-cash)
+    builder.config["llm"]["decision_policy"] = domain_config("personal_finance")["llm"]["decision_policy"]
+    context = builder.build(actor, 4, read_only=True)
+    assert context["bank_funding_policy"]["firm_prior_pledged_cents"] == 1000
+    assert not any(row["action"]["type"] == "apply_loan" and row["action"].get("as_firm")
+                   for row in context["prepared_decision_options"])
+    # The rehearsal's listed firm has no VC lane; exercise the same cash
+    # evidence in the policy's private-firm fallback branch.
+    context["my_firm"].update(is_private=True, has_pending_pitch=False)
+    actions = founder_decision(context)["actions"]
+    assert not any(a["type"] == "apply_loan" for a in actions)
+    assert any(a["type"] == "pitch_vc" for a in actions)
+
+
+def test_opt_in_nightly_liquidity_snapshot_is_private_but_legacy_is_unchanged(open_world):
+    from server.projections.decisions import observer_event_payload
+    from server.projections.events import build_events
+
+    w = open_world("reserves_only")
+    b, l, s = w.economy.bank, w.economy.ledger, w.store
+    reserve = b.get(1)["reserve_account_id"]
+    l.transfer(1, reserve, l.system_account(SYS_EXTERNAL), 500)
+    w._bank_liquidity_sweep(1)
+    row = s.query_one("SELECT id,payload_json FROM events WHERE kind='liquidity_support_requested'")
+    raw = json.loads(row["payload_json"])
+    assert raw["source"] == "night_close" and raw["bank_funding_regime"] == "reserves_only"
+    assert "reserves_cents" in raw and "deposits_cents" in raw and "loan_assets_cents" in raw
+    output = build_events(s, as_of_tick=1, kinds=("liquidity_support_requested",))["items"]
+    assert output[0]["payload"] == {"bank_id":1,"source":"night_close","visibility":"private_bank_funding"}
+    legacy = {k:v for k,v in raw.items() if k != "bank_funding_regime"}
+    assert observer_event_payload("liquidity_support_requested", legacy) == legacy

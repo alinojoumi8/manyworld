@@ -29,7 +29,8 @@ def is_private_bank_funding_event(kind, payload):
     if kind in {"bank_underwriting", "bank_loan_payment", "bank_capital_liquidity_support"}:
         return True
     if isinstance(payload, dict) and ((kind == "loan_default" and "bank_after" in payload)
-            or (kind == "liquidity_support_requested" and "required_outflow_cents" in payload)):
+            or (kind == "liquidity_support_requested" and ("bank_funding_regime" in payload
+                or "required_outflow_cents" in payload))):
         return True
     if isinstance(payload, dict) and kind in {"action_rejected", "participant_action_queued", "participant_action_replaced"}:
         action = payload.get("action")

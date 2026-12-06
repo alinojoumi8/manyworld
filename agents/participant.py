@@ -977,6 +977,8 @@ class ParticipantService:
                 if strict_number and value > int(field.get("max", value)):
                     raise ParticipantError(400, f"{name} must be at most {field['max']}")
             elif kind == "select":
+                if exact_credit and name == "bank_id" and type(value) is not int:
+                    raise ParticipantError(400, "bank_id must be an integer")
                 values = [option["value"] for option in field.get("options", [])]
                 if value not in values:
                     raise ParticipantError(409, f"{name} is stale or unavailable")

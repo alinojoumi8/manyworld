@@ -1423,7 +1423,8 @@ def founder_decision(context: dict, *, consumption_probe: dict | None = None) ->
             from engine.bank_funding import ceiling_ratio
             bank = funding.get("firm_bank_id")
             pledge = ceiling_ratio(amount, funding["min_cash_collateral_bps"])
-            if not any(b.get("id") == bank and b.get("status") == "open" for b in context.get("banks", [])) or cash < pledge:
+            available_pledge = max(0, cash - int(funding.get("firm_prior_pledged_cents", 0)))
+            if not any(b.get("id") == bank and b.get("status") == "open" for b in context.get("banks", [])) or available_pledge < pledge:
                 bank = None
                 loan_unavailable = True
             collateral = {"cash_collateral_cents": pledge}

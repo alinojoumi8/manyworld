@@ -122,7 +122,7 @@ def enrich_decision_context(builder, actor, tick: int, context: dict) -> None:
                 pledge = ceiling_ratio(amount, funding.min_cash_collateral_bps)
                 eligible_bank = (primary["bank_id"] if kind == "agent"
                                  else context.get("bank_funding_policy", {}).get("firm_bank_id"))
-                if balance < pledge:
+                if max(0, balance - economy.bank.prior_pledged_cents(kind, identity)) < pledge:
                     continue
             for bank in store.query("SELECT id FROM banks WHERE status='open' AND currency_code=? ORDER BY id", (unit,)):
                 if funding is not None and bank["id"] != eligible_bank:

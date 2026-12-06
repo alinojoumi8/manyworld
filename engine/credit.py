@@ -274,8 +274,7 @@ class Bank:
                         borrower_cash_cents=account["balance_cents"])
         existing = self.store.query("SELECT * FROM loans WHERE borrower_type=? AND borrower_id=? AND status='active' ORDER BY id",
                                     (borrower_type, borrower_id))
-        pledged = sum(min(int((load_json(row["collateral_json"], {}) or {}).get("cash", 0)), row["outstanding_cents"])
-                      for row in existing)
+        pledged = self._pledged_cash_cents(existing)
         pledge = collateral.get("cash", 0)
         required_pledge = ceiling_ratio(terms.amount_cents, policy.min_cash_collateral_bps)
         evidence.update(prior_pledged_cents=pledged, requested_cash_collateral_cents=pledge,
@@ -331,6 +330,16 @@ class Bank:
         record("approved", loan_id=loan_id, disbursement_transaction_id=transaction,
                funding_transaction_id=funding_txn, after=after)
         return loan_id
+
+    @staticmethod
+    def _pledged_cash_cents(loans) -> int:
+        return sum(min(max(0, int((load_json(row["collateral_json"], {}) or {}).get("cash", 0))),
+                       max(0, row["outstanding_cents"])) for row in loans)
+
+    def prior_pledged_cents(self, borrower_type: str, borrower_id: int) -> int:
+        return self._pledged_cash_cents(self.store.query(
+            "SELECT collateral_json,outstanding_cents FROM loans WHERE borrower_type=? AND borrower_id=? "
+            "AND status='active' ORDER BY id", (borrower_type, borrower_id)))
 
     def _borrower_account(self, borrower_type: str, borrower_id: int) -> Optional[int]:
         if borrower_type == "agent":
@@ -639,6 +648,7 @@ class Bank:
                     "loan_assets_cents": loan_assets,
                     "solvent": (net_reserves + loan_assets) >= deposits,
                     "source": str(source)[:40],
+                    **({"bank_funding_regime":self.funding_policy.regime} if self.funding_policy is not None else {}),
                     **({"required_outflow_cents":required_outflow_cents} if self.funding_policy is not None
                        and source == "deposit_transfer" and required_outflow_cents is not None else {}),
                     **({"deposit_transfer_identity":deposit_transfer_identity}

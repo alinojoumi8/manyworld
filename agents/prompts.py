@@ -425,6 +425,8 @@ class ContextBuilder:
                 ctx["bank_funding_policy"]["firm_bank_id"] = self.store.scalar(
                     "SELECT a.bank_id FROM firms f JOIN accounts a ON a.id=f.account_id WHERE f.id=?",
                     (ctx["my_firm"]["firm_id"],))
+                ctx["bank_funding_policy"]["firm_prior_pledged_cents"] = self.e.bank.prior_pledged_cents(
+                    "firm", ctx["my_firm"]["firm_id"])
         if (self.config.get("llm", {}).get("decision_policy") or {}).get("version") == POLICY_VERSION_V4:
             from .domain_observations import enrich_decision_context
             enrich_decision_context(self, agent_row, tick, ctx)
