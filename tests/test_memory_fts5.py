@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-import sqlite3
 
 import pytest
 
@@ -223,35 +222,32 @@ def test_retrieve_defers_and_batches_access_updates_without_read_time_writes(tmp
         store.close()
 
 
-def test_v029_migration_backfills_existing_memories_from_v28(tmp_path: Path) -> None:
+def test_v029_migration_backfills_existing_memories_from_v28(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Upgrading a pre-v29 database backfills memories_fts for all pre-existing rows."""
     db_path = tmp_path / "v28_upgrade.db"
-    store = Store(str(db_path))
-    store.init_run_meta("legacy-v28", 1, {"seed": 1})
-    store.execute("INSERT INTO agents (id, name, kind) VALUES (1, 'Legacy Agent', 'citizen')")
-    store.execute(
-        "INSERT INTO memories (agent_id, tick, kind, text, importance, entities_json, last_accessed_tick, demoted) "
-        "VALUES (1, 1, 'observation', 'Pre-migration tungsten foundry merger confirmed.', 2.0, '[]', 1, 0)"
-    )
-    store.commit()
-    store.close()
-
-    # Simulate a pre-v29 DB on disk by dropping v29 objects and rewinding schema_version.
-    conn = sqlite3.connect(str(db_path))
-    try:
-        conn.executescript(
-            """
-            DROP TRIGGER IF EXISTS trg_memories_fts_ad;
-            DROP TRIGGER IF EXISTS trg_memories_fts_au;
-            DROP TABLE IF EXISTS memories_fts;
-            DROP TABLE IF EXISTS memories_fts_state;
-            DELETE FROM schema_migrations WHERE version >= 29;
-            UPDATE run_meta SET schema_version = 28 WHERE id = 1;
-            """
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    # Build only the historical schema rather than rewinding a current DB
+    # while leaving newer migration objects in place.
+    with monkeypatch.context() as historical:
+        historical.setattr("engine.schema.SCHEMA_VERSION", 28)
+        historical.setattr("engine.store.SCHEMA_VERSION", 28)
+        store = Store(str(db_path))
+        try:
+            store.init_run_meta("legacy-v28", 1, {"seed": 1})
+            store.execute("INSERT INTO agents (id, name, kind) VALUES (1, 'Legacy Agent', 'citizen')")
+            store.execute(
+                "INSERT INTO memories (agent_id, tick, kind, text, importance, entities_json, last_accessed_tick, demoted) "
+                "VALUES (1, 1, 'observation', 'Pre-migration tungsten foundry merger confirmed.', 2.0, '[]', 1, 0)"
+            )
+            store.commit()
+            assert store.scalar("SELECT MAX(version) FROM schema_migrations") == 28
+            assert store.scalar("SELECT schema_version FROM run_meta WHERE id=1") == 28
+            assert store.scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('memories_fts','education_schools')"
+            ) == 0
+        finally:
+            store.close()
 
     # Re-opening with Store runs initialize_schema -> v029 migration + backfill automatically.
     upgraded = Store(str(db_path))
