@@ -195,15 +195,19 @@ class HousingConstruction:
 
     def material_option(self, tick, actor_id, project):
         """Prepare a feasible one-unit-per-work material-only option for an owner."""
-        if not self.enabled or not self.e.construction._authorized_project(actor_id, project):
+        if (not self.enabled or not self.e.production_network.enabled
+                or not self.e.construction._authorized_project(actor_id, project)):
             return None
         currency = self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (project["escrow_account_id"],))
         for site in self.store.query(
                 "SELECT s.firm_id,s.product_key FROM production_sites s JOIN firms f ON f.id=s.firm_id "
                 "WHERE f.region_id=? AND f.currency_code=? AND f.status IN ('private','listed') "
                 "ORDER BY s.product_key,s.firm_id", (project["region_id"],currency)):
-            quote = self.e.firms.product(self.e.firms.get(site["firm_id"]))["unit_price_cents"]
-            if quote * project["required_work_units"] <= project["required_funding_cents"]:
+            firm = self.e.firms.get(site["firm_id"])
+            product = self.e.firms.product(firm)
+            if (self.e.production_network._account(firm)
+                    and product["product"] == site["product_key"]
+                    and 0 < product["unit_price_cents"] * project["required_work_units"] <= project["required_funding_cents"]):
                 return {"type":"specify_construction_materials","project_id":project["id"],
                         "product_key":site["product_key"],"units_per_work":1,
                         "dedupe_key":f"material-terms-{project['id']}-{actor_id}-{tick}"}

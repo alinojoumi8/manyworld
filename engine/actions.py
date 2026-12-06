@@ -464,12 +464,15 @@ class ActionExecutor:
                     result = handler(tick, actor_id, action, phase)
                 if purchase_audit is not None:
                     purchase_audit.complete_purchase(proposal_id, result)
-                # Only the new construction contract has durable accepted receipts.
                 # A receipt retry is auditable, but is not a second economic action.
                 idempotent_retry = (
                     self.engine_semantics_version >= 13
                     and atype in ({"construct_building", "cancel_urban_construction", "demolish_building"} | EDUCATION_ACTION_TYPES | PRODUCTION_ACTION_TYPES)
                     and result.get("idempotent_retry") is True
+                ) or (
+                    self.engine_semantics_version >= 24
+                    and atype in HOUSING_ACTION_TYPES
+                    and result.get("idempotent") is True
                 )
                 if (self.engine_semantics_version >= 11 and result.get("ok")
                         and not idempotent_retry and atype not in (EDUCATION_ACTION_TYPES | PRODUCTION_ACTION_TYPES)):

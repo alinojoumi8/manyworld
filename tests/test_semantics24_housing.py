@@ -467,3 +467,38 @@ def test_semantics24_city_can_initialize_with_construction_disabled(tmp_path):
         assert "housing_supply" not in build_construction_projects(w.store,as_of_tick=0)
     finally:
         w.close()
+
+
+def test_housing_receipt_retries_do_not_repeat_accepted_action_effects(world, monkeypatch):
+    executor = world.runtime.executor
+    effects = []
+    hooks = []
+    cognition = world.economy.cognition
+    original = cognition.record_accepted_action
+
+    def record(tick, actor, action_type, **kwargs):
+        effects.append(action_type)
+        return original(tick, actor, action_type, **kwargs)
+
+    monkeypatch.setattr(cognition, "record_accepted_action", record)
+    monkeypatch.setattr(executor, "post_action_hook", lambda tick, actor, action, phase, result: hooks.append(action["type"]))
+    project = _propose(world)["project_id"]
+    assert _terms(world, project)["ok"]
+    assert _terms(world, project)["idempotent"]
+    _fund(world, project)
+    assert _work(world, project)["ok"]
+    assert _rent(world, project)["ok"]
+    assert _rent(world, project)["idempotent"]
+    for action_type in ("specify_construction_materials", "rent_construction_home"):
+        assert effects.count(action_type) == hooks.count(action_type) == 1
+    assert world.store.scalar("SELECT COUNT(*) FROM housing_rent_days") == 1
+
+
+def test_material_option_skips_supplier_without_valid_settlement_account(world, monkeypatch):
+    e = world.economy
+    project = _propose(world, funding=100_000)["project_id"]
+    original = e.production_network._account
+    monkeypatch.setattr(e.production_network, "_account", lambda firm: None if firm["id"] == 2 else original(firm))
+    option = e.housing.material_option(1, 18, e.construction._project(project))
+    assert option["product_key"] != "capital_equipment_good"
+    assert world.runtime.executor.execute_action(1, 18, option)["ok"]
