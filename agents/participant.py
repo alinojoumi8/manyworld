@@ -494,10 +494,10 @@ class ParticipantService:
                         "Advance an authorized construction project",
                         f"construction-{index}",
                     ))
-        for index, action in enumerate((ctx.get("housing_rental") or {}).get("eligible_actions", [])):
+        for action in (ctx.get("housing_rental") or {}).get("eligible_actions", []):
             items.append(exact_action(action,
                 f"Book one rental day for {action['quoted_rent_cents']} cents",
-                f"housing-rental-{index}"))
+                f"housing-{action['dedupe_key']}"))
         if self.engine_semantics_version >= 7 and bool(agent["retired"]):
             # Retirees do not search for work. Their only liquidity action is a
             # bounded transfer between the two accounts declared on their row.
@@ -913,6 +913,12 @@ class ParticipantService:
                 nested_allowed.setdefault(path[0], set()).add(path[1])
             kind = field.get("kind")
             exact_production = action_type in {"purchase_production_input", "install_production_capital"}
+            exact_housing = action_type == "rent_construction_home"
+            if kind == 'hidden' and exact_housing:
+                # A quote is a capability for the exact home, amount and day.
+                # Missing fields must not inherit a different current offer.
+                if _path_value(action, path, None) != field.get("default"):
+                    raise ParticipantError(409, f'{name} is stale or unavailable')
             if kind == 'hidden' and (exact_production or (
                     action_type in {'found_company', 'pitch_vc'} and descriptor.get('available') is True)):
                 supplied = _path_value(action, path, field.get('default'))

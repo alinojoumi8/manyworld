@@ -1319,9 +1319,16 @@ class City:
         self._schedule_appointments(tick)
         self._sync_firm_workplaces(tick)
         self._sync_routine_leases(tick)
-        if self.engine_semantics_version >= 24 and self.e.housing.enabled:
-            self.establish_effective_presence(tick, paid_evening_only=True)
         self.record_metrics(tick)
+
+    def finalize_housing(self, tick: int) -> None:
+        """Settle only paid evening slots after final household reconciliation."""
+        if (self.engine_semantics_version < 24 or not self.e.housing.enabled
+                or not self.store.query_one("SELECT 1 FROM housing_rent_days WHERE tick=?", (tick,))):
+            return
+        self._sync_routine_leases(tick)
+        self.establish_effective_presence(tick, paid_evening_only=True)
+        self.e.housing.settle_day(tick)
 
     def _cancel_case_appointments(self, case_id: int, tick: int) -> None:
         appointments = self.store.query(

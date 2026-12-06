@@ -1,7 +1,7 @@
 """Prospective material-backed construction terms, deliveries and paid household days."""
 
 NAME = "housing_material_construction"
-TABLES = {"construction_material_terms", "construction_material_deliveries", "housing_rent_days"}
+TABLES = {"construction_material_terms", "construction_material_deliveries", "housing_rent_days", "housing_rent_settlements"}
 SQL = """
 CREATE TABLE construction_material_terms (
     project_id INTEGER PRIMARY KEY REFERENCES construction_projects(id),
@@ -36,6 +36,12 @@ CREATE TABLE housing_rent_days (
     UNIQUE(household_id,tick),
     UNIQUE(payer_agent_id,tick)
 );
+CREATE INDEX ix_housing_rent_days_tick ON housing_rent_days(tick,project_id);
+CREATE TABLE housing_rent_settlements (
+    rent_id INTEGER PRIMARY KEY REFERENCES housing_rent_days(id),
+    tick INTEGER NOT NULL CHECK(tick>=0),
+    members_json TEXT NOT NULL CHECK(json_valid(members_json) AND json_type(members_json)='array')
+);
 """
 for table in sorted(TABLES):
     SQL += f"""
@@ -49,7 +55,7 @@ BEGIN SELECT RAISE(ABORT,'housing and construction journal is permanent'); END;
 def verify(conn) -> None:
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     objects = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('trigger','index')")}
-    if not TABLES <= tables or not ({"ix_construction_material_sales"} | {
+    if not TABLES <= tables or not ({"ix_construction_material_sales", "ix_housing_rent_days_tick"} | {
         f"{table}_{suffix}" for table in TABLES for suffix in ("immutable", "no_delete")
     }) <= objects:
         raise RuntimeError("housing construction schema lacks journals or constraints")

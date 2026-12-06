@@ -70,4 +70,7 @@ def test_new_commands_are_strictly_prospective():
     work = {"dedupe_key":"work-0001","project_id":1,"work_units":2,"supplier_firm_id":3}
     with pytest.raises(CommandValidationError):
         commands.validate("perform_construction_work",work,23)
-    commands.validate("perform_construction_work",work,24)
+    definition, validated = commands.validate("perform_construction_work",work,24)
+    assert "supplier_firm_id" in definition.model.model_fields
+    assert validated["supplier_firm_id"] == 3
+    assert "supplier_firm_id" not in commands.resolve("perform_construction_work",23).model.model_fields

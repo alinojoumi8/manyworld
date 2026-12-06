@@ -1,7 +1,7 @@
 """Fail-closed command model and handler registration."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable, Type
 
 from pydantic import BaseModel, ValidationError as PydanticValidationError
@@ -54,13 +54,14 @@ class CommandRegistry:
             raise CommandValidationError(f"unknown action type: {command_type}")
         if semantics < definition.introduced_in_semantics:
             raise CommandValidationError(f"unknown action type: {command_type}")
+        if semantics >= 24 and command_type == "perform_construction_work":
+            return replace(definition, model=MaterialConstructionWork)
         return definition
 
     def validate(self, command_type: str, payload: dict, semantics: int) -> tuple[CommandDefinition, dict]:
         definition = self.resolve(command_type, semantics)
         try:
-            model = MaterialConstructionWork if semantics >= 24 and command_type == "perform_construction_work" else definition.model
-            command = model.model_validate({"type": command_type, **payload})
+            command = definition.model.model_validate({"type": command_type, **payload})
         except PydanticValidationError as exc:
             detail = "; ".join(
                 f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"

@@ -110,6 +110,7 @@ def test_material_stock_wages_funding_and_paid_occupancy(world):
     assert e.ledger.balance(e.ledger.agent_checking_id(18)) == before[18] + 300
     assert e.ledger.balance(e.ledger.agent_checking_id(19)) == before[19]
     e.city.finalize(5)
+    e.city.finalize_housing(5)
     assert s.scalar("SELECT place_id FROM effective_presence WHERE agent_id=17 AND tick=5 AND slot='morning'") == prior_morning
     assert prior_morning != place
     assert s.scalar("SELECT place_id FROM effective_presence WHERE agent_id=17 AND tick=5 AND slot='evening'") == place
@@ -191,6 +192,7 @@ def test_public_api_historical_projection_and_material_contract(world):
     world.economy.city.establish_effective_presence(5)
     assert _rent(world, project)["ok"]
     world.economy.city.finalize(5)
+    world.economy.city.finalize_housing(5)
     world.store.set_meta(tick=5)
     app = FastAPI()
     install_v2_routes(app, world, SimpleNamespace(hosted_safe=False))
@@ -244,6 +246,7 @@ def test_occupied_owner_home_uses_paid_rental_only_in_evening(world):
     e.city.run_nightly(6)
     assert _rent(world,loaner,tick=6)["ok"]
     e.city.finalize(6)
+    e.city.finalize_housing(6)
     assert s.scalar("SELECT place_id FROM effective_presence WHERE agent_id=17 AND tick=6 AND slot='morning'") == own
     assert s.scalar("SELECT place_id FROM effective_presence WHERE agent_id=17 AND tick=6 AND slot='evening'") == rental
     e.housing.check_invariants(tick=6,completed_through=6)
@@ -341,3 +344,126 @@ def test_same_household_cannot_book_two_homes_and_unaffordable_rent_refuses(worl
     assert not rejected["ok"] and "already has a paid booking" in rejected["reason"]
     assert s.scalar("SELECT COUNT(*) FROM housing_rent_days") == 1
     assert e.ledger.reconcile()[0]
+
+
+def test_full_audit_detects_missing_historical_evening_presence(world):
+    e,s = world.economy,world.store
+    project = _propose(world)["project_id"]
+    assert _terms(world,project)["ok"]
+    _fund(world,project)
+    assert _work(world,project)["ok"]
+    e.city.establish_effective_presence(5)
+    assert _rent(world,project)["ok"]
+    # Paid but interrupted before FINALIZE: startup can audit the committed
+    # frontier without inventing the unfinished evening.
+    s.set_meta(tick=4)
+    e.housing.check_invariants()
+    e.city.finalize(5)
+    e.city.finalize_housing(5)
+    s.set_meta(tick=5)
+    e.housing.check_invariants()
+    assert s.scalar("SELECT COUNT(*) FROM housing_rent_settlements") == 1
+    with pytest.raises(ProductionError,match="does not match recorded household presence"):
+        with s.savepoint("missing_paid_presence"):
+            s.execute("DELETE FROM effective_presence WHERE tick=5 AND agent_id=17 AND slot='evening'")
+            e.housing.check_invariants()
+    e.housing.check_invariants()
+
+
+def test_delivery_exception_rolls_back_stock_cash_time_and_work(world,monkeypatch):
+    e,s = world.economy,world.store
+    project = _propose(world)["project_id"]
+    assert _terms(world,project)["ok"]
+    _fund(world,project)
+    escrow = e.construction._project(project)["escrow_account_id"]
+    stock = e.firms.get(1)["inventory"]
+    balances = (e.ledger.balance(escrow),e.ledger.balance(e.ledger.agent_checking_id(18)),
+                e.ledger.balance(e.firms.get(1)["account_id"]))
+    work_count = s.scalar("SELECT COUNT(*) FROM construction_contributions WHERE contribution_type='work'")
+    time_count = s.scalar("SELECT COUNT(*) FROM time_allocations WHERE tick=5")
+    def fail(*args,**kwargs):
+        raise RuntimeError("injected delivery receipt failure")
+    with monkeypatch.context() as context:
+        context.setattr(e.housing,"record_delivery",fail)
+        assert not _work(world,project)["ok"]
+    assert balances == (e.ledger.balance(escrow),e.ledger.balance(e.ledger.agent_checking_id(18)),
+                        e.ledger.balance(e.firms.get(1)["account_id"]))
+    assert e.firms.get(1)["inventory"] == stock
+    assert s.scalar("SELECT COUNT(*) FROM construction_contributions WHERE contribution_type='work'") == work_count
+    assert s.scalar("SELECT COUNT(*) FROM time_allocations WHERE tick=5") == time_count
+    assert _work(world,project)["ok"]
+    assert s.scalar("SELECT COUNT(*) FROM construction_material_deliveries") == 1
+    assert e.firms.get(1)["inventory"] == stock-4
+    e.housing.check_invariants()
+    e.production_network.check_invariants()
+
+
+def test_material_terms_reject_budget_that_can_never_buy_full_required_quantity(world):
+    project = _propose(world,funding=500)["project_id"]
+    rejected = _terms(world,project)
+    assert not rejected["ok"] and "full project funding" in rejected["reason"]
+    assert world.economy.housing.terms(project) is None
+
+
+def test_participant_stale_rental_quote_never_redirects_to_next_home(world):
+    from agents.participant import ParticipantError,ParticipantService
+    e,s = world.economy,world.store
+    first = _propose(world)["project_id"]
+    assert _terms(world,first)["ok"]
+    _fund(world,first)
+    assert _work(world,first)["ok"]
+    second = _propose(world,owner=19,name="second")["project_id"]
+    assert _terms(world,second,owner=19)["ok"]
+    _fund(world,second,owner=19)
+    assert _work(world,second,actor=19)["ok"]
+    s.set_meta(tick=5)
+    participant = ParticipantService(s,world.runtime.ctx,world.config)
+    catalog = [item for item in participant.action_catalog(17) if item["type"]=="rent_construction_home"]
+    assert len(catalog)==2
+    original = catalog[0]["action"]
+    assert participant.normalize_action(17,original)["project_id"] == first
+    assert _rent(world,first,actor=16,tick=6)["ok"]
+    with pytest.raises(ParticipantError):
+        participant.normalize_action(17,original)
+    current = next(item["action"] for item in participant.action_catalog(17) if item["type"]=="rent_construction_home")
+    assert current["project_id"] == second
+    with pytest.raises(ParticipantError,match="stale"):
+        participant.normalize_action(17,{**current,"project_id":first})
+    with pytest.raises(ParticipantError,match="stale"):
+        participant.normalize_action(17,{k:v for k,v in current.items() if k!="project_id"})
+
+
+def test_shared_work_skips_stockout_hall_for_feasible_local_workplace(world):
+    e,s = world.economy,world.store
+    clerk,owner = 25,e.business_control.operator_at(3)
+    assert owner != 17
+    hall = _action(world,1,clerk,"propose_construction","hall-proposal",
+        owner_type="agency",owner_id=1,region_id=1,site_key="hall",target_place_type="public_facility",
+        name="Hall",required_funding_cents=50_000,required_work_units=2)
+    assert hall["ok"],hall
+    hall_id=hall["project_id"]
+    assert _terms(world,hall_id,owner=clerk,units=24,rent=None)["ok"]
+    _fund(world,hall_id,owner=clerk,funding=50_000)
+    workplace=_action(world,1,owner,"propose_construction","workplace-proposal",
+        owner_type="firm",owner_id=3,region_id=1,site_key="workplace",target_place_type="workplace",
+        name="Workplace",required_funding_cents=5000,required_work_units=2)
+    assert workplace["ok"],workplace
+    project=workplace["project_id"]
+    assert _terms(world,project,owner=owner,rent=None)["ok"]
+    _fund(world,project,owner=owner)
+    assert e.construction._work_action(17,5,e.construction._project(hall_id)) is None
+    e.construction.config["agent_initiation"]=True
+    context=e.construction.decision_context(17,5)
+    assert context["eligible_actions"][0]["project_id"] == project
+
+
+def test_semantics24_city_can_initialize_with_construction_disabled(tmp_path):
+    config=load_config("runs/housing-construction-rehearsal.yaml")
+    config["construction"]["enabled"]=False
+    w=_open(tmp_path/"disabled-housing.db",config)
+    try:
+        assert w.economy.city.enabled and not w.economy.housing.enabled
+        assert w.store.scalar("SELECT COUNT(*) FROM housing_rent_days") == 0
+        assert "housing_supply" not in build_construction_projects(w.store,as_of_tick=0)
+    finally:
+        w.close()

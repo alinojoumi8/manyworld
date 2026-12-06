@@ -1198,20 +1198,23 @@ class ConstructionEconomy:
 
         if action is None and owned is None:
             local_shared = "AND region_id=? " if self.engine_semantics_version >= 24 else ""
-            shared = self.store.query_one(
+            shared_projects = self.store.conn.execute(
                 "SELECT * FROM construction_projects "
                 "WHERE status IN ('funding','building') "
                 "AND target_place_type IN ('public_facility','workplace') "
                 + local_shared + "ORDER BY CASE target_place_type "
-                "WHEN 'public_facility' THEN 0 ELSE 1 END,proposed_tick,id LIMIT 1",
+                "WHEN 'public_facility' THEN 0 ELSE 1 END,proposed_tick,id"
+                + ("" if local_shared else " LIMIT 1"),
                 (int(agent["region_id"]),) if local_shared else (),
             )
-            if shared is not None:
+            for shared in shared_projects:
                 action = (
                     self._funding_action(agent_id, tick, shared)
                     if str(shared["status"]) == "funding"
                     else self._work_action(agent_id, tick, shared)
                 )
+                if action is not None:
+                    break
 
         if action is None and owned is None:
             home = self.store.query_one(

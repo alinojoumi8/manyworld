@@ -1326,6 +1326,8 @@ class World:
         except EducationError as error:
             raise ReconciliationError(f"tick {tick} FINALIZE: {error}") from error
         self.economy.packs.run_phase_hook("on_finalize", self.economy, tick)
+        if self.engine_semantics_version >= 24:
+            self.economy.city.finalize_housing(tick)
         # Tick-T metrics describe the completed day, including its settled actions.
         self.metrics.snapshot(tick)
         # Predictions resolve against completed-day state.

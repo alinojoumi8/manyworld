@@ -2,7 +2,7 @@
   "id": "hash-contract-v14",
   "schema_version": 33,
   "extends_contract": "hash-contract-v13",
-  "schema_inventory_sha256": "063b56d0c0e6a5fb11c836c636de62ad1fec6cf806fb5e09c238b8e0c4741570",
+  "schema_inventory_sha256": "e4e2d7e693de6116e6f1f83bd1ea4a9f7ceb7a74f97aabcbdccb7128614bd7cc",
   "extension_tables": [
     "agency_staff",
     "agent_skill_history",
@@ -96,6 +96,7 @@
     "household_memberships",
     "households",
     "housing_rent_days",
+    "housing_rent_settlements",
     "institution_tasks",
     "job_education_requirements",
     "legal_action_authorities",
@@ -286,6 +287,7 @@
     "household_memberships",
     "households",
     "housing_rent_days",
+    "housing_rent_settlements",
     "information_exposures",
     "information_items",
     "institution_tasks",
@@ -527,6 +529,9 @@
       "dedupe_key",
       "payload_hash",
       "result_json"
+    ],
+    "housing_rent_settlements": [
+      "members_json"
     ]
   },
   "default_export_pseudonym_columns": {
@@ -668,6 +673,7 @@
   "housing_tables": [
     "construction_material_deliveries",
     "construction_material_terms",
-    "housing_rent_days"
+    "housing_rent_days",
+    "housing_rent_settlements"
   ]
 }

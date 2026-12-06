@@ -57,19 +57,26 @@ class HousingConstruction:
         if rent is not None and self._landlord(project) != actor_id:
             return reject("rental terms require the living sole original owner")
         currency = self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (project["escrow_account_id"],))
-        if not self.e.production_network.enabled or not self.store.query_one(
-            "SELECT 1 FROM production_sites s JOIN firms f ON f.id=s.firm_id "
+        suppliers = self.store.query(
+            "SELECT f.* FROM production_sites s JOIN firms f ON f.id=s.firm_id "
             "WHERE s.product_key=? AND f.region_id=? AND f.currency_code=? "
-            "AND f.status IN ('private','listed')",
-            (action["product_key"], project["region_id"], currency)):
+            "AND f.status IN ('private','listed') ORDER BY f.id",
+            (action["product_key"], project["region_id"], currency))
+        if not self.e.production_network.enabled or not suppliers:
             return reject("material product has no registered local supplier in the project currency")
+        required = action["units_per_work"] * project["required_work_units"]
+        if not any(self.e.production_network._account(firm)
+                   and self.e.firms.product(firm)["product"] == action["product_key"]
+                   and 0 < self.e.firms.product(firm)["unit_price_cents"] * required <= project["required_funding_cents"]
+                   for firm in suppliers):
+            return reject("no local material quote fits the full project funding requirement")
         self.store.insert("construction_material_terms", project_id=project["id"], tick=tick,
                           product_key=action["product_key"], units_per_work=action["units_per_work"],
                           daily_rent_cents=rent)
         return {"ok": True, "project_id": project["id"]}
 
     def _landlord(self, project):
-        shares = interests_at(self.store, project["id"])
+        shares = interests_at(self.store, project["id"], enabled=True)
         if len(shares) != 1 or shares[0].get("estate_custody"):
             return None
         owner = shares[0]["agent_id"]
@@ -144,6 +151,9 @@ class HousingConstruction:
                 or actor["region_id"] != project["region_id"] or recipient is None):
             return reject("rent requires a local living adult household member and an eligible owner")
         household = member["household_id"]
+        if not self.store.query_one("SELECT 1 FROM households WHERE id=? AND region_id=? AND dissolved_tick IS NULL",
+                                    (household,project["region_id"])):
+            return reject("rent requires a household residing in the project region")
         if self.store.query_one(
             "SELECT 1 FROM household_memberships WHERE household_id=? AND agent_id=? AND left_tick IS NULL",
             (household, recipient)):
@@ -208,28 +218,36 @@ class HousingConstruction:
         checking = self.ledger.agent_checking_id(actor_id)
         if not actor or not actor["alive"] or actor["age"] < 18 or not member or checking is None:
             return []
+        if not self.store.query_one("SELECT 1 FROM households WHERE id=? AND region_id=? AND dissolved_tick IS NULL",
+                                    (member["household_id"],actor["region_id"])):
+            return []
         if self.store.query_one("SELECT 1 FROM housing_rent_days WHERE tick=? AND (household_id=? OR payer_agent_id=?)",
                                 (tick, member["household_id"], actor_id)):
             return []
         balance = self.ledger.balance(checking)
         currency = self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (checking,))
         options = []
-        for p in self.store.query(
+        # Stream in stable price order; do not discard later affordable offers
+        # because earlier candidates have become ineligible through title.
+        for p in self.store.conn.execute(
                 "SELECT p.*,t.daily_rent_cents FROM construction_material_terms t "
                 "JOIN construction_projects p ON p.id=t.project_id JOIN accounts a ON a.id=p.escrow_account_id "
                 "JOIN places l ON l.id=p.place_id AND l.active=1 AND l.region_id=p.region_id "
+                "JOIN agents owner ON owner.id=p.owner_id AND owner.alive=1 AND owner.age>=18 "
                 "WHERE p.status='completed' AND p.completed_tick<=? AND p.region_id=? AND a.currency_code=? "
                 "AND t.daily_rent_cents<=? AND NOT EXISTS "
                 "(SELECT 1 FROM housing_rent_days r WHERE r.project_id=p.id AND r.tick=?) "
-                "ORDER BY t.daily_rent_cents,p.id LIMIT 32",
-                (tick,actor["region_id"],currency,balance,tick)):
+                "AND NOT EXISTS (SELECT 1 FROM household_memberships m WHERE m.household_id=? "
+                "AND m.agent_id=p.owner_id AND m.left_tick IS NULL) "
+                "ORDER BY t.daily_rent_cents,p.id",
+                (tick,actor["region_id"],currency,balance,tick,member["household_id"])):
             owner = self._landlord(p)
-            if owner is None or self.store.query_one(
-                    "SELECT 1 FROM household_memberships WHERE household_id=? AND agent_id=? AND left_tick IS NULL",
-                    (member["household_id"],owner)):
+            if owner is None:
                 continue
             payee = self.ledger.agent_checking_id(owner)
-            if payee is None or self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (payee,)) != currency:
+            if payee is None or not self.store.query_one(
+                    "SELECT 1 FROM accounts WHERE id=? AND owner_type='agent' AND owner_id=? "
+                    "AND kind='checking' AND currency_code=?", (payee,owner,currency)):
                 continue
             options.append({"type":"rent_construction_home","project_id":p["id"],
                             "quoted_rent_cents":p["daily_rent_cents"],
@@ -237,6 +255,33 @@ class HousingConstruction:
             if len(options) == 8:
                 break
         return options
+
+    def settle_day(self, tick):
+        """Freeze the local living membership and authoritative evening result."""
+        from .production_network import ProductionError
+
+        for rent in self.store.query(
+                "SELECT r.*,p.place_id,p.region_id FROM housing_rent_days r "
+                "JOIN construction_projects p ON p.id=r.project_id WHERE r.tick=? ORDER BY r.id",
+                (tick,)):
+            members = []
+            for row in self.store.query(
+                    "SELECT a.id AS agent_id,ep.place_id,ep.lease_id,ep.source_type "
+                    "FROM household_memberships m JOIN agents a ON a.id=m.agent_id "
+                    "LEFT JOIN effective_presence ep ON ep.agent_id=a.id AND ep.tick=? AND ep.slot='evening' "
+                    "WHERE m.household_id=? AND m.left_tick IS NULL AND a.alive=1 AND a.region_id=? ORDER BY a.id",
+                    (tick,rent["household_id"],rent["region_id"])):
+                if (row["place_id"] is None or
+                        (row["source_type"] == "routine_home" and row["place_id"] != rent["place_id"])):
+                    raise ProductionError("paid local household lacks settled evening residence")
+                members.append(dict(row))
+            encoded = json.dumps(members, sort_keys=True, separators=(",", ":"))
+            existing = self.store.query_one("SELECT * FROM housing_rent_settlements WHERE rent_id=?", (rent["id"],))
+            if existing:
+                if existing["tick"] != tick or existing["members_json"] != encoded:
+                    raise ProductionError("paid day settlement conflicts with existing receipt")
+            else:
+                self.store.insert("housing_rent_settlements", rent_id=rent["id"], tick=tick, members_json=encoded)
 
     def check_invariants(self, *, tick=None, completed_through=None):
         """Reconcile funded work, supplier sales and rent against canonical records."""
@@ -352,12 +397,40 @@ class HousingConstruction:
                 (boundary,)):
             raise ProductionError("rental residence lacks a paid household-day")
 
-        if tick is not None and tick <= boundary and self.store.query_one(
-                "SELECT 1 FROM housing_rent_days r JOIN construction_projects p ON p.id=r.project_id "
-                "JOIN household_memberships m ON m.household_id=r.household_id "
-                "JOIN agents a ON a.id=m.agent_id AND a.alive=1 AND a.region_id=p.region_id "
-                "LEFT JOIN effective_presence ep ON ep.agent_id=a.id AND ep.tick=r.tick AND ep.slot='evening' "
-                "WHERE r.tick=? AND m.left_tick IS NULL AND "
-                "(ep.agent_id IS NULL OR (ep.source_type='routine_home' AND ep.place_id<>p.place_id))",
-                (tick,)):
-            raise ProductionError("paid local household lacks settled evening residence")
+        # Reopen and full audit use the committed frontier. A paused paid
+        # EXECUTION day has no evening receipt yet and is intentionally excluded.
+        scope = "" if tick is None else " AND r.tick=?"
+        params = (boundary,) if tick is None else (boundary,tick)
+        for rent in self.store.query(
+                "SELECT r.*,p.place_id,p.region_id,settlement.tick AS settled_tick,settlement.members_json "
+                "FROM housing_rent_days r JOIN construction_projects p ON p.id=r.project_id "
+                "LEFT JOIN housing_rent_settlements settlement ON settlement.rent_id=r.id "
+                "WHERE r.tick<=?" + scope + " ORDER BY r.tick,r.id", params):
+            if rent["settled_tick"] != rent["tick"]:
+                raise ProductionError("completed paid household-day lacks an evening settlement receipt")
+            members = json.loads(rent["members_json"])
+            if not isinstance(members,list) or any(not isinstance(member,dict) or
+                    set(member) != {"agent_id","place_id","lease_id","source_type"} or
+                    type(member["agent_id"]) is not int for member in members):
+                raise ProductionError("malformed paid evening settlement")
+            ids = [member["agent_id"] for member in members]
+            if ids != sorted(set(ids)):
+                raise ProductionError("paid evening settlement members are not unique and ordered")
+            for member in members:
+                membership = self.store.query_one(
+                    "SELECT 1 FROM household_memberships WHERE household_id=? AND agent_id=? "
+                    "AND joined_tick<=? AND (left_tick IS NULL OR left_tick>?)",
+                    (rent["household_id"],member["agent_id"],rent["tick"],rent["tick"]))
+                presence = self.store.query_one(
+                    "SELECT agent_id,place_id,lease_id,source_type FROM effective_presence "
+                    "WHERE tick=? AND slot='evening' AND agent_id=?", (rent["tick"],member["agent_id"]))
+                if (not membership or not presence or dict(presence) != member or
+                        (member["source_type"] == "routine_home" and member["place_id"] != rent["place_id"])):
+                    raise ProductionError("paid evening settlement does not match recorded household presence")
+            if tick is not None and tick == boundary:
+                local_members = [r["id"] for r in self.store.query(
+                    "SELECT a.id FROM household_memberships m JOIN agents a ON a.id=m.agent_id "
+                    "WHERE m.household_id=? AND m.left_tick IS NULL AND a.alive=1 AND a.region_id=? ORDER BY a.id",
+                    (rent["household_id"],rent["region_id"]))]
+                if local_members != ids:
+                    raise ProductionError("paid evening settlement omits an eligible local household member")

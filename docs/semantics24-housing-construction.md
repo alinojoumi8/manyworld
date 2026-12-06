@@ -77,9 +77,9 @@ quotes, and public decision receipts omit private terms and payment references.
 The authorized participant receives their own action results.
 
 `construction_material_terms`, `construction_material_deliveries` and
-`housing_rent_days` are additive immutable journals. The engine reconciles
+`housing_rent_days` plus `housing_rent_settlements` are additive immutable journals. The engine reconciles
 work, funding/refund receipts, supplier payments, finished inventory, escrow,
-place creation and paid occupancy. V14 exports classify all three journals;
+place creation and paid occupancy. The immutable evening settlement freezes eligible local members and their effective presence so a later move cannot change a historical audit. V14 exports classify all four journals;
 older hash contracts accept only empty extensions and omit the schema-33
 receipt. Research exports are pseudonymous/partially redacted, not anonymous
 public data.
