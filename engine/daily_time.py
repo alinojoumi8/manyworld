@@ -50,6 +50,13 @@ class DailyTime:
             "SELECT * FROM time_plans WHERE agent_id=? AND effective_tick<=? "
             "ORDER BY effective_tick DESC,id DESC LIMIT 1", (agent_id, tick))
 
+    def study_minutes_at(self, plan):
+        education = getattr(self.e, "education", None)
+        if not education or not education.enabled or not plan:
+            return 0
+        return int(self.store.scalar("SELECT study_minutes FROM education_time_plans WHERE time_plan_id=?",
+                                     (plan["id"],), default=0))
+
     def eligible_work(self, agent_id):
         employment = [dict(row) for row in self.store.query(
             "SELECT e.id,e.firm_id,'employment' kind FROM employments e JOIN firms f ON f.id=e.firm_id "
@@ -80,7 +87,7 @@ class DailyTime:
         return [int(row["id"]) for row in rows if
                 (row["guardian_agent_id"] == agent_id if named is None else row["id"] in named)]
 
-    def submit_plan(self, tick, agent_id, action):
+    def submit_plan(self, tick, agent_id, action, *, education_plan=False):
         if not self.enabled:
             raise TimeBudgetError("time plans require semantics 18")
         self._adult(agent_id)
@@ -89,8 +96,17 @@ class DailyTime:
             raise TimeBudgetError("request_key must contain 1 to 96 characters")
         work = _integer(action["work_minutes"], "work_minutes", 0, self.p["available_minutes"])
         care = _integer(action["care_minutes"], "care_minutes", 0, self.p["available_minutes"])
-        if work + care > self.p["available_minutes"]:
-            raise TimeBudgetError("planned work and care exceed available time")
+        study = (_integer(action["study_minutes"], "study_minutes", 0, self.p["available_minutes"])
+                 if education_plan else 0)
+        if education_plan and not self.e.education.enabled:
+            raise TimeBudgetError("education time plans require Semantics 22")
+        journey = 0
+        if education_plan and work and (self.eligible_work(agent_id) or self.store.query_one(
+                "SELECT 1 FROM agency_staff WHERE agent_id=? AND active=1", (agent_id,))):
+            journey = self.p["journey_minutes"]
+        if work + care + study + journey > self.p["available_minutes"]:
+            raise TimeBudgetError("planned work, care, study and work journey exceed available time" if education_plan
+                                  else "planned work and care exceed available time")
         named = action.get("care_child_ids")
         if named is not None:
             if not isinstance(named, list) or len(named) > 32 or any(type(x) is not int or x <= 0 for x in named):
@@ -105,7 +121,8 @@ class DailyTime:
         previous = self.store.query_one("SELECT * FROM time_plans WHERE agent_id=? AND request_key=?", (agent_id, key))
         terms = (work, firm_id, care, encoded)
         if previous:
-            if tuple(previous[field] for field in ("work_minutes", "work_firm_id", "care_minutes", "care_targets_json")) != terms:
+            if (tuple(previous[field] for field in ("work_minutes", "work_firm_id", "care_minutes", "care_targets_json")) != terms
+                    or self.study_minutes_at(previous) != study):
                 raise TimeBudgetError("request_key was already used for different time terms")
             return {"ok": True, "plan_id": previous["id"], "effective_tick": previous["effective_tick"], "idempotent": True}
         if named is not None and set(self.care_targets(agent_id, named)) != set(named):
@@ -116,8 +133,11 @@ class DailyTime:
             plan_id = self.store.insert("time_plans", agent_id=agent_id, request_key=key,
                 created_tick=tick, effective_tick=tick + 1, work_minutes=work, work_firm_id=firm_id,
                 care_minutes=care, care_targets_json=encoded)
+            if education_plan:
+                self.store.insert("education_time_plans", time_plan_id=plan_id, study_minutes=study)
             self.store.log_event(tick, "time_plan_submitted", {"agent_id": agent_id, "plan_id": plan_id,
-                "effective_tick": tick + 1, "work_minutes": work, "care_minutes": care},
+                "effective_tick": tick + 1, "work_minutes": work, "care_minutes": care,
+                **({"study_minutes": study} if education_plan else {})},
                 phase="EXECUTION", subject_type="agent", subject_id=agent_id)
             return {"ok": True, "plan_id": plan_id, "effective_tick": tick + 1}
 
@@ -188,7 +208,7 @@ class DailyTime:
                     if staff and not person["retired"]:
                         plan = self.plan_at(actor, tick)
                         target = plan["work_minutes"] if plan else self.p["normal_workday_minutes"]
-                        minutes = min(target, max(0, self.remaining(tick, actor) - self.p["journey_minutes"]))
+                        minutes = min(target, max(0, self.remaining(tick, actor) - self.p["journey_minutes"] - self.study_minutes_at(plan)))
                         if minutes:
                             self._allocate(tick, actor, "institution_journey", "travel", self.p["journey_minutes"], "agency", staff["agency_id"])
                             self._allocate(tick, actor, "institution", "institution", minutes, "agency", staff["agency_id"])
@@ -211,7 +231,7 @@ class DailyTime:
                     continue
                 plan = self.plan_at(actor, tick)
                 target = plan["work_minutes"] if plan else self.p["normal_workday_minutes"]
-                minutes = min(target, max(0, self.remaining(tick, actor) - self.p["journey_minutes"]))
+                minutes = min(target, max(0, self.remaining(tick, actor) - self.p["journey_minutes"] - self.study_minutes_at(plan)))
                 if minutes <= 0:
                     continue
                 self._allocate(tick, actor, "work_journey", "travel", self.p["journey_minutes"], "firm", work["firm_id"])
@@ -273,6 +293,13 @@ class DailyTime:
     def produce(self, tick, firm):
         firm_id = int(firm["id"])
         if self.store.query_one("SELECT 1 FROM firm_labor_days WHERE tick=? AND firm_id=?", (tick, firm_id)):
+            return
+        education = getattr(self.e, "education", None)
+        if education and education.is_school_firm(firm_id):
+            # The operator's delivered employment minutes service education;
+            # never turn the same paid work into ordinary goods as well.
+            self.store.insert("firm_labor_days", tick=tick, firm_id=firm_id, productive_minutes=0,
+                              management_minutes=0, desired_units=0, produced_units=0, carry_numerator=0)
             return
         with self.store.savepoint("produce_from_delivered_work"):
             employed = int(self.store.scalar("SELECT COALESCE(SUM(a.delivered_minutes),0) FROM time_allocations a "

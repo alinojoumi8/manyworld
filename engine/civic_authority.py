@@ -65,7 +65,7 @@ class CivicAuthority:
 
     def release_for_departure(self, tick, movement_id, agent_id):
         """Release personal authority without opening or settling an estate."""
-        if self.e.engine_semantics_version < 21:
+        if self.e.engine_semantics_version != 21:
             raise EstateError("population authority ending requires Semantics 21")
         state = self.e.population.history.state_at(agent_id, tick)
         if state is None or state["cause"] != "departure" or state["request_key"] != f"population:{movement_id}":

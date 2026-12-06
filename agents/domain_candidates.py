@@ -18,6 +18,8 @@ def compile_domain_candidates(context: dict, tick: int, policy: dict) -> Decisio
     options, exclusions = options_for(context, policy)
     unsupported = next((reason for reason in exclusions if reason.startswith("unrepresented_")), None)
     enabled = set(policy["domains"])
+    if (context.get("education") or {}).get("eligible_actions"):
+        unsupported = "education_retains_existing_route"
     if context.get("supplier_warning_policy_input"):
         unsupported = "communication_protocol_retains_existing_route"
     if context.get("portfolio_day") and (context.get("listed_firms") or context.get("ipo_offerings")) and "investment" not in enabled:

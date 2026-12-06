@@ -1315,6 +1315,27 @@ body::before {
   white-space: nowrap;
 }
 
+/* Evidence values are never abbreviated in the narrow school inspector. */
+.civic-city__record--education > header {
+  flex-wrap: wrap;
+  gap: .25rem;
+  padding-block: .4rem;
+}
+
+.civic-city__record--education dl > div {
+  grid-template-columns: minmax(0, 1fr);
+  gap: .2rem;
+}
+
+.civic-city__record--education dd {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-overflow: clip;
+  text-align: left;
+  font: 600 .72rem/1.45 var(--civic-font-label);
+}
+
 .civic-city__record > p {
   margin: 0;
   padding: .7rem;

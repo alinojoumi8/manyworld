@@ -24,6 +24,7 @@ from . import (
     v028_frontier,
     v029_memories_fts,
     v030_constitutional_rule_revisions,
+    v031_education,
 )
 
 
@@ -114,6 +115,7 @@ _MIGRATIONS = (
         v030_constitutional_rule_revisions.SQL,
         verify=v030_constitutional_rule_revisions.verify,
     ),
+    Migration.create(31, v031_education.NAME, v031_education.SQL, verify=v031_education.verify),
 )
 
 

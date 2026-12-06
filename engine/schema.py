@@ -11,7 +11,7 @@ import sqlite3
 
 from .migrations import apply_migrations
 
-SCHEMA_VERSION = 30
+SCHEMA_VERSION = 31
 
 
 class SchemaCompatibilityError(RuntimeError):
@@ -1452,6 +1452,11 @@ def initialize_schema(conn) -> None:
             "evidence_json TEXT NOT NULL DEFAULT '[]'")
     apply_migrations(
         conn, source_schema=source_schema, target_schema=SCHEMA_VERSION)
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='education_attendance'").fetchone():
+        # Reconciliation reads receipts by enrollment, not session. This is a
+        # physical lookup aid and does not change migration or canonical data.
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_education_attendance_enrollment "
+                     "ON education_attendance(enrollment_id,session_id)")
     # Physical lookup aid only: no migration checksum or canonical rows change.
     # person_key must still query the transaction's origin evidence on every
     # call, including after rollback/ID reuse. Avoid scanning an agent's entire

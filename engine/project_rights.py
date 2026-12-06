@@ -173,17 +173,17 @@ class ProjectRights:
             actor = self.store.query_one("SELECT * FROM agents WHERE id=?", (share["agent_id"],))
             if actor is None or not actor["alive"]:
                 continue
-            if actor["age"] >= 18 and (self.e.engine_semantics_version < 21 or self.e.population.is_available(actor["id"])):
+            if actor["age"] >= 18 and (self.e.engine_semantics_version != 21 or self.e.population.is_available(actor["id"])):
                 return actor["id"], "owner", None, None, None
             if actor["age"] < 18:
                 minors.append(actor["id"])
         estate = self.e.estate_property.operator_for(project_id)
-        if estate is not None and (self.e.engine_semantics_version < 21 or self.e.population.is_available(estate[0])):
+        if estate is not None and (self.e.engine_semantics_version != 21 or self.e.population.is_available(estate[0])):
             return estate
         for child in minors:
             guardian = self.store.scalar("SELECT g.guardian_agent_id FROM guardianships g JOIN agents a ON a.id=g.guardian_agent_id "
                 "WHERE g.child_agent_id=? AND g.ended_tick IS NULL AND a.alive=1 AND a.age>=18 ORDER BY g.id LIMIT 1", (child,))
-            if guardian is not None and (self.e.engine_semantics_version < 21 or self.e.population.is_available(guardian)):
+            if guardian is not None and (self.e.engine_semantics_version != 21 or self.e.population.is_available(guardian)):
                 return guardian, "guardian", child, None, None
         return None, "vacant", None, None, None
 

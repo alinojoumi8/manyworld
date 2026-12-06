@@ -35,7 +35,7 @@ def decision_policy(config: dict) -> dict | None:
                  "price_steps_bps": [-500, 0, 500], "investment_bps": 2500,
                  "max_investment_quantity": 5, "firm_reserve_payrolls": 1,
                  "strategic_review_interval_ticks": 7, **value}
-        for field, names in (("domains", set(DOMAINS) - {"judgments"}), ("services", SELECTION_SERVICES)):
+        for field, names in (("domains", {name for name, domain in DOMAINS.items() if domain.mode != "retain"}), ("services", SELECTION_SERVICES)):
             selected = value[field]
             if (not isinstance(selected, list) or any(not isinstance(s, str) or s not in names for s in selected)
                     or len(set(selected)) != len(selected)):

@@ -89,11 +89,11 @@ class BusinessControl:
         return self.store.insert("firm_stewardships", **values, recorded_event_id=event)
 
     def _local_candidate(self, actor_id):
-        return self.e.engine_semantics_version < 21 or self.e.population.is_available(actor_id)
+        return self.e.engine_semantics_version != 21 or self.e.population.is_available(actor_id)
 
     def release_unavailable(self, tick, movement_id):
         """Replace unavailable operators after every group member has departed."""
-        if self.e.engine_semantics_version < 21:
+        if self.e.engine_semantics_version != 21:
             raise BusinessControlError("population succession requires Semantics 21")
         for firm in self.store.query("SELECT id,operator_agent_id FROM firm_operations "
                 "WHERE status IN ('private','listed') AND operator_agent_id IS NOT NULL ORDER BY id"):

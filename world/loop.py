@@ -209,6 +209,7 @@ class World:
             from engine.personal_names import assign_personal_names
             assign_personal_names(self.store, self.config, 0)
             self.economy.cognition.seed_world(0)
+            self.economy.education.initialize()
             self.shocks.load_from_config()
             self.economy.packs.run_phase_hook("on_initialize", self.economy)
             ok, diag = self.economy.ledger.reconcile()
@@ -1074,7 +1075,11 @@ class World:
         if self.engine_semantics_version < 18:
             e.firms.produce(tick)
         # Lifecycle draws (illness, deaths + estates, aging, retirement, births).
-        e.lifecycle.run_nightly(tick)
+        from engine.education import EducationError
+        try:
+            e.lifecycle.run_nightly(tick)
+        except EducationError as error:
+            raise ReconciliationError(f"tick {tick} NIGHT_CLOSE: {error}") from error
         # Government: unemployment benefits + periodic elections (P1 R12).
         e.gov.run_nightly(tick)
         # VC portfolio sweep: write-offs + stale pitches (P1 R13).
@@ -1112,6 +1117,10 @@ class World:
             # Resolve population and location before allocating this day's time.
             e.city.run_nightly(tick)
             e.daily_time.prepare_day(tick)
+            try:
+                e.education.settle_day(tick)
+            except EducationError as error:
+                raise ReconciliationError(f"tick {tick} NIGHT_CLOSE: {error}") from error
             e.firms.process_payroll(tick)
             e.firms.produce(tick)
             self._bank_liquidity_sweep(tick)
@@ -1303,6 +1312,12 @@ class World:
             except HouseholdError as error:
                 raise ReconciliationError(f"tick {tick} FINALIZE: {error}") from error
         self.economy.urban.finalize(tick)
+        from engine.education import EducationError
+        try:
+            with self.store.event_phase_override("FINALIZE"):
+                self.economy.education.reconcile(tick, end_of_day=True)
+        except EducationError as error:
+            raise ReconciliationError(f"tick {tick} FINALIZE: {error}") from error
         self.economy.packs.run_phase_hook("on_finalize", self.economy, tick)
         # Tick-T metrics describe the completed day, including its settled actions.
         self.metrics.snapshot(tick)
@@ -1349,10 +1364,12 @@ class World:
         if self.engine_semantics_version >= 18:
             from engine.daily_time import TimeBudgetError
             from engine.earned_wages import WageClaimError
+            from engine.education import EducationError
             try:
                 self.economy.daily_time.check_invariants()
                 self.economy.earned_wages.check_invariants()
-            except (TimeBudgetError, WageClaimError) as error:
+                self.economy.education.check_invariants(tick=tick)
+            except (TimeBudgetError, WageClaimError, EducationError) as error:
                 raise ReconciliationError(f"tick {tick} {phase}: {error}") from error
         if self.engine_semantics_version >= 15:
             from engine.households import HouseholdError

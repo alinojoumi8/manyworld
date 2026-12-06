@@ -382,6 +382,26 @@ jobs:
           tests/test_semantics20_wage_awards.py
           --basetemp "${{ runner.temp }}/ae-semantics20"
 
+  semantics22-education:
+    name: Semantics 22 funded education
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.lock
+      - name: Install locked dependencies
+        run: python -m pip install --require-hashes -r requirements.lock
+      - name: Verify institutional school mechanics and exact replay/export
+        run: python -m pytest -q tests/test_education_contract.py tests/test_semantics22_education.py
+      - name: Verify bounded paired access comparison
+        run: python -m research.education_access --output "${{ runner.temp }}/mw27-access"
+
   core-replay-and-commons:
     name: Core replay, exports, and commons
     runs-on: ubuntu-latest
@@ -566,6 +586,7 @@ jobs:
           city-district.spec.ts
           city-viewport.spec.ts
           city-walking.spec.ts
+          education-evidence.spec.ts
         working-directory: dashboard
       - name: Preserve failed browser diagnostics
         if: failure()

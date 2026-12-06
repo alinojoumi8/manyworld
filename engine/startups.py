@@ -28,7 +28,7 @@ class StartupLifecycle:
     def _local_actor(self, actor_id: int) -> bool:
         """Use current residence for an actor, without filtering retained owners."""
         control = getattr(self.legal, "business_control", None)
-        if control is None or control.e.engine_semantics_version < 21:
+        if control is None or control.e.engine_semantics_version != 21:
             return True
         return self.legal.controls(actor_id, "agent", actor_id)
 

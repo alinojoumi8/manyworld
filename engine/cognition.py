@@ -701,7 +701,7 @@ class CognitionEconomy:
             f"action:{action_type}{suffix}")
 
     def award_xp(self, tick: int, agent_id: int, skill_key: str,
-                 xp_delta: int, source: str) -> dict:
+                 xp_delta: int, source: str, *, announce: bool = True) -> dict:
         if not self.enabled or skill_key not in SKILL_KEYS or xp_delta <= 0:
             return {"ok": False, "reason": "invalid skill award"}
         self.store.execute(
@@ -723,7 +723,10 @@ class CognitionEconomy:
             "agent_skill_history", tick=tick, agent_id=agent_id,
             skill_key=skill_key, old_level=old_level, new_level=new_level,
             xp_delta=int(xp_delta), new_xp=new_xp, source=source)
-        if new_level != old_level:
+        if announce and new_level != old_level and self.engine_semantics_version == 22:
+            from .education_privacy import public_skill_milestone
+            announce = public_skill_milestone(self.store, agent_id, skill_key, tick)
+        if announce and new_level != old_level:
             self.store.log_event(
                 tick, "skill_level_changed",
                 {"agent_id": agent_id, "skill_key": skill_key,

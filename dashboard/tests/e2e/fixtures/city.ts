@@ -1,17 +1,19 @@
 import type { Page } from '@playwright/test';
-export async function installCityFixture(page:Page,{agents=300,places=100,recordedDay=false}:{agents?:number;places?:number;recordedDay?:boolean}={}){
-  await page.addInitScript(()=>{
+export async function installCityFixture(page:Page,{agents=300,places=100,recordedDay=false,education=false}:{agents?:number;places?:number;recordedDay?:boolean;education?:boolean}={}){
+  await page.addInitScript((education)=>{
     class Socket extends EventTarget{
       readyState=1;static OPEN=1;
-      constructor(){super();queueMicrotask(()=>{this.dispatchEvent(new Event('open'));this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({type:'hello',run_id:'city-fixture',fork_id:null,tick:2,semantics_version:12,projection_version:2,policy_version:1,view_key:'public',event_cursor:9,status:'paused'})}));});}
+      constructor(){super();queueMicrotask(()=>{this.dispatchEvent(new Event('open'));this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({type:'hello',run_id:'city-fixture',fork_id:null,tick:education?3:2,semantics_version:education?22:12,projection_version:2,policy_version:1,view_key:'public',event_cursor:9,status:'paused'})}));});}
       send(){} close(){this.readyState=3;}
     }
     Object.defineProperty(window,'WebSocket',{value:Socket});
-  });
+  },education);
   await page.route('**/api/**',async route=>{
     const url=new URL(route.request().url()),path=url.pathname;
-    const tick=url.searchParams.get('tick')==='1'?1:2;
-    const base={run_id:'city-fixture',fork_id:url.searchParams.get('fork_id'),tick,semantics_version:12,projection_version:2,policy_version:1,view_key:'public',snapshot_version:`s12-t${tick}-e9-fixture`,event_cursor:9};
+    const requestedTick=url.searchParams.get('tick');
+    const tick=requestedTick==='1'?1:requestedTick==='2'?2:education?3:2;
+    const semanticsVersion=education?22:12;
+    const base={run_id:'city-fixture',fork_id:url.searchParams.get('fork_id'),tick,semantics_version:semanticsVersion,projection_version:2,policy_version:1,view_key:'public',snapshot_version:`s${semanticsVersion}-t${tick}-e9-fixture`,event_cursor:9};
     if(path==='/api/v2/mode')return route.fulfill({json:{mode:'local',hosted:false,navigation:{run_id:'city-fixture'}}});
     if(path==='/api/participant')return route.fulfill({json:{enabled:false,active:false}});
     if(path==='/api/v2/workspaces/people')return route.fulfill({json:{...base,projection:'workspace.people',data:{agents:[],projects:[],summary:{living_agents:0,active_employments:0,active_projects:0,completed_projects:0,runtime_active:0,projects_total:0},source_legend:{}}}});
@@ -20,7 +22,13 @@ export async function installCityFixture(page:Page,{agents=300,places=100,record
     if(path==='/api/v2/world-map')return route.fulfill({json:{...base,projection:'world.map',data:{
       regions:[{id:1,name:'Test district',x:.5,y:.5}],
       agents:Array.from({length:agents},(_,n)=>({id:n+1,name:`Citizen ${n+1}`,region_id:1,place_id:(n%places)+1})),
-      places:Array.from({length:places},(_,n)=>({id:n+1,name:`Place ${n+1}`,kind:['residential_district','firm_workplace','licensing_office','public_commons'][n%4],region_id:1,x:.3+(n%10)*.04,y:.3+Math.floor(n/10)*.04,capacity:12})),
+      places:Array.from({length:places},(_,n)=>({id:n+1,name:`Place ${n+1}`,kind:['residential_district','firm_workplace','licensing_office','public_commons'][n%4],region_id:1,x:.3+(n%10)*.04,y:.3+Math.floor(n/10)*.04,capacity:12,
+        ...(education&&n===1?{education:{status:'open',as_of_tick:tick,curriculum_key:'labor-foundations',version:1,
+          active_enrollments:tick===1?0:2,seats:2,accepted_count:tick===1?0:2,refused_count:tick===1?0:1,
+          teaching_minutes_today:tick===3?60:0,supported_seats_today:tick===3?2:0,attendance_count:tick===3?2:0,missed_count:0,
+          learner_minutes:tick===3?120:0,xp_awarded:tick===3?20:0,credentials_awarded:0,
+          fee_per_session_cents:100,currency_code:'USD',prepaid_cents:tick===1?0:400,
+          earned_cents:tick===3?200:0,refunded_cents:0,escrow_cents:tick===1?0:tick===2?400:200}}:{})})),
       presence:recordedDay&&places?Array.from({length:agents},(_,n)=>['morning','business','evening'].map(slot=>{
         const p=(n+(slot==='business'&&n%4!==1?1:0))%places;
         return {agent_id:n+1,name:`Citizen ${n+1}`,slot,place_id:p+1,tick,x:.3+(p%10)*.04,y:.3+Math.floor(p/10)*.04};

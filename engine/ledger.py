@@ -243,6 +243,11 @@ class Ledger:
             if currency is None:
                 raise LedgerError(f"account {aid} does not exist (txn '{kind}')")
             delta = int(leg.delta_cents)
+            if balances[aid][3] == "education_enrollment":
+                allowed_kind = (kind == "education_prepaid_tuition" if delta > 0
+                                else kind in ("education_earned_tuition", "education_tuition_refund"))
+                if not allowed_kind:
+                    raise LedgerError("education escrow may settle recorded tuition only")
             totals[currency] = totals.get(currency, 0) + delta
             net_deltas[aid] = net_deltas.get(aid, 0) + delta
         unbalanced = {currency: total for currency, total in totals.items() if total != 0}
@@ -311,6 +316,12 @@ class Ledger:
                     cache[int(acct_id)] = str(currency_code or "USD")
         return cache
 
+    def _touches_education_escrow(self, account_ids):
+        # The common batch fast path must not bypass per-leg restrictions.
+        escrows = {int(row[0]) for row in self.store.query_tuples(
+            "SELECT id FROM accounts WHERE owner_type='education_enrollment'")}
+        return bool(escrows) and any(int(account_id) in escrows for account_id in account_ids)
+
     def post_batch(
         self,
         tick: int,
@@ -325,7 +336,8 @@ class Ledger:
         """
         if not entries:
             return []
-        if getattr(self, "cash_receipt_hook", None) is not None:
+        if (getattr(self, "cash_receipt_hook", None) is not None or
+                self._touches_education_escrow(leg.account_id for _, legs, _ in entries for leg in legs)):
             with self.store.savepoint("ledger_post_batch"):
                 return [self.post(tick, kind, legs, memo=memo) for kind, legs, memo in entries]
 
@@ -480,7 +492,8 @@ class Ledger:
         """
         if not transfers:
             return []
-        if getattr(self, "cash_receipt_hook", None) is not None:
+        if (getattr(self, "cash_receipt_hook", None) is not None or
+                self._touches_education_escrow(aid for to, frm, _ in transfers for aid in (to, frm))):
             with self.store.savepoint("ledger_post_batch"):
                 return [
                     self.post(

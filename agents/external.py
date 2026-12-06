@@ -103,20 +103,20 @@ class ExternalAgentService:
     """
 
     def _local_actor(self, actor_id: int) -> bool:
-        if self.economy.engine_semantics_version < 21:
+        if self.economy.engine_semantics_version != 21:
             return True
         actor = self.store.query_one("SELECT id,alive,kind,age FROM agents WHERE id=?", (actor_id,))
         return bool(actor and actor["alive"] and actor["kind"] == "citizen" and actor["age"] >= 18
                     and is_local(self.economy, actor_id))
 
     def _turn_actor(self, actor_id: int) -> bool:
-        if self.economy.engine_semantics_version < 21:
+        if self.economy.engine_semantics_version != 21:
             return True
         actor = self.store.query_one('SELECT id,alive,kind,age FROM agents WHERE id=?', (actor_id,))
         return self.participant._controllable(actor)
 
     def _close_obsolete_residence_turns(self, connection_id: str, actor_id: int) -> None:
-        if self.economy.engine_semantics_version < 21:
+        if self.economy.engine_semantics_version != 21:
             return
         for turn in self.store.query(
                 "SELECT target_tick,event_cursor FROM external_agent_turns "
@@ -1481,12 +1481,14 @@ class ExternalAgentService:
                                 "agent": dict(agent) if agent else None,
                                 "accounts": accounts})
 
-    def _restore_replay_negative_inputs(self, source) -> None:
+    def _restore_replay_negative_inputs(self, source, *, before_event_id=None) -> None:
         """Restore rejected boundary inputs as audit evidence, never decisions."""
+        boundary = " AND id<?" if before_event_id is not None else ""
+        params = (self.store.tick, before_event_id) if before_event_id is not None else (self.store.tick,)
         events = source.execute(
             "SELECT * FROM events WHERE tick=? AND phase='CONTROL' "
-            "AND kind IN ('external_action_rejected','external_action_stale') ORDER BY id",
-            (self.store.tick,)).fetchall()
+            "AND kind IN ('external_action_rejected','external_action_stale')" + boundary + " ORDER BY id",
+            params).fetchall()
         with self.store.savepoint('external_negative_inputs'):
             for event in events:
                 data = load_json(event['payload_json'], {})
@@ -1498,7 +1500,19 @@ class ExternalAgentService:
                         or row['actor_id'] != event['subject_id']
                         or row['target_tick'] != data.get('target_tick')):
                     raise RuntimeError('recorded negative external input binding is invalid')
-                if self.store.query_one('SELECT 1 FROM external_action_submissions WHERE id=?', (row['id'],)):
+                existing = self.store.query_one('SELECT status FROM external_action_submissions WHERE id=?', (row['id'],))
+                if existing:
+                    if self.economy.engine_semantics_version != 22 or existing['status'] == row['status']:
+                        continue
+                    if existing['status'] != 'queued':
+                        raise RuntimeError('recorded negative external input conflicts with prior receipt')
+                    self.store.execute(
+                        'UPDATE external_action_submissions SET status=?,validator_results_json=?,result_json=?,'
+                        'event_ids_json=?,resulting_state_hash=?,completed_at=? WHERE id=?',
+                        (row['status'],row['validator_results_json'],row['result_json'],row['event_ids_json'],
+                         row['resulting_state_hash'],row['completed_at'],row['id']))
+                    self.store.log_event(event['tick'], event['kind'], data, phase=event['phase'],
+                        subject_type=event['subject_type'], subject_id=event['subject_id'],importance=event['importance'])
                     continue
                 # A stale request may name an older or future target tick. Its
                 # CONTROL event determines when it occurred, not that bad target.
@@ -1539,10 +1553,21 @@ class ExternalAgentService:
             passport_select = (
                 ",c.passport_id" if "passport_id" in source_columns
                 else ",NULL AS passport_id")
+            ordered_control = before_night and self.economy.engine_semantics_version == 22
+            queued_events = {}
+            if ordered_control:
+                queued_events = {event["submission_id"]: event["id"] for event in conn.execute(
+                    "SELECT id,json_extract(payload_json,'$.submission_id') submission_id FROM events "
+                    "WHERE tick=? AND phase='CONTROL' AND kind='external_action_queued' ORDER BY id",
+                    (self.store.tick,))}
+            # A connection may submit for a later wake. Recreate its turn at
+            # the recorded completed-day boundary, not the later target day.
+            turn_field = "t.completed_tick" if ordered_control else "t.target_tick"
             turn_rows = conn.execute(
                 "SELECT t.*,c.actor_id FROM external_agent_turns t "
                 "JOIN external_agent_connections c ON c.id=t.connection_id "
-                "WHERE t.target_tick=? ORDER BY c.actor_id,t.id", (tick,)).fetchall()
+                f"WHERE {turn_field}=? ORDER BY c.actor_id,t.id",
+                (self.store.tick if ordered_control else tick,)).fetchall()
             submission_filter = "s.status='executed'"
             if self._attendance_enabled() and attendance_table is not None:
                 # Validation-time rejections never attended the wake. A queued
@@ -1555,7 +1580,13 @@ class ExternalAgentService:
                     "AND a.attendance_status='submitted')"
                 )
             parameters = (tick,)
-            if submission_ids is not None:
+            where_target = "s.target_tick=? AND "
+            if ordered_control:
+                ids = tuple(queued_events)
+                where_target = ""
+                submission_filter = ("s.id IN (" + ",".join("?" for _ in ids) + ")") if ids else "0"
+                parameters = ids
+            elif submission_ids is not None:
                 if not submission_ids:
                     return []
                 submission_filter = 's.id IN (' + ','.join('?' for _ in submission_ids) + ')'
@@ -1574,9 +1605,10 @@ class ExternalAgentService:
                 + passport_select + " "
                 "FROM external_action_submissions s JOIN external_agent_connections c "
                 "ON c.id=s.connection_id JOIN external_agent_turns t ON t.id=s.turn_id "
-                "WHERE s.target_tick=? AND " + submission_filter + " "
+                "WHERE " + where_target + submission_filter + " "
                 "ORDER BY s.actor_id,s.id", parameters).fetchall()
-            if submission_ids is not None and len(rows) != len(submission_ids):
+            if ((ordered_control and len(rows) != len(queued_events)) or
+                    (not ordered_control and submission_ids is not None and len(rows) != len(submission_ids))):
                 raise RuntimeError('recorded external submission is missing')
             missed_rows = []
             if not before_night and self._attendance_enabled() and attendance_table is not None:
@@ -1628,10 +1660,14 @@ class ExternalAgentService:
                      str(turn_row["envelope_json"]), int(turn_row["event_cursor"]),
                      str(turn_row["deadline_at"]), str(turn_row["status"]),
                      str(turn_row["created_at"]), _iso()))
-            if before_night and self.economy.engine_semantics_version < 21:
+            if ordered_control:
+                rows = sorted(rows, key=lambda row: queued_events[row["id"]])
+            elif before_night and self.economy.engine_semantics_version != 21:
                 self._restore_replay_negative_inputs(conn)
             out = []
             for row in rows:
+                if ordered_control:
+                    self._restore_replay_negative_inputs(conn, before_event_id=queued_events[row["id"]])
                 actor = self.store.query_one("SELECT alive FROM agents WHERE id=?", (int(row["actor_id"]),))
                 if actor is None:
                     continue
@@ -1647,12 +1683,13 @@ class ExternalAgentService:
                      int(row["created_tick"]), str(row["created_at"]), _iso(),
                      row["passport_id"]))
                 turn_id = str(row["turn_id"])
+                target_tick = int(row["target_tick"]) if ordered_control else tick
                 self.store.execute(
                     "INSERT OR IGNORE INTO external_agent_turns(id,connection_id,actor_id,completed_tick,"
                     "target_tick,projection_hash,action_catalog_version,envelope_json,event_cursor,"
                     "deadline_at,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (turn_id, str(row["connection_id"]), int(row["actor_id"]),
-                     int(row["source_completed_tick"]), tick,
+                     int(row["source_completed_tick"]), target_tick,
                      str(row["source_turn_projection_hash"]),
                      str(row["source_action_catalog_version"]),
                      str(row["source_envelope_json"]), int(row["source_event_cursor"]),
@@ -1668,7 +1705,7 @@ class ExternalAgentService:
                         "resulting_state_hash,source_submission_id,created_at,completed_at) "
                         "VALUES(?,?,?,?,?,?,?,?,?,'queued',?,'[]','[]',NULL,?,?,NULL)",
                         (str(row["id"]), str(row["connection_id"]), int(row["actor_id"]), turn_id,
-                         tick, str(row["observed_projection_hash"]), str(row["idempotency_key"]),
+                         target_tick, str(row["observed_projection_hash"]), str(row["idempotency_key"]),
                          str(row["action_json"]), str(row["rationale_summary"]),
                          str(row["validator_results_json"]), str(row["id"]),
                          str(row["created_at"])))
@@ -1678,7 +1715,7 @@ class ExternalAgentService:
                         self.store.tick, "external_action_queued",
                         {"submission_id": str(row["id"]),
                          "connection_id": str(row["connection_id"]),
-                         "actor_id": int(row["actor_id"]), "target_tick": tick,
+                         "actor_id": int(row["actor_id"]), "target_tick": target_tick,
                          "action_type": action_for_event.get("type")},
                         phase="CONTROL", subject_type="agent",
                         subject_id=int(row["actor_id"]), importance=1.2)
@@ -1689,6 +1726,8 @@ class ExternalAgentService:
                             "llm_call_id": None, "external_submission_id": str(row["id"]),
                             "external_connection_id": str(row["connection_id"]),
                             "replay_source_submission_id": str(row["id"])})
+            if ordered_control:
+                self._restore_replay_negative_inputs(conn)
             if self._attendance_enabled():
                 if attendance_table is not None:
                     for attendance in missed_rows:

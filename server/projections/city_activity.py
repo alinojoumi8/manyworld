@@ -11,6 +11,7 @@ from math import isfinite
 
 from engine.store import load_json
 from .activity import ActivityFact, project_activity
+from .education import PRIVATE_EVENT_TYPES
 
 
 CATEGORIES = ("all", "work", "markets", "learning", "business", "construction",
@@ -81,7 +82,7 @@ def _card(row, agents: dict, firms: dict) -> dict:
     if not isinstance(payload, dict):
         payload = {}
     actors = {_id(payload.get(key)) for key in _ACTOR_FIELDS} if public else set()
-    if row["subject_type"] == "agent":
+    if kind not in PRIVATE_EVENT_TYPES and row["subject_type"] == "agent":
         actors.add(_id(row["subject_id"]))
     # Legacy small talk is public, unlike the separate communications store.
     if kind == "conversation" and isinstance(payload.get("participants"), list):

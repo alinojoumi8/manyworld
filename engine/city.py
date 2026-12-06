@@ -594,7 +594,7 @@ class City:
         })
 
     def _check_population_lease_reuse(self, lease_id: int) -> None:
-        if self.e.engine_semantics_version < 21:
+        if self.e.engine_semantics_version != 21:
             return
         if self.store.query_one(
                 "SELECT 1 FROM population_commitment_endings "
@@ -984,7 +984,7 @@ class City:
             subject_type="agent", subject_id=agent_id, importance=2.0)
 
     def _first_local_candidate(self, sql, params, *, identity="id"):
-        if self.e.engine_semantics_version < 21:
+        if self.e.engine_semantics_version != 21:
             return self.store.query_one(sql + " LIMIT 1", params)
         return next((row for row in self.store.query(sql, params)
                      if self.e.population.is_available(row[identity])), None)
@@ -2541,6 +2541,10 @@ class City:
             "occupancy": occupancy,
         }
         detail.pop("metadata_json", None)
+        if self.engine_semantics_version == 22:
+            school = self.e.education.school_at(place_id, tick)
+            if school is not None:
+                detail["education"] = school
         if row["kind"] == "licensing_office":
             case_snapshot = self._service_case_snapshot(
                 int(tick), int(row["owner_id"]))
@@ -2595,6 +2599,10 @@ class City:
                 item["queue_depth"] = case_snapshot["queue_depth"]
                 item["case_status_resolution"] = case_snapshot[
                     "case_status_resolution"]
+            if self.engine_semantics_version == 22:
+                school = self.e.education.school_at(row["id"], tick)
+                if school is not None:
+                    item["education"] = school
             items.append(item)
         return items
 

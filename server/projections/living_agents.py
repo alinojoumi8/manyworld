@@ -13,6 +13,8 @@ from .construction import (
     hidden_home_place_ids,
 )
 from engine.project_rights import interests_at
+from .education import public_adult_education
+from .envelope import semantics_version
 from .population import PopulationProjectionError, population_at, population_counts, cash_by_person_at
 
 
@@ -146,6 +148,14 @@ def _living_state(
     skill_rows = _dicts(store.query(
         "SELECT id,tick,agent_id,skill_key,old_level,new_level,xp_delta,new_xp,source "
         "FROM agent_skill_history WHERE tick<=? ORDER BY tick,id", (tick,)))
+    if semantics_version(store) == 22:
+        # All minor skill histories are consistently private. Withhold an adult
+        # cumulative skill when delivered child-origin enrollment contributes.
+        from engine.education_privacy import minors_at, private_attended_skills_at
+        minors = minors_at(store, tick)
+        private = private_attended_skills_at(store, tick)
+        skill_rows = [row for row in skill_rows if row["agent_id"] not in minors
+                      and (row["agent_id"],row["skill_key"]) not in private]
     subscription_rows = _dicts(store.query(
         "WITH ranked AS (SELECT id,agent_id,tier,payer_type,payer_id,price_cents,"
         "effective_tick,expiry_tick,reason,ROW_NUMBER() OVER (PARTITION BY agent_id "
@@ -795,6 +805,7 @@ def build_living_agents_workspace(
             "private_bodies_omitted": True,
             "peripheral_locations": "region_only_or_aggregated",
             "civic_cases": "aggregate_only",
+            **({"childhood_education_skill_history": "withheld"} if semantics_version(store) == 22 else {}),
         },
     }
 
@@ -842,6 +853,8 @@ def build_agent_journey(
             "workplace": agent["workplace"],
         },
         "skills": agent["skills"],
+        **({"education": public_adult_education(store, agent_id, as_of_tick)}
+           if semantics_version(store) == 22 else {}),
         "projects": projects,
         "milestones": workspace["activity"],
         "public_outputs": outputs,

@@ -5,6 +5,7 @@ from causal import CausalLinkService
 from communications.policy import CommunicationPolicy, MessageField, Principal
 from engine.store import load_json
 from .decisions import observer_event_payload
+from .education import PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES, private_action_receipt
 
 
 def _message_for_memory(store, memory_id: int) -> int | None:
@@ -44,9 +45,10 @@ def _semantic_row(
             "SELECT tick,phase,kind,subject_type,subject_id,importance,payload_json "
             "FROM events WHERE id=?", (object_id,))
         if row:
+            anonymous = row["kind"] in PRIVATE_EVENT_TYPES
             base.update({
                 "tick": int(row["tick"]), "phase": row["phase"], "label": row["kind"],
-                "subject_type": row["subject_type"], "subject_id": row["subject_id"],
+                "subject_type": None if anonymous else row["subject_type"], "subject_id": None if anonymous else row["subject_id"],
                 "importance": float(row["importance"]),
                 "payload": observer_event_payload(row["kind"], load_json(row["payload_json"], {}) or {}),
             })
@@ -55,10 +57,13 @@ def _semantic_row(
             "SELECT tick,actor_id,action_type,validation_status,result_json "
             "FROM action_proposals WHERE id=?", (object_id,))
         if row:
+            result = load_json(row["result_json"], None)
+            if row["action_type"] in PRIVATE_ACTION_TYPES:
+                _, result = private_action_receipt(row["action_type"], result)
             base.update({
                 "tick": int(row["tick"]), "label": row["action_type"],
                 "actor_id": int(row["actor_id"]), "status": row["validation_status"],
-                "result": load_json(row["result_json"], None),
+                "result": result,
             })
     elif kind == "ledger_transaction":
         row = store.query_one(

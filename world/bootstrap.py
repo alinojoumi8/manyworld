@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from engine.legacy_replay import resolve_legacy_semantics_version
+from engine.legacy_replay import resolve_legacy_semantics_version, resolve_persisted_semantics_version
 from engine.packs import DomainPack
 from engine.schema import assert_source_table_schema
 from engine.semantics import (
@@ -678,7 +678,7 @@ def open_run(config: dict, resume: str | None, replay: str | None, *,
                 activate_numeric_grounding_for_run(store)
             meta = store.get_meta()
             stored_cfg = json.loads(meta["config_json"])
-            stored_cfg["engine_semantics_version"] = resolve_legacy_semantics_version(
+            stored_cfg["engine_semantics_version"] = resolve_persisted_semantics_version(
                 stored_cfg, default=1)
         except Exception:
             store.close()
@@ -724,7 +724,7 @@ def open_run(config: dict, resume: str | None, replay: str | None, *,
                 required_tables=REPLAY_INPUT_TABLES)
             source_meta = source_store.get_meta()
             replay_cfg = json.loads(source_meta["config_json"])
-            replay_cfg["engine_semantics_version"] = resolve_legacy_semantics_version(
+            replay_cfg["engine_semantics_version"] = resolve_persisted_semantics_version(
                 replay_cfg, default=1)
             source_tick = int(source_meta["tick"])
             source_seed = int(source_meta["seed"])
@@ -871,7 +871,7 @@ def fork_run(spec: str, data_dir: Path = DATA_DIR, *, upgrade_semantics: int | N
     meta = store.get_meta()
     config = json.loads(meta["config_json"])
     try:
-        old_semantics = resolve_legacy_semantics_version(config, default=1)
+        old_semantics = resolve_persisted_semantics_version(config, default=1)
         new_semantics = (validate_engine_semantics_version(upgrade_semantics)
                          if upgrade_semantics is not None else old_semantics)
     except UnsupportedEngineSemantics as exc:

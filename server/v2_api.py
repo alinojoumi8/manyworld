@@ -1301,7 +1301,24 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         outcomes = [dict(row) for row in store.query(
             "SELECT id,tick,phase,kind,subject_type,subject_id,importance FROM events "
             "WHERE id>? AND tick<=? ORDER BY id LIMIT 100", (event_id, int(source["tick"]) + 30))]
-        return {"source_event": {**dict(source), "payload": load_json(source["payload_json"], {})},
+        source_item = dict(source)
+        source_payload = load_json(source["payload_json"], {})
+        from .projections.education import (PRIVATE_EVENT_TYPES, PRIVATE_ACTION_TYPES,
+                                            is_private_education_event, private_action_receipt)
+        from .projections.decisions import observer_event_payload
+        if is_private_education_event(source["kind"], source_payload):
+            source_payload = observer_event_payload(source["kind"], source_payload)
+            source_item.pop("payload_json", None)
+        if source["kind"] in PRIVATE_EVENT_TYPES:
+            source_item.update(subject_id=None,subject_type=None)
+        for outcome in outcomes:
+            if outcome["kind"] in PRIVATE_EVENT_TYPES:
+                outcome.update(subject_id=None,subject_type=None)
+        for proposal in proposals:
+            if proposal["action_type"] in PRIVATE_ACTION_TYPES:
+                _, result = private_action_receipt(proposal["action_type"], load_json(proposal["result_json"], None))
+                proposal.update(result_json=json.dumps(result), rationale_summary=None)
+        return {"source_event": {**source_item, "payload": source_payload},
                 "claims": claims, "exposures": exposures, "actions": proposals, "outcomes": outcomes}
 
     @router.post("/god/action")

@@ -254,6 +254,12 @@ const KIND_CODES: Record<string, string> = {
   wage_skipped_illness: "WAGI",
   skill_level_changed: "SKIL",
   skill_studied: "SKST",
+  education_school_opened: "EDOP",
+  education_school_closed: "EDCL",
+  education_application: "EDAP",
+  education_enrollment_ended: "EDEN",
+  education_attendance: "EDAT",
+  education_credential_awarded: "EDCR",
   workforce_recovery_job_floor_enforced: "WFJF",
 
   /* -- firms, goods, production -- */
