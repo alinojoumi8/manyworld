@@ -419,6 +419,17 @@ class ContextBuilder:
                 ctx["institutional_work"] = self._institutional_work(agent_row, tick)
         if self.e.ballots.active(tick):
             ctx["election_work"] = self.e.ballots.context(int(agent_row["id"]), tick)
+        if self.e.bank.funding_policy is not None:
+            ctx["bank_funding_policy"] = self.e.bank.funding_policy.model_dump()
+            startup = self.config.get("entrepreneurship", {})
+            ctx["bank_funding_policy"]["startup_authorization_required"] = bool(
+                startup.get("enabled", False) and tick >= max(0, int(startup.get("activation_tick", 0))))
+            if ctx.get("my_firm"):
+                ctx["bank_funding_policy"]["firm_bank_id"] = self.store.scalar(
+                    "SELECT a.bank_id FROM firms f JOIN accounts a ON a.id=f.account_id WHERE f.id=?",
+                    (ctx["my_firm"]["firm_id"],))
+                ctx["bank_funding_policy"]["firm_prior_pledged_cents"] = self.e.bank.prior_pledged_cents(
+                    "firm", ctx["my_firm"]["firm_id"])
         if (self.config.get("llm", {}).get("decision_policy") or {}).get("version") == POLICY_VERSION_V4:
             from .domain_observations import enrich_decision_context
             enrich_decision_context(self, agent_row, tick, ctx)
@@ -1886,6 +1897,8 @@ class ContextBuilder:
             pending.append({"id": int(ap["id"]), "amount_cents": int(ap["amount_cents"]),
                             "purpose": ap["purpose"], "borrower_income_cents": income,
                             "borrower_net_worth_cents": net_worth})
+            if self.e.bank.funding_policy is not None:
+                pending[-1]["cash_collateral_cents"] = (json.loads(ap["collateral_json"] or "{}") or {}).get("cash", 0)
         return {"tick": tick, "purpose": "credit_officer", "rng_seed": _seed(int(a["id"]), tick),
                 "agent": {"id": int(a["id"]), "name": a["name"], "role": "credit_officer"},
                 "policy_rate_bps": self.e.policy_rate_bps(), "pending_loan_apps": pending,
@@ -2551,6 +2564,10 @@ class ContextBuilder:
             lines.append("[CANDIDATE COUNTEROFFERS — COPY offer_id; ACCEPT, COUNTER, OR REJECT] "
                          + json.dumps(context["firm_job_offers"][:10],
                                       separators=(",", ":")))
+        if context.get("bank_funding_policy"):
+            lines.append("[OPT-IN BANK FUNDING] apply_loan requires the borrower's open deposit bank; "
+                         "cash_collateral_cents is an explicit unpaid pledge subject to underwriting. "
+                         + json.dumps(context["bank_funding_policy"], separators=(",", ":")))
         if context.get("pending_loan_apps"):
             lines.append("[LOAN APPLICATIONS — COPY id AS application_id] "
                          + json.dumps(context["pending_loan_apps"], separators=(",", ":")))

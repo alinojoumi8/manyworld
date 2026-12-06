@@ -24,7 +24,33 @@ def decision_summary(payload):
         "latency_ms": sum(c.get("latency_ms", 0) for c in calls)}
 
 
+def is_private_bank_funding_event(kind, payload):
+    """New underwriting receipts contain private borrower/account evidence."""
+    if kind in {"bank_underwriting", "bank_loan_payment", "bank_capital_liquidity_support"}:
+        return True
+    if isinstance(payload, dict) and ((kind == "loan_default" and "bank_after" in payload)
+            or (kind == "liquidity_support_requested" and ("bank_funding_regime" in payload
+                or "required_outflow_cents" in payload))):
+        return True
+    if isinstance(payload, dict) and kind in {"action_rejected", "participant_action_queued", "participant_action_replaced"}:
+        action = payload.get("action")
+        return (isinstance(action, dict) and action.get("type") == "apply_loan"
+                and "cash_collateral_cents" in action)
+    return False
+
+
 def observer_event_payload(kind, payload):
+    if is_private_bank_funding_event(kind, payload):
+        allowed = {
+            "bank_underwriting": ("bank_id", "regime", "reason"),
+            # The exact amount can itself reveal a fully exhausted capital wallet.
+            "bank_capital_liquidity_support": ("bank_id",),
+            "liquidity_support_requested": ("bank_id", "source"),
+            "loan_default": ("loan_id", "bank_id", "borrower_type", "borrower_id", "charged_off_cents",
+                             "recovered_cents", "net_charged_off_cents"),
+        }.get(kind, ("bank_id",))
+        return {**{k: payload[k] for k in allowed if isinstance(payload, dict) and k in payload},
+                "visibility": "private_bank_funding"}
     if kind in PRIVATE_EVENT_TYPES:
         return {"visibility": "aggregate_only"}
     if kind == "typed_decision":

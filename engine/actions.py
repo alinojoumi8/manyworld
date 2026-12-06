@@ -766,15 +766,21 @@ class ActionExecutor:
             return {"ok": False, "reason": "cross-currency deposit moves require the FX market"}
 
         # Liquidity check on the source bank — this is where a run bites.
+        funding_enabled = self.e.bank.funding_policy is not None
+        transfer_identity = (actor_id, int(src["id"]), to_bank)
         if from_bank and not self.e.bank.can_settle_outflow(from_bank, amount):
             shortfall = amount - self.e.bank.reserves(from_bank)
+            if funding_enabled:
+                shortfall += self.e.bank.clearing_overdraft_cents(from_bank)
             cb = self.e.central_bank_reserve_acct(source_currency)
             supported = False
             if cb is not None:
                 supported = self.e.bank.attempt_liquidity_support(
                     tick, from_bank, shortfall, cb,
                     require_authorized_decision=self.engine_semantics_version >= 6,
-                    phase=phase, source="deposit_transfer")
+                    phase=phase, source="deposit_transfer",
+                    required_outflow_cents=amount if funding_enabled else None,
+                    deposit_transfer_identity=transfer_identity if funding_enabled else None)
             if supported is None:
                 pending = self.e.bank.pending_liquidity_requests(
                     bank_id=from_bank, limit=1)
@@ -788,8 +794,14 @@ class ActionExecutor:
                 return {"ok": False, "reason": "bank_failed_during_run"}
 
         dest_acct = self._ensure_checking(actor_id, to_bank)
-        self.e.ledger.transfer(tick, int(src["id"]), dest_acct, amount, kind="deposit_move",
-                               memo=f"move to bank {to_bank}")
+        if funding_enabled and from_bank:
+            with self.store.savepoint("settled_deposit_transfer"):
+                self.e.ledger.transfer(tick, int(src["id"]), dest_acct, amount, kind="deposit_move",
+                                       memo=f"move to bank {to_bank}")
+                self.e.bank.complete_deposit_transfer_request(tick, from_bank, transfer_identity, phase=phase)
+        else:
+            self.e.ledger.transfer(tick, int(src["id"]), dest_acct, amount, kind="deposit_move",
+                                   memo=f"move to bank {to_bank}")
         # Point the agent's primary checking at the destination if the source is emptied.
         if self.e.ledger.balance(int(src["id"])) == 0:
             self.store.execute("UPDATE agents SET checking_account_id=? WHERE id=?", (dest_acct, actor_id))
@@ -1257,10 +1269,17 @@ class ActionExecutor:
 
     # ── credit: application + underwriting ───────────────────────────────────
     def _do_apply_loan(self, tick, actor_id, action, phase) -> dict:
+        policy = self.e.bank.funding_policy
+        pledge = action.get("cash_collateral_cents", 0)
+        if policy is not None and (type(pledge) is not int or pledge < 0
+                or type(action.get("amount")) is not int or type(action.get("bank_id")) is not int):
+            return {"ok": False, "reason": "bank, amount and cash collateral must be integer values"}
         bank_id = int(action.get("bank_id", 0))
         amount = int(action.get("amount", 0))
         if amount <= 0:
             return {"ok": False, "reason": "amount must be positive"}
+        if policy is not None and (amount > 1_000_000_000_000 or pledge > amount):
+            return {"ok": False, "reason": "amount or collateral exceeds lending limits"}
         bank = self.store.query_one(
             "SELECT status,currency_code FROM banks WHERE id=?", (bank_id,))
         if not bank or bank["status"] != "open":
@@ -1294,7 +1313,8 @@ class ActionExecutor:
         app_id = self.store.insert(
             "loan_applications", tick=tick, bank_id=bank_id, borrower_type=borrower_type,
             borrower_id=borrower_id, amount_cents=amount,
-            purpose=str(action.get("purpose", ""))[:120], status="pending")
+            purpose=str(action.get("purpose", ""))[:120], status="pending",
+            **({"collateral_json": json.dumps({"cash": pledge})} if policy is not None else {}))
         self.store.log_event(tick, "loan_application", {
             "application_id": app_id, "bank_id": bank_id, "borrower_id": borrower_id,
             "amount_cents": amount, "purpose": action.get("purpose", "")}, phase=phase,
@@ -1313,6 +1333,11 @@ class ActionExecutor:
                 "SELECT 1 FROM migrations WHERE agent_id=? AND status='pending'",
                 (int(app["borrower_id"]),))):
             return {"ok": False, "reason": "resolve the pending migration before loan approval"}
+        if self.e.bank.funding_policy is not None:
+            if self._agent(actor_id)["employer_id"] != app["bank_id"]:
+                return {"ok": False, "reason": "only the requested bank's officer may decide"}
+            if any(key in action and type(action[key]) is not int for key in ("rate_bps", "term_ticks")):
+                return {"ok": False, "reason": "rate and term must be integers"}
         bank = self.store.query_one("SELECT * FROM banks WHERE id=?", (app["bank_id"],))
         policy = _json(bank["risk_policy_json"], {})
         rate = int(action.get("rate_bps", policy.get("default_rate_bps", 900)))
@@ -1321,10 +1346,11 @@ class ActionExecutor:
         loan_id = self.e.bank.disburse_loan(
             tick, int(app["bank_id"]), app["borrower_type"], int(app["borrower_id"]),
             LoanTerms(int(app["amount_cents"]), rate, term), purpose=app["purpose"] or "",
-            collateral=_json(app["collateral_json"], {}))
+            collateral=_json(app["collateral_json"], {}), application_id=app_id)
         if loan_id is None:
             self.store.update("loan_applications", app_id, status="denied", decided_tick=tick)
-            return {"ok": False, "reason": "disbursement failed (liquidity)"}
+            return {"ok": False, "reason": ("disbursement rejected by underwriting"
+                            if self.e.bank.funding_policy is not None else "disbursement failed (liquidity)")}
         self.store.update("loan_applications", app_id, status="approved", decided_tick=tick,
                           rate_bps=rate, term_ticks=term, loan_id=loan_id)
         return {"ok": True, "loan_id": loan_id, "rate_bps": rate}
@@ -1333,9 +1359,11 @@ class ActionExecutor:
         if not self._is_credit_officer(actor_id):
             return {"ok": False, "reason": "only a credit officer can deny loans"}
         app_id = int(action.get("application_id", 0))
-        app = self.store.query_one("SELECT status FROM loan_applications WHERE id=?", (app_id,))
+        app = self.store.query_one("SELECT status,bank_id FROM loan_applications WHERE id=?", (app_id,))
         if not app or app["status"] != "pending":
             return {"ok": False, "reason": "application not pending"}
+        if self.e.bank.funding_policy is not None and self._agent(actor_id)["employer_id"] != app["bank_id"]:
+            return {"ok": False, "reason": "only the requested bank's officer may decide"}
         self.store.update("loan_applications", app_id, status="denied", decided_tick=tick)
         self.store.log_event(tick, "loan_denied", {
             "application_id": app_id, "reason": str(action.get("reason", ""))[:120]}, phase=phase)

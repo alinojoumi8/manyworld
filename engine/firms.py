@@ -566,6 +566,10 @@ class Firms:
             "SELECT * FROM loans WHERE borrower_type='firm' AND borrower_id=? AND status='active' "
             "ORDER BY id", (firm_id,))
         for loan in loans:
+            bank = getattr(self, "bank", None)
+            if bank is not None and bank.funding_policy is not None:
+                bank._default_loan(tick, loan, bankruptcy=True)
+                continue
             cash = self.ledger.balance(firm_acct)
             if cash <= 0:
                 break
@@ -581,7 +585,13 @@ class Firms:
         self.store.execute(
             "UPDATE employments SET status='ended', end_tick=? WHERE firm_id=? AND status='active'",
             (tick, firm_id))
-        self.store.execute("UPDATE agents SET employer_id=NULL WHERE employer_id=?", (firm_id,))
+        if getattr(self, "bank", None) is not None and self.bank.funding_policy is not None:
+            # Staff bank affiliation uses the same numeric employer_id namespace.
+            # A firm's bankruptcy must not dismiss a different institution's officer.
+            self.store.execute("UPDATE agents SET employer_id=NULL WHERE employer_id=? "
+                               "AND COALESCE(role,'')<>'credit_officer'", (firm_id,))
+        else:
+            self.store.execute("UPDATE agents SET employer_id=NULL WHERE employer_id=?", (firm_id,))
         # Wipe equity / delist.
         self.store.execute("DELETE FROM shares WHERE firm_id=?", (firm_id,))
         self.store.execute(

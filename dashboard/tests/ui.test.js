@@ -529,6 +529,10 @@ test("every coded kind holds a unique code and every uncoded kind says so", asyn
       construction_work_contributed: "CWCT",
       construction_project_cancelled: "CCAN",
       construction_project_completed: "CCMP",
+      bank_underwriting: "BKUR",
+      bank_capital_liquidity_support: "BKLS",
+      bank_loan_payment: "BKPY",
+      liquidity_support_satisfied: "LQSF",
     };
     const assigned = [];
     for (const [kind, code] of Object.entries(disambiguated)) {

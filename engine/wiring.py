@@ -19,6 +19,7 @@ from .civic_authority import CivicAuthority
 from .cognition import CognitionEconomy
 from .construction import ConstructionEconomy
 from .credit import Bank
+from .bank_funding import FundingPolicy
 from .daily_time import DailyTime
 from .education import Education
 from .production_network import ProductionNetwork
@@ -85,6 +86,7 @@ def wire_core_institutions(
         economy.ledger,
         local_currency_action_surfaces=local_currency_action_surfaces,
         engine_semantics_version=semantics,
+        funding_policy=FundingPolicy.from_config(config, semantics),
     )
     economy.firms = Firms(
         store,
@@ -175,6 +177,7 @@ def wire_civic_and_estate_services(economy: Any, config: dict) -> None:
 
 def bind_cross_subsystem_hooks(economy: Any) -> None:
     """Attach deterministic cross-subsystem collaborators and ledger hooks."""
+    economy.firms.bank = economy.bank
     economy.firms.daily_time = economy.daily_time
     economy.firms.production_network = economy.production_network
     economy.firms.earned_wages = economy.earned_wages

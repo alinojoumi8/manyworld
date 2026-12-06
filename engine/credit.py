@@ -14,8 +14,10 @@ import math
 from dataclasses import dataclass
 from typing import Optional
 
+from .bank_funding import FIRM_OPERATING_KINDS, FundingPolicy, ceiling_ratio, funding_requirements, lendable_capacity_cents
 from .ledger import Ledger, Leg, SYS_LOSS
 from .local_participation import is_local
+from .semantics import BANK_FUNDING_SEMANTICS_VERSION
 from .store import Store, load_json
 
 
@@ -30,11 +32,14 @@ class LoanTerms:
 class Bank:
     def __init__(self, store: Store, ledger: Ledger, *,
                  local_currency_action_surfaces: bool = False,
-                 engine_semantics_version: int = 2):
+                 engine_semantics_version: int = 2, funding_policy: FundingPolicy | None = None):
         self.store = store
         self.ledger = ledger
         self.local_currency_action_surfaces = bool(local_currency_action_surfaces)
         self.engine_semantics_version = int(engine_semantics_version)
+        if funding_policy is not None and self.engine_semantics_version < BANK_FUNDING_SEMANTICS_VERSION:
+            raise ValueError("bank_funding requires Semantics 25")
+        self.funding_policy = funding_policy
 
     # ── queries ──────────────────────────────────────────────────────────────
     def get(self, bank_id: int):
@@ -76,7 +81,12 @@ class Bank:
         return max(1, math.ceil(principal * factor))
 
     def disburse_loan(self, tick: int, bank_id: int, borrower_type: str, borrower_id: int,
-                      terms: LoanTerms, purpose: str = "", collateral: Optional[dict] = None) -> Optional[int]:
+                      terms: LoanTerms, purpose: str = "", collateral: Optional[dict] = None,
+                      *, application_id: int | None = None) -> Optional[int]:
+        if self.funding_policy is not None:
+            with self.store.savepoint("underwritten_loan"):
+                return self._underwritten_loan(tick, bank_id, borrower_type, borrower_id,
+                                                terms, purpose, collateral or {}, application_id)
         b = self.get(bank_id)
         if not b or b["status"] != "open":
             return None
@@ -98,7 +108,12 @@ class Bank:
                 importance=1.5)
             return None
 
-        self.ledger.post(tick, "loan_disburse", [
+        return self._originate(tick, bank_id, borrower_type, borrower_id, terms,
+                               purpose, collateral, borrower_acct, reserve_acct)[0]
+
+    def _originate(self, tick, bank_id, borrower_type, borrower_id, terms,
+                   purpose, collateral, borrower_acct, reserve_acct):
+        transaction = self.ledger.post(tick, "loan_disburse", [
             Leg(borrower_acct, terms.amount_cents, "loan proceeds"),
             Leg(reserve_acct, -terms.amount_cents, "loan funded from reserves"),
         ], memo=f"loan to {borrower_type}:{borrower_id}")
@@ -117,7 +132,219 @@ class Bank:
             "borrower_id": borrower_id, "amount_cents": terms.amount_cents,
             "rate_bps": terms.rate_bps, "term_ticks": terms.term_ticks, "purpose": purpose},
             phase="EXECUTION", subject_type=borrower_type, subject_id=borrower_id, importance=2.0)
+        return loan_id, transaction
+
+    def funding_snapshot(self, bank_id: int) -> dict:
+        """Cash stocks, deposit claims and active principal (not GAAP equity)."""
+        bank = self.get(bank_id)
+        return {"reserves_cents": self.reserves(bank_id),
+                "deposit_cents": self.deposits(bank_id),
+                "active_principal_cents": self.outstanding_loans(bank_id),
+                "capital_cash_cents": self.ledger.balance(bank["equity_account_id"]),
+                "clearing_payable_cents": self.clearing_overdraft_cents(bank_id)}
+
+    def lendable_capacity_cents(self, bank_id: int) -> int:
+        """Read-only stock capacity for prepared credit approval choices."""
+        bank = self.get(bank_id)
+        policy = self.funding_policy
+        if policy is None or not bank or bank["status"] != "open":
+            return 0
+        return lendable_capacity_cents(self.funding_snapshot(bank_id), bank["reserve_requirement_bps"], policy)
+
+    def funding_shortfall(self, bank_id: int) -> int:
+        """Current signed reserve-floor shortfall for opt-in funding rules."""
+        bank = self.get(bank_id)
+        return (ceiling_ratio(self.deposits(bank_id), bank["reserve_requirement_bps"])
+                + self.clearing_overdraft_cents(bank_id) - self.reserves(bank_id))
+
+    def live_liquidity_shortfall(self, request: dict) -> int:
+        bank_id = request["bank_id"]
+        if request["source"] == "deposit_transfer":
+            # The outflow, not the overnight reserve floor, is the obligation.
+            required = request.get("required_outflow_cents", request["reserves_cents"] + request["shortfall_cents"])
+            identity = self._deposit_transfer_identity(request["request_event_id"])
+            if identity is not None:
+                actor, account, destination = identity
+                balance = self.store.scalar(
+                    "SELECT a.balance_cents FROM accounts a JOIN agents g ON g.id=a.owner_id "
+                    "JOIN banks d ON d.id=? AND d.status='open' AND d.currency_code=a.currency_code "
+                    "WHERE a.id=? AND a.owner_type='agent' AND g.id=? AND g.alive=1 "
+                    "AND a.kind='checking' AND a.bank_id=?", (destination, account, actor, bank_id))
+                # The requested transfer is no longer valid if its source or
+                # destination disappeared; cash spent meanwhile limits its need.
+                required = min(required, max(0, int(balance or 0)))
+            if required <= 0:
+                return 0
+            return required - (self.reserves(bank_id) - self.clearing_overdraft_cents(bank_id))
+        return self.funding_shortfall(bank_id)
+
+    def resolve_satisfied_liquidity_request(self, tick: int, bank_id: int, *, phase: str) -> bool:
+        """Retire a distress request only when its specific live need is met."""
+        if self.funding_policy is None:
+            return False
+        with self.store.savepoint("satisfied_liquidity_request"):
+            requests = self.pending_liquidity_requests(bank_id=bank_id, limit=1)
+            if not requests or self.live_liquidity_shortfall(requests[0]) > 0:
+                return False
+            self._retire_liquidity_request(tick, bank_id, requests[0]["request_event_id"], phase=phase)
+            return True
+
+    def _retire_liquidity_request(self, tick: int, bank_id: int, event_id: int, *, phase: str) -> None:
+        self.store.execute("UPDATE liquidity_support_requests SET status='satisfied',decided_tick=? "
+                           "WHERE request_event_id=? AND status='pending'", (tick, event_id))
+        self.store.log_event(tick, "liquidity_support_satisfied", {"bank_id":bank_id,
+            "request_event_id":event_id, "current_shortfall_cents":0}, phase=phase,
+            subject_type="bank", subject_id=bank_id)
+
+    def _deposit_transfer_identity(self, event_id: int) -> list[int] | None:
+        payload = load_json(self.store.scalar("SELECT payload_json FROM events WHERE id=?", (event_id,)), {})
+        return payload.get("deposit_transfer_identity")
+
+    def complete_deposit_transfer_request(self, tick: int, bank_id: int,
+                                          transfer_identity: tuple[int, int, int], *, phase: str) -> None:
+        """A successful settlement discharges its specific outflow request.
+
+        A successful same-customer/source/destination retry supersedes the old
+        amount; another customer's transfer cannot discharge it.
+        Called within the same savepoint as the actual ledger transfer.
+        """
+        if self.funding_policy is None:
+            return
+        requests = self.pending_liquidity_requests(bank_id=bank_id, limit=1)
+        if not requests or requests[0]["source"] != "deposit_transfer":
+            return
+        request = requests[0]
+        event_id = request["request_event_id"]
+        if self._deposit_transfer_identity(event_id) == list(transfer_identity):
+            self._retire_liquidity_request(tick, bank_id, event_id, phase=phase)
+
+    def capital_liquidity_support(self, tick: int, bank_id: int, shortfall: int) -> int:
+        """Use only spare capital cash for the nightly reserve-floor shortfall."""
+        policy = self.funding_policy
+        bank = self.get(bank_id)
+        if (policy is None or policy.regime != "capital_supplemented"
+                or shortfall <= 0 or not bank or bank["status"] != "open"):
+            return 0
+        with self.store.savepoint("capital_liquidity_support"):
+            before = self.funding_snapshot(bank_id)
+            floor = ceiling_ratio(before["active_principal_cents"], policy.min_capital_buffer_bps)
+            actual_shortfall = (ceiling_ratio(before["deposit_cents"], bank["reserve_requirement_bps"])
+                                + before["clearing_payable_cents"] - before["reserves_cents"])
+            amount = min(shortfall, max(0, actual_shortfall), max(0, before["capital_cash_cents"]-floor))
+            if amount:
+                transaction = self.ledger.transfer(tick, bank["equity_account_id"], bank["reserve_account_id"],
+                                                   amount, kind="bank_capital_liquidity_support")
+                settled = self.settle_clearing_overdraft(tick, bank_id)
+                self.store.log_event(tick, "bank_capital_liquidity_support", {
+                    "bank_id":bank_id, "requested_shortfall_cents":shortfall, "amount_cents":amount,
+                    "capital_floor_cents":floor, "transaction_id":transaction,
+                    "settled_clearing_cents":settled, "before":before, "after":self.funding_snapshot(bank_id)}, phase="NIGHT_CLOSE",
+                    subject_type="bank", subject_id=bank_id)
+            return amount
+
+    def _underwritten_loan(self, tick, bank_id, borrower_type, borrower_id, terms, purpose, collateral, application_id):
+        policy = self.funding_policy
+        assert policy is not None
+        bank = self.get(bank_id)
+        evidence = {"regime": policy.regime, "bank_id": bank_id,
+                    "borrower_type": borrower_type, "borrower_id": borrower_id,
+                    "application_id": application_id, "amount_cents": terms.amount_cents, "rate_bps": terms.rate_bps,
+                    "term_ticks": terms.term_ticks, "payment_interval_ticks": terms.payment_interval_ticks}
+
+        def record(reason, **extra):
+            self.store.log_event(tick, "bank_underwriting", {**evidence, "reason": reason, **extra},
+                                 phase="EXECUTION", subject_type="bank", subject_id=bank_id)
+
+        if not bank or bank["status"] != "open":
+            record("bank_unavailable")
+            return None
+        if (any(type(value) is not int for value in (terms.amount_cents, terms.rate_bps,
+                                                     terms.term_ticks, terms.payment_interval_ticks))
+                or not 0 < terms.amount_cents <= 1_000_000_000_000
+                or not 0 <= terms.rate_bps <= 30_000
+                or terms.payment_interval_ticks != 30
+                or not 30 <= terms.term_ticks <= 3600
+                or terms.term_ticks % 30):
+            record("invalid_terms")
+            return None
+        borrower_acct = self._borrower_account(borrower_type, borrower_id)
+        account = self.store.query_one("SELECT * FROM accounts WHERE id=?", (borrower_acct,))
+        active = (self.store.scalar("SELECT alive FROM agents WHERE id=?", (borrower_id,))
+                  if borrower_type == "agent" else self.store.scalar(
+                      "SELECT status IN ('private','listed') FROM firms WHERE id=?", (borrower_id,)))
+        if (not active or not account or account["bank_id"] != bank_id
+                or account["kind"] not in ("checking", "savings")
+                or not self._account_uses_bank_currency(bank, borrower_acct)):
+            record("borrower_must_have_active_same_bank_deposit")
+            return None
+        state = self.funding_snapshot(bank_id)
+        evidence.update(state, borrower_account_id=borrower_acct,
+                        borrower_cash_cents=account["balance_cents"])
+        existing = self.store.query("SELECT * FROM loans WHERE borrower_type=? AND borrower_id=? AND status='active' ORDER BY id",
+                                    (borrower_type, borrower_id))
+        pledged = self._pledged_cash_cents(existing)
+        pledge = collateral.get("cash", 0)
+        required_pledge = ceiling_ratio(terms.amount_cents, policy.min_cash_collateral_bps)
+        evidence.update(prior_pledged_cents=pledged, requested_cash_collateral_cents=pledge,
+                        required_cash_collateral_cents=required_pledge)
+        if (type(pledge) is not int or pledge < required_pledge or pledge > terms.amount_cents
+                or pledge > max(0, account["balance_cents"] - pledged)):
+            record("insufficient_cash_collateral")
+            return None
+        if any(row["missed_payments"] for row in existing):
+            record("existing_arrears")
+            return None
+        payment = self.amortized_payment(terms.amount_cents, terms.rate_bps, terms.term_ticks // 30)
+        service = payment + sum(row["payment_cents"] for row in existing)
+        if borrower_type == "firm":
+            marks = ",".join("?" for _ in FIRM_OPERATING_KINDS)
+            net = int(self.store.scalar(
+                "SELECT COALESCE(SUM(e.delta_cents),0) FROM ledger_entries e JOIN transactions t ON t.id=e.txn_id "
+                f"WHERE e.account_id=? AND e.tick>=? AND e.tick<? AND t.kind IN ({marks})",
+                (borrower_acct, max(1, tick-policy.firm_cash_flow_window_ticks), tick, *FIRM_OPERATING_KINDS)))
+            evidence.update(operating_cash_flow_cents=net, operating_window_ticks=policy.firm_cash_flow_window_ticks,
+                            scheduled_debt_service_cents=service,
+                            min_coverage_bps=policy.min_firm_debt_service_coverage_bps)
+            if (policy.min_firm_debt_service_coverage_bps and net * 30 * 10_000 <
+                    service * policy.firm_cash_flow_window_ticks * policy.min_firm_debt_service_coverage_bps):
+                record("insufficient_operating_cash_flow")
+                return None
+        floor, funding, capital_floor = funding_requirements(
+            state, bank["reserve_requirement_bps"], policy.min_capital_buffer_bps, terms.amount_cents)
+        evidence.update(projected_reserve_floor_cents=floor, required_capital_funding_cents=funding,
+                        projected_capital_floor_cents=capital_floor)
+        if funding > 0 and policy.regime == "reserves_only":
+            record("insufficient_reserves")
+            return None
+        if state["capital_cash_cents"] - funding < capital_floor:
+            record("insufficient_capital_buffer")
+            return None
+        funding_txn = None
+        if funding:
+            funding_txn = self.ledger.transfer(tick, bank["equity_account_id"], bank["reserve_account_id"],
+                                               funding, kind="bank_capital_funding")
+        loan_id, transaction = self._originate(tick, bank_id, borrower_type, borrower_id, terms,
+                                                purpose, {"cash": pledge}, borrower_acct, bank["reserve_account_id"])
+        after = self.funding_snapshot(bank_id)
+        expected = {**state, "reserves_cents":state["reserves_cents"] + funding - terms.amount_cents,
+                    "deposit_cents":state["deposit_cents"] + terms.amount_cents,
+                    "active_principal_cents":state["active_principal_cents"] + terms.amount_cents,
+                    "capital_cash_cents":state["capital_cash_cents"] - funding}
+        if after != expected:
+            raise RuntimeError("bank funding failed cash and principal reconciliation")
+        record("approved", loan_id=loan_id, disbursement_transaction_id=transaction,
+               funding_transaction_id=funding_txn, after=after)
         return loan_id
+
+    @staticmethod
+    def _pledged_cash_cents(loans) -> int:
+        return sum(min(max(0, int((load_json(row["collateral_json"], {}) or {}).get("cash", 0))),
+                       max(0, row["outstanding_cents"])) for row in loans)
+
+    def prior_pledged_cents(self, borrower_type: str, borrower_id: int) -> int:
+        return self._pledged_cash_cents(self.store.query(
+            "SELECT collateral_json,outstanding_cents FROM loans WHERE borrower_type=? AND borrower_id=? "
+            "AND status='active' ORDER BY id", (borrower_type, borrower_id)))
 
     def _borrower_account(self, borrower_type: str, borrower_id: int) -> Optional[int]:
         if borrower_type == "agent":
@@ -138,7 +365,11 @@ class Bank:
         due = self.store.query(
             "SELECT * FROM loans WHERE status='active' AND next_due_tick <= ?", (tick,))
         for loan in due:
-            self._process_one_payment(tick, loan)
+            if self.funding_policy is not None:
+                with self.store.savepoint("underwritten_loan_payment"):
+                    self._process_one_payment(tick, loan)
+            else:
+                self._process_one_payment(tick, loan)
 
     def _process_one_payment(self, tick: int, loan) -> None:
         loan_id = int(loan["id"])
@@ -147,7 +378,7 @@ class Bank:
         equity_acct = int(bank["equity_account_id"])
         borrower_acct = self._borrower_account(loan["borrower_type"], int(loan["borrower_id"]))
         currency_mismatch = (
-            self.local_currency_action_surfaces
+            (self.local_currency_action_surfaces or self.funding_policy is not None)
             and
             borrower_acct is not None
             and not self._account_uses_bank_currency(bank, borrower_acct))
@@ -182,12 +413,19 @@ class Bank:
             legs.append(Leg(reserve_acct, principal_part, "principal repaid"))
         if interest:
             legs.append(Leg(equity_acct, interest, "interest income"))
-        self.ledger.post(tick, "loan_payment", legs, memo=f"loan {loan_id} payment")
+        transaction = self.ledger.post(tick, "loan_payment", legs, memo=f"loan {loan_id} payment")
 
         new_out = outstanding - principal_part
         status = "paid" if new_out <= 0 else "active"
         self.store.update("loans", loan_id, outstanding_cents=new_out, missed_payments=0,
                           next_due_tick=tick + int(loan["payment_interval_ticks"]), status=status)
+        if self.funding_policy is not None:
+            self.store.log_event(tick, "bank_loan_payment", {
+                "loan_id": loan_id, "bank_id": int(loan["bank_id"]), "transaction_id": transaction,
+                "borrower_account_id": borrower_acct, "principal_cents": principal_part,
+                "interest_cents": interest, "remaining_principal_cents": new_out,
+                "after": self.funding_snapshot(int(loan["bank_id"]))}, phase="NIGHT_CLOSE",
+                subject_type="bank", subject_id=int(loan["bank_id"]))
         if status == "paid":
             self.store.log_event(tick, "loan_paid", {"loan_id": loan_id},
                                  phase="NIGHT_CLOSE", subject_type=loan["borrower_type"],
@@ -197,24 +435,28 @@ class Bank:
         r = (int(loan["rate_bps"]) / 10000.0) * (int(loan["payment_interval_ticks"]) / 365.0)
         return int(round(int(loan["outstanding_cents"]) * r))
 
-    def _default_loan(self, tick: int, loan) -> None:
+    def _default_loan(self, tick: int, loan, *, bankruptcy: bool = False) -> None:
         loan_id = int(loan["id"])
         bank = self.get(int(loan["bank_id"]))
         reserve_acct = int(bank["reserve_account_id"])
         outstanding = int(loan["outstanding_cents"])
         recovered = 0
+        recovery_txn = None
+        loss_txn = None
         collateral = load_json(loan["collateral_json"], {}) or {}
         borrower_acct = self._borrower_account(loan["borrower_type"], int(loan["borrower_id"]))
-        if (self.local_currency_action_surfaces and borrower_acct is not None
+        if ((self.local_currency_action_surfaces or self.funding_policy is not None) and borrower_acct is not None
                 and not self._account_uses_bank_currency(bank, borrower_acct)):
             borrower_acct = None
 
         # Cash-collateral seizure (up to outstanding).
-        if collateral.get("cash") and borrower_acct is not None:
-            seize = min(int(collateral["cash"]), outstanding, self.ledger.balance(borrower_acct))
+        if (bankruptcy or collateral.get("cash")) and borrower_acct is not None:
+            limit = outstanding if bankruptcy else int(collateral["cash"])
+            seize = min(limit, outstanding, self.ledger.balance(borrower_acct))
             if seize > 0:
-                self.ledger.transfer(tick, borrower_acct, reserve_acct, seize,
-                                     kind="collateral_seizure", memo=f"seize collateral loan {loan_id}")
+                recovery_txn = self.ledger.transfer(tick, borrower_acct, reserve_acct, seize,
+                                     kind="bankruptcy_recovery" if bankruptcy else "collateral_seizure",
+                                     memo=f"recover loan {loan_id}" if bankruptcy else f"seize collateral loan {loan_id}")
                 recovered += seize
 
         charged_off = outstanding - recovered
@@ -225,11 +467,11 @@ class Bank:
             loss_acct = self.ledger.system_account(
                 SYS_LOSS, currency_code=currency_code)
             equity_debit = charged_off
-            if self.ledger.enforce_non_negative_balances and not self.ledger.allow_negative_equity:
+            if self.funding_policy is not None or (self.ledger.enforce_non_negative_balances and not self.ledger.allow_negative_equity):
                 equity_debit = min(charged_off, max(0, self.ledger.balance(equity_acct)))
             ledger_charged_off = equity_debit
             if equity_debit > 0:
-                self.ledger.post(tick, "loan_loss_chargeoff", [
+                loss_txn = self.ledger.post(tick, "loan_loss_chargeoff", [
                     Leg(equity_acct, -equity_debit, "unrecovered loan principal"),
                     Leg(loss_acct, equity_debit, "loan principal written off"),
                 ], memo=f"charge off loan {loan_id}")
@@ -242,6 +484,11 @@ class Bank:
             payload["net_charged_off_cents"] = charged_off
             if ledger_charged_off != charged_off:
                 payload["ledger_charged_off_cents"] = ledger_charged_off
+        if self.funding_policy is not None:
+            payload.update(recovery_transaction_id=recovery_txn, chargeoff_transaction_id=loss_txn,
+                           outstanding_before_cents=outstanding, ledger_charged_off_cents=ledger_charged_off,
+                           unabsorbed_loss_cents=charged_off-ledger_charged_off,
+                           bank_after=self.funding_snapshot(int(loan["bank_id"])), bankruptcy=bankruptcy)
         self.store.log_event(tick, "loan_default", payload,
             phase="NIGHT_CLOSE", subject_type=loan["borrower_type"],
             subject_id=int(loan["borrower_id"]), importance=3.0)
@@ -291,7 +538,9 @@ class Bank:
             self, tick: int, bank_id: int, shortfall_cents: int,
             central_bank_reserve_acct: int, lolr_decider=None, *,
             require_authorized_decision: bool = False,
-            phase: str = "NIGHT_CLOSE", source: str = "night_close") -> Optional[bool]:
+            phase: str = "NIGHT_CLOSE", source: str = "night_close",
+            required_outflow_cents: int | None = None,
+            deposit_transfer_identity: tuple[int, int, int] | None = None) -> Optional[bool]:
         """Try interbank support, then resolve or queue a central-bank request.
 
         Legacy callers still receive a boolean and retain the historical
@@ -328,7 +577,9 @@ class Bank:
             "WHERE ob.id<>? AND ob.status='open' AND reserve.currency_code=? "
             "ORDER BY ob.id", (bank_id, currency_code))
         for ob in others:
-            surplus = self.reserves(int(ob["id"])) - self.deposits(int(ob["id"])) // 10
+            donor = int(ob["id"])
+            surplus = (-self.funding_shortfall(donor) if self.funding_policy is not None else
+                       self.reserves(donor) - self.deposits(donor) // 10)
             lend = min(shortfall_cents, max(0, surplus))
             if lend > 0:
                 self.ledger.transfer(tick, int(ob["reserve_account_id"]), reserve_acct, lend,
@@ -346,7 +597,9 @@ class Bank:
         solvent = (net_reserves + self.outstanding_loans(bank_id)) >= self.deposits(bank_id)
         if require_authorized_decision:
             request_event_id = self.request_liquidity_support(
-                tick, bank_id, shortfall_cents, phase=phase, source=source)
+                tick, bank_id, shortfall_cents, phase=phase, source=source,
+                required_outflow_cents=required_outflow_cents,
+                deposit_transfer_identity=deposit_transfer_identity)
             if not staffed:
                 request = self.pending_liquidity_request(request_event_id)
                 if request is not None:
@@ -374,7 +627,8 @@ class Bank:
 
     def request_liquidity_support(
             self, tick: int, bank_id: int, shortfall_cents: int, *,
-            phase: str, source: str) -> int:
+            phase: str, source: str, required_outflow_cents: int | None = None,
+            deposit_transfer_identity: tuple[int, int, int] | None = None) -> int:
         """Persist one immutable, bounded distress request per open bank."""
         existing = self.store.scalar(
             "SELECT request_event_id FROM liquidity_support_requests "
@@ -399,6 +653,12 @@ class Bank:
                     "loan_assets_cents": loan_assets,
                     "solvent": (net_reserves + loan_assets) >= deposits,
                     "source": str(source)[:40],
+                    **({"bank_funding_regime":self.funding_policy.regime} if self.funding_policy is not None else {}),
+                    **({"required_outflow_cents":required_outflow_cents} if self.funding_policy is not None
+                       and source == "deposit_transfer" and required_outflow_cents is not None else {}),
+                    **({"deposit_transfer_identity":deposit_transfer_identity}
+                       if self.funding_policy is not None and source == "deposit_transfer"
+                       and required_outflow_cents is not None and deposit_transfer_identity is not None else {}),
                 }, phase=phase, subject_type="bank", subject_id=int(bank_id),
                 importance=4.0)
             self.store.insert(
@@ -447,6 +707,8 @@ class Bank:
                 "loan_assets_cents": int(payload.get("loan_assets_cents", 0)),
                 "solvent": bool(payload.get("solvent", False)),
                 "source": str(payload.get("source", "")),
+                **({"required_outflow_cents":int(payload["required_outflow_cents"])}
+                   if "required_outflow_cents" in payload else {}),
             })
         return pending
 
@@ -521,6 +783,11 @@ class Bank:
             return {"ok": False, "reason": "liquidity request is missing or already resolved"}
         bank_id = int(request["bank_id"])
         amount = int(request["shortfall_cents"])
+        if self.funding_policy is not None:
+            if self.resolve_satisfied_liquidity_request(tick, bank_id, phase=phase):
+                return {"ok": False, "reason": "liquidity request already satisfied"}
+            # A partial self-funded recovery cannot justify the old larger loan.
+            amount = min(amount, max(0, self.live_liquidity_shortfall(request)))
         if amount <= 0:
             return {"ok": False, "reason": "liquidity request has an invalid amount"}
         normalized = str(decision).strip().lower()

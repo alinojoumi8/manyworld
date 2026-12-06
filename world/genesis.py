@@ -149,7 +149,7 @@ class Genesis:
                 Leg(int(b["reserve_account_id"]), target, "initial reserves"),
                 Leg(ext, -target, "reserve endowment"),
             ], memo=f"endow reserves bank {bid}")
-            if getattr(self.e, "kernel_v2", False):
+            if getattr(self.e, "kernel_v2", False) or self.e.bank.funding_policy is not None:
                 eq_ratio = float(self.config.get("banks", {}).get("initial_equity_ratio", 0.10))
                 eq_target = max(1_000_000, int(deposits * eq_ratio))
                 self.e.ledger.post(0, "equity_endowment", [

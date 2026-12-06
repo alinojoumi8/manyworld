@@ -175,6 +175,7 @@ See [the deployment guide](hostinger-vps.md). Public hosted rollout gates remain
 | Semantics 22 / schema 31 | Funded finite-time school, tuition, attendance, credentials and job requirements | Opt-in W6 acceptance merged in #162 | [Education guide](semantics22-education.md); Semantics 21 remains reserved and unsupported. |
 | Semantics 23 / schema 32 | Physical supplier purchases, recipes, finite source stock, purchased durable capital and reconciled output | Prospective opt-in W7 production slice | [Production-network guide](semantics23-production-network.md). |
 | Semantics 24 / schema 33 | Material-backed urban projects, paid household-day rental occupancy and historical supply projections | Prospective opt-in W7 housing slice | [Housing and construction guide](semantics24-housing-construction.md); no empirical rent or commute claim. |
+| Semantics 25 / schema 33 | Explicit reserve-only versus capital-supplemented cash funding, loan-book buffers, collateral and operating cash coverage | Prospective opt-in W8 credit slice | [Bank funding guide](semantics25-bank-funding.md); no regulatory equity or empirical forecast claim. |
 | Schemas 26–27 | 26 reserved for an unregistered population draft; 27 adds separate urban construction with hash-contract-v9 | Additive development migrations | No new engine semantics; historical runs retain their recorded contracts. |
 
 Adjacent implemented boundaries that do not create another engine semantics

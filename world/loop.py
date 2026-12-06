@@ -1460,6 +1460,9 @@ class World:
                 - self.economy.bank.clearing_overdraft_cents(bid)
             )
             shortfall = required - net_reserves
+            if self.economy.bank.funding_policy is not None:
+                shortfall = self.economy.bank.funding_shortfall(bid)
+                shortfall -= self.economy.bank.capital_liquidity_support(tick, bid, shortfall)
             if shortfall > 0:
                 supported = False
                 if cb is not None:
@@ -1472,6 +1475,11 @@ class World:
                 # legacy denial or missing central bank fails immediately.
                 if supported is False:
                     self.economy.bank.fail_bank(tick, bid)
+        if self.economy.bank.funding_policy is not None:
+            # A later bank's interbank support must not invalidate an earlier
+            # decision to retire a now-funded request. Check all live needs last.
+            for row in self.store.query("SELECT id FROM banks WHERE status='open' ORDER BY id"):
+                self.economy.bank.resolve_satisfied_liquidity_request(tick, row["id"], phase="NIGHT_CLOSE")
 
     def _phase_market(self, tick: int) -> None:
         self.economy.households.provision_children(tick)
