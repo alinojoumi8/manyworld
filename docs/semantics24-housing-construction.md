@@ -79,7 +79,8 @@ The City List shows a keyboard-accessible, historical regional rental supply
 table: completed rental homes, paid days, actual evening occupancy, unbooked
 homes and settled rent in explicit currency cents. The authorized project
 inspector shows physical units required/consumed, supplier payment and the
-quoted rent. Private peripheral projects retain regional aggregation.
+quoted rent. Private peripheral projects retain regional aggregation; public map presence
+omits peripheral tenants’ exact named rental-home locations.
 The new rental supply totals do not contain tenant, household, account or
 transaction identifiers. Actor decision contexts offer only feasible local
 quotes, and public decision receipts omit private terms and payment references.

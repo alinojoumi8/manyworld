@@ -705,3 +705,31 @@ def test_remote_firm_controller_can_specify_terms_but_cannot_perform_work(world)
     assert world.runtime.executor.execute_action(2,owner,action)["ok"]
     assert e.construction.decision_context(owner,3)["eligible_actions"][0]["type"]=="apply_construction_permit"
     assert e.construction._work_action(owner,5,e.construction._project(project)) is None
+
+
+def test_peripheral_renter_presence_is_hidden_from_public_legacy_map(world):
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from server.v2_api import install_v2_routes
+
+    e,s = world.economy,world.store
+    s.update("agents", 18, population_tier="core", pinned_core=1)
+    s.update("agents", 17, population_tier="periphery", pinned_core=0)
+    project = _propose(world)["project_id"]
+    assert _terms(world,project)["ok"]
+    _fund(world,project)
+    home = _work(world,project)["place_id"]
+    e.city.establish_effective_presence(5)
+    assert _rent(world,project)["ok"]
+    e.city.finalize_housing(5)
+    s.set_meta(tick=5)
+    assert any(row["agent_id"]==17 and row["place_id"]==home for row in e.city.map_presence(5,public=False))
+    assert not any(row["agent_id"]==17 and row["place_id"]==home for row in e.city.map_presence(5,public=True))
+    app=FastAPI()
+    install_v2_routes(app,world,SimpleNamespace(hosted_safe=False))
+    with TestClient(app) as client:
+        response=client.get("/api/v2/map").json()
+        assert any(row["id"]==home for row in response["places"])
+        assert not any(row["agent_id"]==17 and row["place_id"]==home for row in response["presence"])
+    assert build_construction_projects(s,as_of_tick=5)["housing_supply"][0]["occupied_homes"]==1

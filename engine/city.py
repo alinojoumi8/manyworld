@@ -2670,9 +2670,20 @@ class City:
         )
         if not public:
             return [dict(row) for row in rows]
+        private_rental_presence: set[tuple[int, int]] = set()
+        if self.engine_semantics_version >= 24:
+            # Peripheral tenants remain represented by regional occupancy,
+            # not named agent/place pairs in either public map endpoint.
+            private_rental_presence = {(row["agent_id"], row["place_id"]) for row in self.store.query(
+                "SELECT ep.agent_id,ep.place_id FROM effective_presence ep "
+                "JOIN agents a ON a.id=ep.agent_id JOIN construction_projects p ON p.place_id=ep.place_id "
+                "JOIN construction_material_terms t ON t.project_id=p.id "
+                "WHERE ep.tick=? AND ep.slot='evening' AND t.daily_rent_cents IS NOT NULL "
+                "AND COALESCE(a.population_tier,'periphery')<>'core' AND COALESCE(a.pinned_core,0)<>1", (tick,))}
         visible = [
             dict(row) for row in rows
             if row["place_kind"] != "licensing_office"
+            and (row["agent_id"], row["place_id"]) not in private_rental_presence
         ]
         for row in self.store.query(
                 "SELECT ep.slot,ep.place_id,p.name AS place_name,p.kind AS place_kind,"
