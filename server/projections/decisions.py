@@ -44,12 +44,18 @@ _FIRM_FINANCE_PROVENANCE = {
     "firm_disclosure_published": {"ledger_entry_frontier"},
     "trade": {"trade_id", "transaction_id", "buyer_account_id", "seller_account_id"},
     "vc_funded": {"transaction_id"},
-    "merger_closed": {"settlement_payouts", "closing_shares", "ownership_frontiers"},
+    "merger_closed": {"settlement_payouts", "closing_shares", "ownership_frontiers", "transaction_id"},
 }
 
 
 def is_private_firm_finance_event(kind, payload):
-    return isinstance(payload, dict) and bool(_FIRM_FINANCE_PROVENANCE.get(kind, set()) & payload.keys())
+    if not isinstance(payload, dict):
+        return False
+    if kind == "merger_closed":
+        # Legacy merger events already had transaction_id; preserve their
+        # observer contract, only redact the new versioned receipt shape.
+        return bool({"settlement_payouts", "ownership_frontiers", "closing_shares"} & payload.keys())
+    return bool(_FIRM_FINANCE_PROVENANCE.get(kind, set()) & payload.keys())
 
 
 def redact_firm_finance_provenance(kind, payload):

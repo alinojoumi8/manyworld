@@ -44,7 +44,9 @@ as issuer funding, and reconstructs per-holder quantities. At the terminal
 committed day it compares with the actual cap table, outstanding shares,
 issuer cash and active principal. It rejects duplicate cash references,
 unrecognized share movements and settlement accounts belonging to other
-holders. A missing or contradictory receipt is an
+holders. The receipt verifies canonical same-currency transfers including
+required interbank reserve and clearing legs, not just the two wallet legs.
+A missing or contradictory receipt is an
 error rather than a made-up historical balance. Historical debt reconciliation
 requires the explicit Semantics 25 bank funding contract inherited by the
 rehearsal profile. The private receipt is not a public API or model input. Read a recorded database

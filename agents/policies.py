@@ -1480,6 +1480,8 @@ def founder_decision(context: dict, *, consumption_probe: dict | None = None) ->
             reasons.append("shipping against a funded cross-border contract")
 
     disclosure = context.get("firm_disclosure_action")
+    if disclosure and isinstance(context.get("civic_required_action"), dict):
+        return citizen_decision(context, consumption_probe=consumption_probe)
     if not actions:
         # Founder still consumes as a household, including on disclosure days.
         decision = citizen_decision(context, consumption_probe=consumption_probe)

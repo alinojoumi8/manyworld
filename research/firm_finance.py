@@ -10,25 +10,45 @@ from collections import Counter, defaultdict
 
 from engine.firm_finance import CASH_FLOW_FIELDS, DEBT_KINDS, EQUITY_FUNDING_KINDS, firm_cash_flow, public_listings
 from engine.store import Store, load_json
-from engine.semantics import FIRM_FINANCE_SEMANTICS_VERSION
+from engine.ledger import Ledger
+from engine.semantics import FIRM_FINANCE_SEMANTICS_VERSION, is_kernel_v2
 
 
 def _assert_firm_leg(store, transaction_id, account_id, tick, kind, amount):
     row = store.query_one("SELECT tick,kind FROM transactions WHERE id=?", (transaction_id,))
     if row is None or (row["tick"], row["kind"]) != (tick, kind):
         raise ValueError(f"missing {kind} transaction {transaction_id}")
-    legs = store.query("SELECT l.account_id,l.delta_cents,a.owner_type,a.owner_id,a.currency_code "
+    legs = store.query("SELECT l.account_id,l.delta_cents,l.tick,a.owner_type,a.owner_id,a.currency_code "
                        "FROM ledger_entries l JOIN accounts a ON a.id=l.account_id WHERE l.txn_id=?", (transaction_id,))
     currency_totals = defaultdict(int)
     for leg in legs:
         currency_totals[leg["currency_code"]] += leg["delta_cents"]
-    if not legs or any(currency_totals.values()) or sum(r["delta_cents"] for r in legs if r["account_id"] == account_id) != amount:
+    if not legs or any(r["tick"] != tick for r in legs) or any(currency_totals.values()) or sum(r["delta_cents"] for r in legs if r["account_id"] == account_id) != amount:
         raise ValueError(f"{kind} cash mismatch: transaction {transaction_id}")
     return legs
 
 
 def _owner_matches(store, account, holder_type, holder_id):
     return bool(store.scalar("SELECT 1 FROM accounts WHERE id=? AND owner_type=? AND owner_id=?", (account, holder_type, holder_id)))
+
+
+def _assert_recorded_transfer(store, legs, source_id, target_id, amount):
+    """Verify exact same-currency transfer, including allowed interbank legs."""
+    source = store.query_one("SELECT * FROM accounts WHERE id=?", (source_id,))
+    target = store.query_one("SELECT * FROM accounts WHERE id=?", (target_id,))
+    if (source is None or target is None or source_id == target_id or amount <= 0
+            or source["currency_code"] != target["currency_code"]
+            or any(r["currency_code"] != source["currency_code"] for r in legs)):
+        raise ValueError("invalid recorded transfer counterparties or currency")
+    totals = defaultdict(int)
+    for leg in legs:
+        totals[leg["account_id"]] += leg["delta_cents"]
+    config = load_json(store.get_meta()["config_json"], {})
+    ledger_config = config.get("ledger") or {}
+    validator = Ledger(store, enforce_non_negative_balances=bool(
+        ledger_config.get("enforce_non_negative_balances", is_kernel_v2(config))))
+    if not validator.transfer_matches_legs(dict(totals), source, target, amount):
+        raise ValueError("recorded cash transfer does not reconcile to settlement contract")
 
 
 def _movement_updates(store, r, firm):
@@ -55,8 +75,13 @@ def _movement_updates(store, r, firm):
         raise ValueError("invalid share transfer source")
     if kind == "bootstrap_distribution" and (target[0] != "agent" or (r["reference_type"], r["reference_id"], r["tick"], source[1]) != ("genesis", firm["id"], 0, firm["founder_agent_id"])):
         raise ValueError("invalid genesis distribution reference")
-    if kind == "estate_inheritance" and ((r["reference_type"], r["reference_id"]) != ("deceased_agent", source[1]) or not store.scalar("SELECT 1 FROM estate_share_transfers WHERE movement_id=? AND qty=?", (r["id"], qty))):
-        raise ValueError("invalid estate inheritance reference")
+    if kind == "estate_inheritance":
+        transfer = store.query_one("SELECT firm_id,tick,deceased_agent_id,beneficiary_type,beneficiary_id,qty FROM estate_share_transfers WHERE movement_id=?", (r["id"],))
+        if ((r["reference_type"], r["reference_id"]) != ("deceased_agent", source[1])
+                or transfer is None or (transfer["firm_id"],transfer["tick"],transfer["deceased_agent_id"],
+                    transfer["beneficiary_type"],transfer["beneficiary_id"] if transfer["beneficiary_id"] is not None else 0, transfer["qty"])
+                    != (firm["id"],r["tick"],source[1],target[0],target[1],qty)):
+            raise ValueError("invalid estate inheritance reference or beneficiary")
     if kind == "estate_unlisted_sale":
         sale = store.query_one(
             "SELECT s.account_id,s.transaction_id,s.qty,s.tick,s.bid_id,b.buyer_agent_id,b.buyer_account_id,"
@@ -72,9 +97,7 @@ def _movement_updates(store, r, firm):
                 or not _owner_matches(store, sale["account_id"], "agent", source[1])):
             raise ValueError("estate sale settlement account ownership mismatch")
         legs = _assert_firm_leg(store, r["transaction_id"], firm["account_id"], r["tick"], "estate_unlisted_sale", 0)
-        if Counter((leg["account_id"], leg["delta_cents"]) for leg in legs) != Counter([
-                (sale["buyer_account_id"], -r["amount_cents"]), (sale["account_id"], r["amount_cents"])]):
-            raise ValueError("estate sale cash consideration mismatch")
+        _assert_recorded_transfer(store, legs, sale["buyer_account_id"], sale["account_id"], r["amount_cents"])
     if kind != "estate_unlisted_sale" and (r["transaction_id"] is not None or r["amount_cents"] != 0):
         raise ValueError("noncash share transfer has cash consideration")
     return [(source, -qty), (target, qty)]
@@ -129,14 +152,17 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         if tx in primary_transactions or amount <= 0:
             raise ValueError("duplicate or invalid primary funding transaction")
         legs = _assert_firm_leg(store, tx, account, at, kind, amount)
-        if len(legs) != 2 or not any(r["account_id"] == account and r["delta_cents"] == amount for r in legs) or not any(r["owner_type"] == "agent" and r["owner_id"] == investor and r["delta_cents"] == -amount for r in legs):
+        payers = {r["account_id"] for r in legs if r["owner_type"] == "agent" and r["owner_id"] == investor and r["delta_cents"] == -amount}
+        if len(payers) != 1:
             raise ValueError("primary funding investor cash mismatch")
+        _assert_recorded_transfer(store, legs, next(iter(payers)), account, amount)
         primary_transactions.add(tx)
 
     actions = []
     founder_issuance = 0
     ipo_shares = 0
     ipo_cash = 0
+    ipo_bid_ids = set()
     for r in store.query("SELECT * FROM share_movements WHERE firm_id=? AND tick<=? ORDER BY id", (firm_id, tick)):
         qty = r["qty"]
         accumulate("share_movements", r, _movement_updates(store, r, firm))
@@ -145,6 +171,9 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             if r["amount_cents"]:
                 claim_primary(r["transaction_id"], r["tick"], "equity_investment", r["amount_cents"], r["to_holder_id"])
         if r["movement_type"] == "ipo_primary_issuance":
+            if r["reference_id"] in ipo_bid_ids:
+                raise ValueError("duplicate IPO allocation")
+            ipo_bid_ids.add(r["reference_id"])
             if r["price_cents"] * qty != r["amount_cents"]:
                 raise ValueError("IPO quantity and consideration mismatch")
             claim_primary(r["transaction_id"], r["tick"], "ipo_subscription", r["amount_cents"], r["to_holder_id"])
@@ -206,11 +235,8 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
                 raise ValueError("trade estate settlement authority mismatch")
         elif not _owner_matches(store, seller, "agent", r["seller_id"]):
             raise ValueError("trade seller settlement account ownership mismatch")
-        _assert_firm_leg(store, tx, account, r["tick"], "equity_trade", 0)
-        expected = Counter([(buyer, -amount), (seller, amount)])
-        actual = Counter((leg["account_id"], leg["delta_cents"]) for leg in store.query("SELECT account_id,delta_cents FROM ledger_entries WHERE txn_id=?", (tx,)))
-        if expected != actual:
-            raise ValueError("secondary trade cash does not reconcile")
+        legs = _assert_firm_leg(store, tx, account, r["tick"], "equity_trade", 0)
+        _assert_recorded_transfer(store, legs, buyer, seller, amount)
         actions.append({"source": f"trades:{r['id']}", "tick": r["tick"], "kind": "secondary_trade", "quantity": r["qty"], "amount_cents": amount, "transaction_id": tx})
     if trade_receipts:
         raise ValueError("share-trade receipts have no matching execution")
@@ -243,6 +269,10 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             allocated += expected
         acquirer_account = store.scalar("SELECT account_id FROM firms WHERE id=?", (merger["acquirer_firm_id"],))
         txn = payload["transaction_id"]
+        claims = store.query("SELECT json_extract(payload_json,'$.merger_id') merger_id FROM events WHERE kind='merger_closed' "
+                             "AND tick<=? AND json_extract(payload_json,'$.transaction_id')=?", (tick, txn))
+        if len(claims) != 1 or claims[0]["merger_id"] != merger["id"]:
+            raise ValueError("merger settlement transaction claimed by multiple closings")
         _assert_firm_leg(store, txn, acquirer_account, merger["closed_tick"], "merger_close",
                          -merger["price_cents"] + sum(p["amount_cents"] for p in payouts if p["account_id"] == acquirer_account))
         expected_legs = Counter([(acquirer_account, -merger["price_cents"]), *[(p["account_id"], p["amount_cents"]) for p in payouts]])

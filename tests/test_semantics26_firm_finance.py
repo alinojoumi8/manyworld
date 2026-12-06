@@ -437,7 +437,7 @@ def test_api_and_live_tick_redact_new_finance_provenance(world, hosted):
         events = {row["id"]:row["payload"] for row in response.json()}
         for row in rows:
             raw = json.loads(row["payload_json"])
-            keys = {"settlement_payouts", "ownership_frontiers"} if row["kind"] == "merger_closed" else {"buyer_account_id", "seller_account_id"}
+            keys = {"settlement_payouts", "ownership_frontiers", "transaction_id"} if row["kind"] == "merger_closed" else {"buyer_account_id", "seller_account_id"}
             assert keys <= raw.keys() and not keys & events[row["id"]].keys()
             causal = client.get(f"/api/v2/causal/{row['id']}")
             if not hosted:
@@ -581,15 +581,23 @@ def test_loan_reconciliation_is_per_loan_not_only_aggregate(world):
         firm_finance_receipt(s,1,2)
 
 
-def test_estate_sale_receipt_uses_actual_bid_and_cash_legs(estate_case):
+@pytest.mark.parametrize("cross_bank", [False, True])
+def test_estate_sale_receipt_uses_actual_bid_and_cash_legs(estate_case, cross_bank):
     from research.firm_finance import _movement_updates
     from tests.test_semantics20_unlisted_sales import sale_case, bid, accept
 
     c = sale_case(estate_case)
+    if cross_bank:
+        from tests.conftest import make_bank
+        second = make_bank(c.e, name="Second estate settlement bank")
+        assert c.executor.execute_action(2,c.buyer,{"type":"move_deposits","to_bank_id":second,"amount":200})["ok"]
+        c.buyer_wallet = c.e.ledger.agent_checking_id(c.buyer)
     placed = bid(c)
     assert placed["ok"]
     assert accept(c, placed["bid_id"])["ok"]
     movement = dict(c.store.query_one("SELECT * FROM share_movements WHERE movement_type='estate_unlisted_sale'"))
+    if cross_bank:
+        assert c.store.scalar("SELECT COUNT(*) FROM ledger_entries WHERE txn_id=?", (movement["transaction_id"],)) > 2
     firm = c.e.firms.get(c.firm)
     assert _movement_updates(c.store,movement,firm) == [(("agent",c.owner),-10),(("agent",c.buyer),10)]
     with pytest.raises(ValueError,match="reference or consideration"):
@@ -612,3 +620,144 @@ def test_negative_prior_day_ownership_cannot_be_hidden_by_later_transfer(world):
     s.set_meta(tick=2)
     with pytest.raises(ValueError,match="negative ownership at tick 1"):
         firm_finance_receipt(s,1,2)
+
+
+@pytest.fixture
+def guarded_world(tmp_path):
+    config = load_config("runs/firm-finance-rehearsal.yaml")
+    config.setdefault("ledger", {})["enforce_non_negative_balances"] = True
+    w = _open(tmp_path / "guarded-world.db", config)
+    yield w
+    w.close()
+
+
+@pytest.mark.parametrize("drain_reserves", [False,True])
+def test_cross_bank_primary_and_secondary_transfers_reconcile(guarded_world, drain_reserves):
+    w = guarded_world
+    e,s = w.economy,w.store
+    owner, _, _ = _actors(w)
+    from tests.conftest import make_bank, make_agent
+    seller_bank = s.scalar("SELECT bank_id FROM accounts WHERE id=?", (e.ledger.agent_checking_id(owner),))
+    buyer_bank = make_bank(e, name="Declared second USD bank")
+    region = s.scalar("SELECT region_id FROM agents WHERE id=?", (owner,))
+    buyer, _ = make_agent(e, buyer_bank, name="Cross-bank investor",cash=100000,region_id=region)
+    e.households.register_person(0,buyer,"genesis")
+    assert buyer_bank != seller_bank
+    if drain_reserves:
+        reserve = e.bank.get(buyer_bank)["reserve_account_id"]
+        balance = e.ledger.balance(reserve)
+        if balance:
+            e.ledger.transfer(1,reserve,e.ledger.system_account(SYS_EXTERNAL),balance,kind="declared_reserve_stress")
+    e.exchange.place_order(1,owner,1,"sell",2,200)
+    e.exchange.place_order(1,buyer,1,"buy",2,200)
+    assert e.exchange.match_firm(1,1)
+    s.set_meta(tick=1)
+    tx = s.scalar("SELECT id FROM transactions WHERE kind='equity_trade'")
+    assert s.scalar("SELECT COUNT(*) FROM ledger_entries WHERE txn_id=?", (tx,)) > 2
+    if drain_reserves:
+        assert s.scalar("SELECT COUNT(*) FROM ledger_entries l JOIN accounts a ON a.id=l.account_id WHERE l.txn_id=? AND a.kind='clearing_payable'",(tx,)) == 1
+    assert firm_finance_receipt(s,1,1)["terminal_reconciled"]
+    # Actual IPO primary settlement from another bank in the same currency.
+    issuer = e.business_control.operator_at(2)
+    issuer_bank = s.scalar("SELECT a.bank_id FROM firms f JOIN accounts a ON a.id=f.account_id WHERE f.id=2")
+    assert buyer_bank != issuer_bank
+    investor = buyer
+    offering = e.firms.open_ipo(30,issuer,2,100,100)["offering_id"]
+    assert e.firms.place_ipo_bid(31,investor,offering,100,120)["ok"]
+    assert e.firms.close_ipo(32,issuer,offering)["ok"]
+    s.set_meta(tick=32)
+    tx = s.scalar("SELECT id FROM transactions WHERE kind='ipo_subscription'")
+    assert s.scalar("SELECT COUNT(*) FROM ledger_entries WHERE txn_id=?", (tx,)) > 2
+    assert firm_finance_receipt(s,2,32)["cash_flow"]["equity_funding_cents"] == 12000
+    assert e.ledger.reconcile()[0]
+
+
+def test_estate_inheritance_identity_and_escheat_match_journal(world):
+    from research.firm_finance import _movement_updates
+    w = world
+    e,s = w.economy,w.store
+    owner, beneficiary, _ = _actors(w)
+    third = s.scalar("SELECT id FROM agents WHERE kind='citizen' AND id NOT IN (?,?) ORDER BY id LIMIT 1",(owner,beneficiary))
+    e.business_control.distribute_shares(1,owner,[(beneficiary,1),(None,1)],firm_id=1)
+    firm = e.firms.get(1)
+    rows = [dict(r) for r in s.query("SELECT * FROM share_movements WHERE movement_type='estate_inheritance' AND firm_id=1 ORDER BY id")]
+    assert len(rows)==2
+    for row in rows:
+        assert _movement_updates(s,row,firm)[1] == ((row["to_holder_type"],row["to_holder_id"]),row["qty"])
+    escheat = next(row for row in rows if row["to_holder_type"]=="system")
+    assert escheat["to_holder_id"]==0
+    inherited = next(row for row in rows if row["to_holder_type"]=="agent")
+    with pytest.raises(ValueError,match="reference or beneficiary"):
+        _movement_updates(s,{**inherited,"to_holder_id":third},firm)
+    s.set_meta(tick=1)
+    assert firm_finance_receipt(s,1,1)["terminal_reconciled"]
+
+
+def test_merger_transaction_can_only_pay_one_closing(world):
+    import json
+    w = world
+    e,s = w.economy,w.store
+    owner, _, _ = _actors(w)
+    acquirer = e.business_control.operator_at(2)
+    targets = [e.firms.found_firm(1,owner,f"Target {n}","services") for n in (1,2)]
+    for target in targets:
+        merger=e.startups.propose_merger(1,acquirer,{"acquirer_firm_id":2,"target_firm_id":target,"price_cents":1000})["merger_id"]
+        assert e.startups.approve_merger(1,owner,merger)["ok"]
+        s.update("mergers",merger,status="approved")
+        assert e.startups.close_merger(2,acquirer,merger)["ok"]
+    s.set_meta(tick=2)
+    assert all(firm_finance_receipt(s,target,2)["terminal_reconciled"] for target in targets)
+    first,second=s.query("SELECT id,payload_json FROM events WHERE kind='merger_closed' ORDER BY id")
+    first_payload,second_payload=[json.loads(r["payload_json"]) for r in (first,second)]
+    second_payload["transaction_id"]=first_payload["transaction_id"]
+    s.update("events",second["id"],payload_json=json.dumps(second_payload))
+    with pytest.raises(ValueError,match="claimed by multiple closings"):
+        firm_finance_receipt(s,targets[1],2)
+
+
+def test_civic_attendance_excludes_optional_publication():
+    from agents.policies import founder_decision
+    required={"type":"attend_civic_appointment","appointment_id":1}
+    context={"my_firm":{"firm_id":1,"inventory":20,"price":288,"unit_cost":180,"cash":0,"employees":0},
+             "firm_disclosure_action":{"type":"publish_disclosure","firm_id":1},
+             "civic_required_action":required}
+    assert founder_decision(context)["actions"]==[required]
+
+
+def test_positive_public_anchor_and_cached_cutoff_after_later_private_cash(world):
+    from agents.prompts import ContextBuilder
+    from agents.memory import Memory
+    from agents.decision_candidates import compile_candidates
+    from llm.decision_config import decision_policy
+    from tests.test_jev_candidates import observation
+    from tests.test_jev_domains import domain_config
+
+    w = world
+    e,s = w.economy,w.store
+    owner, other, _ = _actors(w)
+    issuer = e.firms.found_firm(1,owner,"Dated valuation fixture","services",opening_capital_cents=100000)
+    e.firms.list_firm(1,issuer,None,500)
+    assert _publish(w,1,owner,issuer)["ok"]
+    account=e.firms.get(issuer)["account_id"]
+    e.ledger.transfer(2,e.ledger.agent_checking_id(other),account,100000,kind="goods_purchase")
+    assert _publish(w,2,owner,issuer)["ok"]
+    builder=ContextBuilder(e,Memory(s,w.config),w.config)
+    direct=next(row for row in builder._listed_firms(2,"USD") if row["firm_id"]==issuer)
+    assert direct["last_price"] is None and direct["disclosed_cash_per_share_cents"]==100
+    assert valuation_anchor(direct)==100
+    assert direct["disclosure"]["facts"]["cash_cents"]==100000
+    e.world_state.hydrate(2,semantics_version=26)
+    cached=next(row for row in builder._listed_firms(2,"USD") if row["firm_id"]==issuer)
+    assert cached==direct
+    context=observation()
+    context.update(tick=2,portfolio_day=True,listed_firms=[{**cached,"currency_code":"CAD"}])
+    menu=compile_candidates(context,2,decision_policy(domain_config("investment")))
+    assert any(a["type"]=="place_order" for c in menu.candidates for a in c["actions"])
+
+
+def test_legacy_merger_transaction_observer_shape_remains_unchanged():
+    from server.projections.decisions import observer_event_payload
+    legacy={"merger_id":4,"price_cents":100,"transaction_id":11}
+    assert observer_event_payload("merger_closed",legacy)==legacy
+    modern={**legacy,"closing_shares":10,"settlement_payouts":[],"ownership_frontiers":{}}
+    assert observer_event_payload("merger_closed",modern)=={"merger_id":4,"price_cents":100}
