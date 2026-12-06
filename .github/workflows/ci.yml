@@ -83,6 +83,9 @@ jobs:
           tests/test_storage_policy.py
           tests/test_storage_archive.py
           tests/test_checkpoint_retention.py
+          tests/test_checkpoint_image.py
+          tests/test_checkpoint_readonly.py
+          tests/test_incremental_checkpoint.py
           tests/test_hosted_storage.py
           tests/test_hosted_supervisor.py
           tests/test_litestream_recovery.py
@@ -397,7 +400,17 @@ jobs:
         run: >
           python -m pytest -q
           tests/test_bounded_export.py
+          tests/test_replay_memory.py
           tests/test_replay_source_lifecycle.py
+          tests/test_bounded_replay.py
+          tests/test_replay_event_refs.py
+          tests/test_replay_equivalence.py
+          tests/test_scale_population.py
+          tests/test_scale_validation.py
+          tests/test_scale_economic_health.py
+          tests/test_inventory_buffer_contract.py
+          tests/test_runtime_performance.py
+          tests/test_serving_loop_responsiveness.py
           tests/test_lolr_decisions.py
           tests/test_agent_commons.py
           tests/test_workforce_recovery_bugs.py
