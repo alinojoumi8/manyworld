@@ -1415,9 +1415,19 @@ def founder_decision(context: dict, *, consumption_probe: dict | None = None) ->
     recent_loan = bool(firm.get("has_recent_loan_application"))
     if cash < payroll and not firm.get("has_pending_loan") and not recent_loan:
         bank = _pick_bank(context)
+        amount = max(300_00, payroll * 2)
+        collateral = {}
+        funding = context.get("bank_funding_policy")
+        if funding is not None:
+            from engine.bank_funding import ceiling_ratio
+            bank = funding.get("firm_bank_id")
+            pledge = ceiling_ratio(amount, funding["min_cash_collateral_bps"])
+            if not any(b.get("id") == bank and b.get("status") == "open" for b in context.get("banks", [])) or cash < pledge:
+                bank = None
+            collateral = {"cash_collateral_cents": pledge}
         if bank is not None:
-            actions.append({"type": "apply_loan", "bank_id": bank, "amount": max(300_00, payroll * 2),
-                            "purpose": "working capital", "as_firm": True, "firm_id": firm["firm_id"]})
+            actions.append({"type": "apply_loan", "bank_id": bank, "amount": amount,
+                            "purpose": "working capital", "as_firm": True, "firm_id": firm["firm_id"], **collateral})
             reasons.append("applying for working-capital loan")
     # Run a venture round in parallel when bank credit is still pending (R13):
     # a private firm short of cash pitches the VC rather than waiting to die.

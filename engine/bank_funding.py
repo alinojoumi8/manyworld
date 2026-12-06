@@ -36,4 +36,5 @@ def ceiling_ratio(amount: int, bps: int) -> int:
 # Signed operating cash flows only, not financing, share sales, endowments,
 # transfers, or book revenue. Each value is an actual settled ledger leg.
 FIRM_OPERATING_KINDS = ("goods_purchase", "supplier_purchase", "construction_material_purchase",
-                        "production_input", "wage", "construction_wage", "education_earned_tuition")
+                        "production_input", "wage", "construction_wage", "education_earned_tuition",
+                        "insurance_premium", "insurance_claim", "medical_cost", "cross_border_trade")

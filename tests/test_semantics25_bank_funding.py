@@ -324,3 +324,129 @@ def test_estate_accounting_preserves_claim_recovery_contract_and_blocks_deficit_
     assert _receipt(w)["reason"] == "insufficient_capital_buffer"
     w.economy.estate_cases.check_invariants()
     assert l.reconcile()[0]
+
+
+def test_participant_loan_catalog_supports_personal_and_company_pledges(open_world):
+    from agents.participant import ParticipantError, ParticipantService
+
+    w = open_world()
+    _, bank, founder = _firm(w)
+    service = ParticipantService(w.store, w.runtime.ctx, w.config)
+    catalog = [item for item in service.action_catalog(founder) if item["type"] == "apply_loan"]
+    assert {d["variant"] for d in catalog} == {"default", "firm"}
+    for desc in catalog:
+        fields = {f["name"]:f for f in desc["fields"]}
+        assert [o["value"] for o in fields["bank_id"]["options"]] == [bank]
+        pledge = fields["cash_collateral_cents"]
+        assert pledge["default"] == fields["amount"]["default"] // 10
+        action = {"type":"apply_loan", "variant":desc["variant"], "bank_id":bank,
+                  "amount":"10000", "cash_collateral_cents":"1000"}
+        normalized = service.normalize_action(founder, action)
+        assert normalized["cash_collateral_cents"] == 1000 and normalized["amount"] == 10_000
+        assert bool(normalized.get("as_firm")) == (desc["variant"] == "firm")
+        for invalid in (True, 1.5, -1, 10001):
+            with pytest.raises(ParticipantError):
+                service.normalize_action(founder, {**action,"cash_collateral_cents":invalid})
+        assert w.runtime.executor.execute_action(1, founder, normalized)["ok"]
+
+
+def test_legacy_collateral_default_preserves_exact_transaction_memo(tmp_path):
+    cfg = load_config("runs/housing-construction-rehearsal.yaml")
+    w = _open(tmp_path / "legacy.db", cfg)
+    try:
+        account, bank, _ = _firm(w)
+        b, l = w.economy.bank, w.economy.ledger
+        loan = b.disburse_loan(1, bank, "firm", 1, LoanTerms(10_000, 0, 30), collateral={"cash":1000})
+        assert loan is not None
+        l.transfer(2, account, l.system_account(SYS_EXTERNAL), l.balance(account)-500)
+        for day in (31,61,91):
+            b.process_due_loans(day)
+        memo = f"seize collateral loan {loan}"
+        assert w.store.scalar("SELECT memo FROM transactions WHERE kind='collateral_seizure'") == memo
+        assert {r["memo"] for r in w.store.query("SELECT e.memo FROM ledger_entries e JOIN transactions t ON t.id=e.txn_id WHERE t.kind='collateral_seizure'")} == {memo}
+        assert l.reconcile()[0]
+    finally:
+        w.close()
+
+
+def test_insurance_operating_cash_flow_counts_actual_premiums_and_claims(open_world):
+    w = open_world()
+    e, s = w.economy, w.store
+    insurer_account, bank, _ = _firm(w)
+    s.update("firms", 1, sector="insurance")
+    s.update("firms", 2, sector="health")
+    patient = 17
+    result = w.runtime.executor.execute_action(1, patient, {"type":"buy_insurance", "premium":30_000})
+    assert result["ok"], result
+    e.lifecycle.p["medical_cost_cents"] = 5000
+    e.lifecycle._charge_medical(2, patient)
+    claim = -s.scalar("SELECT SUM(e.delta_cents) FROM ledger_entries e JOIN transactions t ON t.id=e.txn_id "
+                      "WHERE t.kind='insurance_claim' AND e.account_id=?", (insurer_account,))
+    assert 0 < claim < 30_000
+    assert _loan(w, tick=3) is not None
+    assert _receipt(w)["operating_cash_flow_cents"] == 30_000 - claim
+    assert e.ledger.reconcile()[0]
+
+
+def test_bank_snapshots_redacted_from_event_and_causal_routes(open_world):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from types import SimpleNamespace
+    from server.v2_api import install_v2_routes
+    from server.projections.events import build_events
+
+    w = open_world()
+    _operating_sale(w)
+    account, bank, _ = _firm(w)
+    b, l, s = w.economy.bank, w.economy.ledger, w.store
+    assert _loan(w) is not None
+    external = l.system_account(SYS_EXTERNAL)
+    l.transfer(3, b.get(bank)["reserve_account_id"], external, 1000)
+    assert b.capital_liquidity_support(3, bank, 1000) == 1000
+    l.transfer(4, account, external, l.balance(account)-500)
+    for day in (32,62,92):
+        b.process_due_loans(day)
+    legacy = {"loan_id":987, "bank_id":bank, "borrower_id":42, "charged_off_cents":25}
+    legacy_id = s.log_event(92,"loan_default",legacy,phase="NIGHT_CLOSE")
+    s.set_meta(tick=92)
+    kinds = ("bank_capital_liquidity_support", "loan_default")
+    rows = s.query("SELECT id,kind,payload_json FROM events WHERE kind IN (?,?) AND id<>? ORDER BY id", (*kinds,legacy_id))
+    assert len(rows) == 2
+    projected = {r["id"]: r for r in build_events(s, as_of_tick=92, kinds=kinds)["items"]}
+    app = FastAPI()
+    install_v2_routes(app,w,SimpleNamespace(hosted_safe=False))
+    with TestClient(app) as client:
+        for row in rows:
+            raw = json.loads(row["payload_json"])
+            assert "after" in raw or "bank_after" in raw
+            response = client.get(f"/api/v2/causal/{row['id']}")
+            assert response.status_code == 200
+            source = response.json()["source_event"]
+            assert "payload_json" not in source
+            assert source["payload"] == projected[row["id"]]["payload"]
+            assert not ({"before", "after", "bank_after", "capital_cash_cents"} & source["payload"].keys())
+            assert json.loads(s.scalar("SELECT payload_json FROM events WHERE id=?", (row["id"],))) == raw
+        assert client.get(f"/api/v2/causal/{legacy_id}").json()["source_event"]["payload"] == legacy
+
+
+def test_opt_in_native_options_and_scripted_founder_use_own_bank_and_pledge(open_world):
+    from agents.policies import founder_decision
+    from tests.test_jev_domains import domain_config
+
+    w = open_world()
+    account, bank, founder = _firm(w)
+    ledger = w.economy.ledger
+    ledger.transfer(1, account, ledger.system_account(SYS_EXTERNAL), ledger.balance(account)-250_000)
+    actor = w.store.query_one("SELECT * FROM agents WHERE id=?", (founder,))
+    builder = w.runtime.ctx
+    # Only context preparation, not a paid provider or a changed run recording.
+    builder.config["llm"]["decision_policy"] = domain_config("personal_finance")["llm"]["decision_policy"]
+    context = builder.build(actor, 2, read_only=True)
+    assert context["bank_funding_policy"]["firm_bank_id"] == bank
+    options = [row["action"] for row in context["prepared_decision_options"]
+               if row["action"]["type"] == "apply_loan" and row["action"].get("as_firm")]
+    assert len(options) == 1 and options[0]["bank_id"] == bank
+    assert options[0]["cash_collateral_cents"] == (options[0]["amount"]+9)//10
+    scripted = [action for action in founder_decision(context)["actions"] if action["type"] == "apply_loan"]
+    assert len(scripted) == 1 and scripted[0]["bank_id"] == bank
+    assert scripted[0]["cash_collateral_cents"] == (scripted[0]["amount"]+9)//10

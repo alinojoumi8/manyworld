@@ -26,7 +26,9 @@ def decision_summary(payload):
 
 def is_private_bank_funding_event(kind, payload):
     """New underwriting receipts contain private borrower/account evidence."""
-    if kind in {"bank_underwriting", "bank_loan_payment"}:
+    if kind in {"bank_underwriting", "bank_loan_payment", "bank_capital_liquidity_support"}:
+        return True
+    if kind == "loan_default" and isinstance(payload, dict) and "bank_after" in payload:
         return True
     if isinstance(payload, dict) and kind in {"action_rejected", "participant_action_queued", "participant_action_replaced"}:
         action = payload.get("action")
@@ -37,7 +39,12 @@ def is_private_bank_funding_event(kind, payload):
 
 def observer_event_payload(kind, payload):
     if is_private_bank_funding_event(kind, payload):
-        allowed = ("bank_id", "regime", "reason") if kind == "bank_underwriting" else ("bank_id",)
+        allowed = {
+            "bank_underwriting": ("bank_id", "regime", "reason"),
+            "bank_capital_liquidity_support": ("bank_id", "amount_cents", "requested_shortfall_cents", "settled_clearing_cents"),
+            "loan_default": ("loan_id", "bank_id", "borrower_type", "borrower_id", "charged_off_cents",
+                             "recovered_cents", "net_charged_off_cents", "ledger_charged_off_cents"),
+        }.get(kind, ("bank_id",))
         return {**{k: payload[k] for k in allowed if isinstance(payload, dict) and k in payload},
                 "visibility": "private_bank_funding"}
     if kind in PRIVATE_EVENT_TYPES:

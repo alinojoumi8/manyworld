@@ -107,6 +107,7 @@ def enrich_decision_context(builder, actor, tick: int, context: dict) -> None:
 
     # Current loan catalogs are prepared here to exclude recent applications
     # and prevent personal funds from being confused with corporate borrowing.
+    funding = economy.bank.funding_policy
     if primary:
         borrowers = [("agent", aid, int(primary["balance_cents"]), max(30000, int(context.get("state", {}).get("wage", 0))), primary["currency_code"])]
         if firm:
@@ -114,13 +115,26 @@ def enrich_decision_context(builder, actor, tick: int, context: dict) -> None:
         for kind, identity, balance, amount, unit in borrowers:
             if balance >= amount:
                 continue
+            eligible_bank = None
+            pledge = None
+            if funding is not None:
+                from engine.bank_funding import ceiling_ratio
+                pledge = ceiling_ratio(amount, funding.min_cash_collateral_bps)
+                eligible_bank = (context.get("state", {}).get("bank_id") if kind == "agent"
+                                 else context.get("bank_funding_policy", {}).get("firm_bank_id"))
+                if balance < pledge:
+                    continue
             for bank in store.query("SELECT id FROM banks WHERE status='open' AND currency_code=? ORDER BY id", (unit,)):
+                if funding is not None and bank["id"] != eligible_bank:
+                    continue
                 recent = store.query_one("SELECT 1 FROM loan_applications WHERE borrower_type=? AND borrower_id=? AND bank_id=? AND tick>?", (kind, identity, bank["id"], tick - 7))
                 migrating = kind == "agent" and store.query_one("SELECT 1 FROM migrations WHERE agent_id=? AND status='pending'", (aid,))
                 if not recent and not migrating:
                     action = {"type": "apply_loan", "bank_id": bank["id"], "amount": amount, "purpose": "working capital" if kind == "firm" else "household liquidity"}
                     if kind == "firm":
                         action.update(as_firm=True, firm_id=identity)
+                    if pledge is not None:
+                        action["cash_collateral_cents"] = pledge
                     offer(action, {"application_not_disbursement": True, "borrower_type": kind}, rank=55)
 
     if context.get("purpose") == "credit_officer":
@@ -134,6 +148,11 @@ def enrich_decision_context(builder, actor, tick: int, context: dict) -> None:
             risk = json.loads(row["risk_policy_json"] or "{}")
             key = f"bank:{row['bank_id']}:{row['currency_code']}"
             balance = economy.ledger.balance(row["reserve_account_id"])
+            if funding is not None and funding.regime == "capital_supplemented":
+                from engine.bank_funding import ceiling_ratio
+                snapshot = economy.bank.funding_snapshot(row["bank_id"])
+                balance += max(0, snapshot["capital_cash_cents"] - ceiling_ratio(
+                    snapshot["active_principal_cents"], funding.min_capital_buffer_bps))
             resources[key] = {"balance_cents": balance, "committed_cents": 0, "available_cents": balance}
             leverage = row["amount_cents"] / max(1, application["borrower_income_cents"])
             rate = int(context["policy_rate_bps"]) + 300 + int(600 * min(1, leverage))

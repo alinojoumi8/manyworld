@@ -33,12 +33,15 @@ in which **existing** bank cash balances may finance a new loan.
 - Firm repayment capacity: signed settled operating cash flows over the declared
   trailing window (excluding same-day and later entries), scaled to a 30-tick
   payment period. Compare with existing and proposed scheduled debt service.
-  Financing and endowments do not qualify as revenue. Firm loans must have an
+  Financing and endowments do not qualify as revenue. Settled tuition,
+  insurance premiums and claims, medical fees, and cross-border sale/purchase
+  legs are included alongside goods, inputs and wages. Firm loans must have an
   active borrower and positive operating evidence when coverage is required.
 - Record the underwriting inputs, decision and reason; approval records the
   loan and funding/disbursement transaction references. Borrower cash and
   account evidence remains in the local recorded research artifact, not the
-  observer event payload. Existing transaction and
+  observer event payload; private bank snapshots are similarly redacted.
+  Existing transaction and
   event tables are already part of canonical replay/hash contract v14, so there
   is no new schema or reinterpretation of historical history.
 
@@ -60,3 +63,9 @@ The experiment holds the seed, credit request, actual supplier sale, loan terms
 and other policies fixed. The output directory contains each recorded world,
 its separate replay and validated export, and the comparison with canonical
 hashes and source checksums. It does not overwrite an earlier study.
+
+For enabled profiles, the participant loan form and native bounded options use
+the borrower's actual deposit bank and expose a whole-cent cash collateral
+pledge. A pledge does not move cash or imply a successful loan. The scripted
+founder requests an affordable pledge rather than silently assuming collateral.
+The bank's live underwriting decision remains authoritative at execution.

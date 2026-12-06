@@ -2048,3 +2048,44 @@ test("participant owner may leave rent blank or enter a whole-cent rental offer"
     { type: "specify_construction_materials", variant: "construction-material-1", project_id: 1, daily_rent_cents: 300 },
   ]);
 });
+
+test("participant loan forms retain whole-cent personal and company collateral pledges", async ({ page }, testInfo) => {
+  await page.goto("/runs/run-demo/overview");
+  await page.evaluate(async () => {
+    const { mountParticipantHarness } = await import("/tests/e2e/fixtures/participantHarness.jsx");
+    const container = document.createElement("div");
+    container.id = "participant-credit-test-root";
+    document.body.append(container);
+    const fields = [
+      {name:"bank_id", kind:"select", label:"Bank", options:[{value:1,label:"First Bank"}]},
+      {name:"amount", kind:"number", label:"Amount (cents)", default:10000, min:1},
+      {name:"cash_collateral_cents", kind:"number", label:"Cash collateral pledge (cents; 10% minimum, not held)", default:1000, min:0},
+      {name:"purpose", kind:"text", label:"Purpose", default:"working capital"},
+    ];
+    (window as any).__creditHarness = mountParticipantHarness(container, {
+      enabled: true, active: true, running: false, completed_tick: 1, next_tick: 2,
+      controlled_agent: { id: 14, name: "Company operator", occupation: "citizen", health: "healthy" },
+      action_catalog: [{type:"apply_loan",variant:"default",label:"Apply for a personal loan",enabled:true,fields},
+        {type:"apply_loan",variant:"firm",label:"Apply for a company loan",enabled:true,fields:[
+          {name:"as_firm",kind:"hidden",default:true},{name:"firm_id",kind:"hidden",default:1},...fields]}],
+    }, { acceptActions: true });
+  });
+  const harness = page.locator("#participant-credit-test-root");
+  const pledge = harness.getByLabel("Cash collateral pledge (cents; 10% minimum, not held)");
+  const queue = harness.getByRole("button", { name: "Queue action for next day" });
+  await expect(pledge).toBeVisible();
+  await expect(pledge).toHaveValue("1000");
+  await pledge.fill("1250");
+  await queue.click();
+  await expect(queue).toBeEnabled();
+  await harness.getByLabel("Next action", {exact:true}).selectOption("apply_loan:firm");
+  await expect(pledge).toHaveValue("1000");
+  await pledge.fill("1500");
+  await harness.screenshot({ path: testInfo.outputPath("credit-pledge.png") });
+  await queue.click();
+  const payloads = await page.evaluate(() => (window as any).__creditHarness.payloads);
+  expect(payloads.map(item => item.action)).toEqual([
+    {type:"apply_loan",bank_id:1,amount:10000,cash_collateral_cents:1250,purpose:"working capital"},
+    {type:"apply_loan",variant:"firm",as_firm:true,firm_id:1,bank_id:1,amount:10000,cash_collateral_cents:1500,purpose:"working capital"},
+  ]);
+});

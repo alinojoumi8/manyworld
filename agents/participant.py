@@ -63,6 +63,8 @@ class ParticipantService:
         self.local_currency_action_surfaces = bool(
             config.get("llm", {}).get("local_currency_action_surfaces", False))
         self.engine_semantics_version = semantics_version(config, default=2)
+        from engine.bank_funding import FundingPolicy
+        self.funding_policy = FundingPolicy.from_config(config, self.engine_semantics_version)
         self.population = None
         self.enabled = bool(config.get("participant_mode", {}).get("enabled", False))
         if self.enabled and config.get("acceptance"):
@@ -360,6 +362,20 @@ class ParticipantService:
             return {"name": name, "label": label, "kind": "text", "required": required,
                     "default": default, "max_length": maximum}
 
+        def loan_fields(bank_id, amount, purpose):
+            eligible = banks if self.funding_policy is None else [b for b in banks if b["id"] == bank_id]
+            fields = [select("bank_id", "Bank", [{"value": b["id"], "label": b["name"]} for b in eligible]),
+                      number("amount", "Amount (cents)", amount, 1)]
+            if self.funding_policy is not None:
+                from engine.bank_funding import ceiling_ratio
+                bps = self.funding_policy.min_cash_collateral_bps
+                fields[-1]["max"] = 1_000_000_000_000
+                fields.append({**number("cash_collateral_cents",
+                    f"Cash collateral pledge (cents; {bps/100:g}% minimum, not held)",
+                    ceiling_ratio(amount, bps), 0), "max": 1_000_000_000_000})
+            fields.append(text("purpose", "Purpose", purpose, 120))
+            return fields
+
         def exact_action(action: dict, label: str, variant: str) -> dict:
             """Expose a context-authorized action without letting clients retarget it."""
             canonical = json.loads(json.dumps(action, sort_keys=True))
@@ -411,10 +427,8 @@ class ParticipantService:
             {"type": "apply_job", "label": "Apply for a job", "fields": [
                 select("job_id", "Job", [{"value": j["job_id"],
                         "label": f"{j['title']} - {j['wage']}c"} for j in jobs])]},
-            {"type": "apply_loan", "label": "Apply for a personal loan", "fields": [
-                select("bank_id", "Bank", [{"value": b["id"], "label": b["name"]} for b in banks]),
-                number("amount", "Amount (cents)", 100_000, 1),
-                text("purpose", "Purpose", "personal expenses", 120)]},
+            {"type": "apply_loan", "label": "Apply for a personal loan",
+                "fields": loan_fields(current_bank, 100_000, "personal expenses")},
             {"type": "move_deposits", "label": "Move bank deposits", "fields": [
                 select("to_bank_id", "Destination bank", [{"value": b["id"], "label": b["name"]}
                        for b in destinations]),
@@ -777,9 +791,9 @@ class ParticipantService:
                 {"type": "apply_loan", "label": "Apply for a company loan", "variant": "firm", "fields": [
                     {"name": "as_firm", "kind": "hidden", "default": True},
                     {"name": "firm_id", "kind": "hidden", "default": firm_id},
-                    select("bank_id", "Bank", [{"value": b["id"], "label": b["name"]} for b in banks]),
-                    number("amount", "Amount (cents)", 300_00, 1),
-                    text("purpose", "Purpose", "working capital", 120)]},
+                    *loan_fields(self.store.scalar("SELECT a.bank_id FROM firms f JOIN accounts a ON a.id=f.account_id "
+                                                  "WHERE f.id=?", (firm_id,)) if self.funding_policy else None,
+                                 300_00, "working capital")]},
             ]
             if self.engine_semantics_version >= 22:
                 from engine.cognition import SKILL_KEYS
@@ -904,6 +918,7 @@ class ParticipantService:
         if action_type not in PARTICIPANT_TYPES:
             raise ParticipantError(400, f"action type {action_type or '<missing>'} is not available")
         exact_bid_terms = self.engine_semantics_version >= 20 and action_type in {"place_estate_property_bid", "place_estate_unlisted_bid"}
+        exact_credit = self.funding_policy is not None and action_type == "apply_loan"
         variant = str(action.get("variant", "default"))
         descriptors = [item for item in (self.action_catalog(agent_id) if catalog is None else catalog)
                        if item["type"] == action_type and item.get("variant", "default") == variant]
@@ -948,7 +963,7 @@ class ParticipantService:
                 if isinstance(value, bool):
                     raise ParticipantError(400, f"{name} must be an integer")
                 # Exact prices and deadlines must never be rounded by form coercion.
-                strict_number = exact_bid_terms or (exact_housing and name == "daily_rent_cents")
+                strict_number = exact_credit or exact_bid_terms or (exact_housing and name == "daily_rent_cents")
                 if strict_number and not isinstance(value, (int, str)):
                     raise ParticipantError(400, f"{name} must be an integer")
                 try:
@@ -989,6 +1004,8 @@ class ParticipantService:
         extras = set(action).difference(allowed)
         if extras:
             raise ParticipantError(400, f"unexpected action fields: {sorted(extras)}")
+        if exact_credit and normalized["cash_collateral_cents"] > normalized["amount"]:
+            raise ParticipantError(400, "cash collateral cannot exceed the requested loan amount")
         return normalized
 
     def normalize_action(self, agent_id: int, action: Any) -> dict:
