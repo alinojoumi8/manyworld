@@ -34,6 +34,13 @@ def _request_key(value):
     return _key(value,"request_key")
 
 
+def _product_key(value, name):
+    value = _key(value,name)
+    if value != unicodedata.normalize("NFC",value):
+        raise ProductionError(f"{name} must use Unicode NFC spelling")
+    return value
+
+
 class ProductionNetwork:
     def __init__(self, economy, config):
         self.e = economy
@@ -76,7 +83,7 @@ class ProductionNetwork:
             if self.e.education.is_school_firm(firm_id):
                 raise ProductionError("school labor cannot also produce goods")
             product = self.e.firms.product(firm)
-            output = _key(product["product"], "output product")
+            output = _product_key(product["product"], "output product")
             _integer(product["output_per_worker"], "output_per_worker", 1, 1_000_000)
             _integer(product["unit_price_cents"], "unit_price_cents", 1)
             if not self._account(firm):
@@ -92,7 +99,7 @@ class ProductionNetwork:
                 if not isinstance(recipe, dict) or not recipe:
                     raise ProductionError("recipe must contain one or more material inputs")
                 for key, units in recipe.items():
-                    key = _key(key, "input product")
+                    key = _product_key(key, "input product")
                     if key == output:
                         raise ProductionError("recipe may not consume its own output")
                     inputs[key] = _integer(units, "units_per_output", 1, 100_000)
@@ -101,7 +108,7 @@ class ProductionNetwork:
             if capital is not None:
                 if not isinstance(capital, dict) or set(capital) != {"product_key", "daily_units", "lifetime_units"}:
                     raise ProductionError("capital requires product_key, daily_units and lifetime_units")
-                machine_key = _key(capital["product_key"], "capital product")
+                machine_key = _product_key(capital["product_key"], "capital product")
                 if machine_key == output or machine_key in inputs:
                     raise ProductionError("capital product must be distinct from recipe inputs and output")
                 daily = _integer(capital["daily_units"], "machine_daily_units", 1, 1_000_000)
@@ -383,6 +390,10 @@ class ProductionNetwork:
                     or self.e.education.is_school_firm(firm_id)
                     or (site["resource_units"] is None) != bool(recipe)):
                 raise ProductionError("production site terms changed")
+            for key in (site["product_key"], *recipe):
+                _product_key(key,"registered product")
+            if site["capital_product_key"] is not None:
+                _product_key(site["capital_product_key"],"capital product")
             made = self.store.scalar("SELECT COALESCE(SUM(produced_units),0) FROM production_batches WHERE firm_id=?", (firm_id,))
             sold = self.store.scalar("SELECT COALESCE(SUM(quantity),0) FROM supplier_orders WHERE supplier_firm_id=? "
                                      "AND status='fulfilled'", (firm_id,))
@@ -429,15 +440,25 @@ class ProductionNetwork:
             self._audit_transfer(sale["transaction_id"], "goods_purchase", sale["buyer_account_id"],
                                  sale["seller_account_id"], sale["quantity"] * sale["unit_price_cents"],
                                  tick=sale["tick"], source_owner=("agent",sale["buyer_agent_id"]),target_owner=("firm",sale["firm_id"]))
+        machine_scope, machine_params = ("", ()) if tick is None else (
+            " WHERE c.installed_tick=? OR c.id IN (SELECT u.capital_id FROM production_capital_uses u "
+            "JOIN production_batches b ON b.id=u.batch_id WHERE b.tick=?)",(tick,tick))
         for machine in self.store.query("SELECT c.*,o.buyer_firm_id,o.product_key,o.tick AS purchased_tick,o.status,"
-                                        "o.unit_price_cents FROM production_capital c JOIN supplier_orders o ON o.id=c.order_id ORDER BY c.id"):
+                                        "o.unit_price_cents FROM production_capital c JOIN supplier_orders o ON o.id=c.order_id"
+                                        +machine_scope+" ORDER BY c.id",machine_params):
             site = self.site(machine["firm_id"])
             if (machine["buyer_firm_id"] != machine["firm_id"] or machine["product_key"] != site["capital_product_key"]
                     or machine["status"] != "fulfilled" or machine["purchased_tick"] > machine["installed_tick"]):
                 raise ProductionError("capital installation lacks purchased input")
-            worn = 0
+            worn = 0 if tick is None else int(self.store.scalar(
+                "SELECT COALESCE(SUM(u.quantity),0) FROM production_capital_uses u "
+                "JOIN production_batches b ON b.id=u.batch_id WHERE u.capital_id=? AND b.tick<?",
+                (machine["id"],tick)))
+            use_scope, use_params = ("", (machine["id"],)) if tick is None else (
+                " AND b.tick=?",(machine["id"],tick))
             for use in self.store.query("SELECT u.*,b.tick,b.firm_id FROM production_capital_uses u "
-                                        "JOIN production_batches b ON b.id=u.batch_id WHERE u.capital_id=? ORDER BY b.tick", (machine["id"],)):
+                                        "JOIN production_batches b ON b.id=u.batch_id WHERE u.capital_id=?"
+                                        +use_scope+" ORDER BY b.tick",use_params):
                 life = site["machine_lifetime_units"]
                 next_worn = worn + use["quantity"]
                 expected_cost = next_worn * machine["unit_price_cents"] // life - worn * machine["unit_price_cents"] // life
@@ -488,7 +509,11 @@ class ProductionNetwork:
                 raise ProductionError("recorded production limits do not reconcile")
             limits = [batch[k] for k in ("desired_units", "material_capacity", "resource_capacity", "capital_capacity")
                       if batch[k] is not None]
-            if (not labor or labor["desired_units"] != batch["desired_units"]
+            product = self.e.firms.product(self.e.firms.get(firm_id))
+            expected_labor = self.e.daily_time.labor_supported_output(
+                batch["tick"],firm_id,product["output_per_worker"])
+            if (not labor or tuple(labor[k] for k in ("productive_minutes","management_minutes","desired_units","carry_numerator")) != expected_labor
+                    or labor["desired_units"] != batch["desired_units"]
                     or labor["produced_units"] != batch["produced_units"] or batch["produced_units"] != min(limits)):
                 raise ProductionError("production batch and delivered labor do not reconcile")
             expected_uses = {}

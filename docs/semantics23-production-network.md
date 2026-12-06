@@ -52,7 +52,9 @@ Transport and spatial construction remain distinct later work.
   refused and recorded. No partial payment or material delivery happens on
   refusal. Completed and refused order requests are idempotent by actor/key;
   mismatched retries are refused. Request keys use Unicode NFC identity in
-  both receipt lookup and canonical hashing.
+  both receipt lookup and canonical hashing, including command-length validation.
+  Registered product identifiers must already use NFC spelling so purchase
+  matching and canonical hashing cannot disagree.
 - `install_production_capital{firm_id,request_key}`: controller installs one
   purchased capital unit. A duplicate successful request is a readback,
   not another machine. Installation is effective from the following day.
@@ -65,7 +67,8 @@ Supplier payments move actual cash from the buyer firm to the supplier firm,
 through the ledger (including bank settlement); they reduce supplier finished
 stock and increase buyer purchased units. Full audits reconstruct opening
 plus produced minus supplier and retail sales (including nonnegative stock
-at every historical day), exact FIFO purchase-lot usage, installed
+at every historical day), labor-supported output and fractional carry recomputed
+from delivered allocation receipts, exact FIFO purchase-lot usage, installed
 capital life and allocated cost, production limits, and signed ledger legs.
 Phase failures halt through the normal reconciliation boundary. No receipts
 are rewritten. Schema 32 adds eight permanent journals. Hash-contract-v13

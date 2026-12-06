@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal
+import unicodedata
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
@@ -74,7 +75,14 @@ class SetTimePlan(HouseholdRequest):
     care_child_ids: list[Annotated[StrictInt, Field(gt=0)]] | None = Field(default=None, max_length=32)
 
 
-class PurchaseProductionInput(HouseholdRequest):
+class ProductionRequest(HouseholdRequest):
+    @field_validator("request_key", mode="before")
+    @classmethod
+    def normalize_request_key(cls, value):
+        return unicodedata.normalize("NFC", value) if isinstance(value, str) else value
+
+
+class PurchaseProductionInput(ProductionRequest):
     type: Literal["purchase_production_input"]
     buyer_firm_id: Annotated[StrictInt, Field(gt=0)]
     supplier_firm_id: Annotated[StrictInt, Field(gt=0)]
@@ -82,7 +90,7 @@ class PurchaseProductionInput(HouseholdRequest):
     unit_price_cents: Annotated[StrictInt, Field(gt=0, le=1_000_000_000)]
 
 
-class InstallProductionCapital(HouseholdRequest):
+class InstallProductionCapital(ProductionRequest):
     type: Literal["install_production_capital"]
     firm_id: Annotated[StrictInt, Field(gt=0)]
 

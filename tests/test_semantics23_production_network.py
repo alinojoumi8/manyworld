@@ -11,14 +11,14 @@ from engine.production_network import ProductionError
 from tests.conftest import make_agent, make_bank
 
 
-@pytest.fixture
-def network(store,request):
+def _build_network(store, *, cross_bank=False, output_key="ore", input_key="ore",
+                   capital_key="machine", initialize=True):
     config = {"engine_semantics_version": 23, "seed": 1, "lifecycle": {"birth_annual_prob": 0},
               "production_network": {"sites": [
                   {"firm_id": 1, "resource_units": 24},
                   {"firm_id": 2, "resource_units": 2},
-                  {"firm_id": 3, "recipe": {"ore": 2},
-                   "capital": {"product_key": "machine", "daily_units": 3, "lifetime_units": 5}},
+                  {"firm_id": 3, "recipe": {input_key: 2},
+                   "capital": {"product_key": capital_key, "daily_units": 3, "lifetime_units": 5}},
               ]}}
     store.execute("UPDATE run_meta SET config_json=?", (json.dumps(config),))
     e = Economy(store, config, random.Random(1), random.Random(2))
@@ -27,16 +27,22 @@ def network(store,request):
                           population_target=10, specialization_json="{}", x=0.5, y=0.5,
                           legal_ruleset="northstar-us-inspired-1.0")
     bank = make_bank(e)
-    second_bank = make_bank(e,name="OtherBank") if getattr(request,"param",False) else bank
+    second_bank = make_bank(e,name="OtherBank") if cross_bank else bank
     owners = [make_agent(e, bank if index<2 else second_bank, name, cash=100_000, region_id=region)[0]
               for index,name in enumerate(("Miner", "Machine operator", "Widget maker", "Buyer"))]
-    for owner, product, output, price in zip(owners, ("ore", "machine", "widget"), (6, 2, 6), (20, 101, 100)):
+    for owner, product, output, price in zip(owners, (output_key, "machine", "widget"), (6, 2, 6), (20, 101, 100)):
         e.firms.found_firm(0, owner, product, "manufacturing", opening_capital_cents=10_000,
                           product={"product":product,"output_per_worker":output,
                                    "unit_price_cents":price,"base_input_cost_cents":5})
     e.households.initialize()
-    e.production_network.initialize()
+    if initialize:
+        e.production_network.initialize()
     return e, owners
+
+
+@pytest.fixture
+def network(store,request):
+    return _build_network(store,cross_bank=getattr(request,"param",False))
 
 
 def _buy(e, actor, seller, quantity, price, key, tick):
@@ -307,14 +313,19 @@ def test_full_and_daily_audits_reject_non_fifo_lot_selection(network,monkeypatch
     assert _buy(e,owners[2],1,4,30,"second-lot",1)["ok"]
     assert _buy(e,owners[2],2,1,101,"machine",1)["ok"]
     assert _install(e,owners[2],"install",1)["ok"]
+    # Deliver a real one-unit labor target so only one of two eligible lots is needed.
+    assert ActionExecutor(e).execute_action(1,owners[2],{
+        "type":"set_time_plan","request_key":"short-day","work_minutes":80,
+        "care_minutes":0,"work_firm_id":3})["ok"]
     e.daily_time.prepare_day(2)
-    # Inject a one-unit labor target so only one of two eligible lots is needed.
+    labor=e.daily_time.labor_supported_output(2,3,6)
+    assert labor[2]==1
     original=e.production_network._lots
     with pytest.raises(ProductionError,match="FIFO material usage"):
         with e.store.savepoint("wrong_fifo"):
             with monkeypatch.context() as context:
                 context.setattr(e.production_network,"_lots",lambda *a,**k:list(reversed(original(*a,**k))))
-                e.production_network.settle(2,e.firms.get(3),e.production_network.site(3),80,0,1,0)
+                e.production_network.settle(2,e.firms.get(3),e.production_network.site(3),*labor)
             with pytest.raises(ProductionError,match="FIFO material usage"):
                 e.production_network.check_invariants(tick=2)
             e.production_network.check_invariants()
@@ -325,12 +336,12 @@ def test_full_and_daily_audits_reject_non_fifo_lot_selection(network,monkeypatch
 def test_unicode_request_key_identity_is_idempotent(network):
     e,owners=network
     _day(e,1)
-    first=_buy(e,owners[2],1,2,20,"caf\u00e9",1)
-    retry=_buy(e,owners[2],1,2,20,"cafe\u0301",1)
+    first=_buy(e,owners[2],1,2,20,"\u00e9"*49,1)
+    retry=_buy(e,owners[2],1,2,20,"e\u0301"*49,1)
     assert first["ok"] and retry["idempotent_retry"] and first["order_id"]==retry["order_id"]
     assert _buy(e,owners[2],2,1,101,"machine",1)["ok"]
-    first=_install(e,owners[2],"caf\u00e9",1)
-    retry=_install(e,owners[2],"cafe\u0301",1)
+    first=_install(e,owners[2],"\u00e9"*49,1)
+    retry=_install(e,owners[2],"e\u0301"*49,1)
     assert first["ok"] and retry["idempotent_retry"]
     assert e.store.scalar("SELECT COUNT(*) FROM production_capital")==1
     assert e.store.scalar("SELECT COUNT(*) FROM supplier_orders")==2
@@ -375,3 +386,41 @@ def test_cross_bank_payment_survives_bank_failure_audit(network):
         assert s.scalar("SELECT bank_id FROM accounts WHERE id=?",(account["id"],))==account["bank_id"]
     e.production_network.check_invariants()
     assert e.ledger.reconcile()[0]
+
+
+@pytest.mark.parametrize("terms",[
+    {"output_key":"cafe\u0301_good","input_key":"caf\u00e9_good"},
+    {"output_key":"caf\u00e9_good","input_key":"cafe\u0301_good"},
+    {"capital_key":"machine\u0301"},
+])
+def test_genesis_rejects_non_nfc_registered_product_identifiers(store,terms):
+    e,_=_build_network(store,initialize=False,**terms)
+    with pytest.raises(ProductionError,match="Unicode NFC spelling"):
+        e.production_network.initialize()
+    assert e.store.scalar("SELECT COUNT(*) FROM production_sites")==0
+
+
+def test_genesis_accepts_nfc_registered_product_identifiers(store):
+    e,owners=_build_network(store,output_key="caf\u00e9_good",input_key="caf\u00e9_good")
+    _day(e,1)
+    assert _buy(e,owners[2],1,2,20,"nfc-product",1)["ok"]
+    e.production_network.check_invariants()
+
+
+def test_full_and_daily_audits_recompute_delivered_labor_not_matching_receipts(network):
+    e,_=network
+    s=e.store
+    e.daily_time.prepare_day(1)
+    firm=e.firms.get(1)
+    site=e.production_network.site(1)
+    assert e.daily_time.labor_supported_output(1,1,6)==(480,0,6,0)
+    with pytest.raises(ProductionError,match="production batch and delivered labor"):
+        with s.savepoint("understated_labor"):
+            e.production_network.settle(1,firm,site,0,0,0,0)
+            with pytest.raises(ProductionError,match="production batch and delivered labor"):
+                e.production_network.check_invariants(tick=1)
+            e.production_network.check_invariants()
+    assert s.scalar("SELECT COUNT(*) FROM production_batches")==0
+    e.firms.produce(1)
+    assert s.scalar("SELECT produced_units FROM production_batches WHERE firm_id=1 AND tick=1")==6
+    e.production_network.check_invariants()
