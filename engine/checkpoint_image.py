@@ -20,6 +20,9 @@ class CheckpointImageError(ValueError):
     """The source cannot be captured with a bounded, stable logical image."""
 
 
+LOCK_BYTE_OFFSET = 1 << 30  # Reserved 1 GiB SQLite pending/lock-byte page.
+
+
 def _checksum(data: bytes, endian: str, seed: tuple[int, int] = (0, 0)) -> tuple[int, int]:
     if len(data) % 8:
         raise CheckpointImageError("invalid checksum input")
@@ -95,7 +98,7 @@ class LogicalImage:
                     self.wal, frame, self.page_size)
                 covered.add(start)
             for start in range(available, length, self.page_size):
-                if start not in covered:
+                if start not in covered and offset + start != LOCK_BYTE_OFFSET:
                     raise CheckpointImageError("missing logical page")
             yield bytes(data)
 

@@ -761,6 +761,10 @@ def _save_incremental(source: str | Path, descriptor: str | Path,
     """Capture, validate and durably publish; all required work is timed."""
     started = time.perf_counter()
     target = Path(descriptor).absolute()
+    resolved_target = target.resolve()
+    if any(Path(item).absolute() == target or Path(item).resolve() == resolved_target
+           for item in discard):
+        raise IncrementalCheckpointError("checkpoint discard cannot include the save target")
     archive = _archive(target, create=True)
     for limit in (max_archive_bytes, min_free_bytes):
         if type(limit) is not int or limit < 0:
@@ -958,9 +962,12 @@ def restore_incremental(descriptor: str | Path, destination: str | Path,
 
 
 def _restore_incremental(descriptor: str | Path, destination: str | Path,
-                         *, max_bytes: int = MAX_BYTES) -> dict:
+                         *, max_bytes: int = MAX_BYTES,
+                         expected_root_sha256: str | None = None) -> dict:
     started = time.perf_counter()
     root, chunks, archive, digest = read_incremental(descriptor)
+    if expected_root_sha256 is not None and digest != expected_root_sha256:
+        raise IncrementalCheckpointError("checkpoint root digest mismatch during restore")
     if type(max_bytes) is not int or max_bytes < 1 or root["size"] > max_bytes:
         raise IncrementalCheckpointError("checkpoint exceeds restore size limit")
     target = Path(destination).absolute()

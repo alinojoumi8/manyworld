@@ -45,7 +45,7 @@ def checkpoint_evidence(store, run_id, config):
             state = root["evidence"]["state"]
             if state["run_id"] != run_id or type(state["tick"]) is not int or state["tick"] != tick:
                 errors.append("manifest_state_binding_mismatch")
-            with checkpoint_database(path) as materialized:
+            with checkpoint_database(path, expected_root_sha256=digest) as materialized:
                 db = sqlite3.connect(materialized.as_uri() + "?mode=ro&immutable=1", uri=True)
                 try:
                     integrity = [r[0] for r in db.execute("PRAGMA integrity_check")]

@@ -107,3 +107,23 @@ def test_materialization_rejects_scratch_inside_source_archive(world, tmp_path, 
             pytest.fail('default tempdir pointing to source archive must be rejected')
 
     assert sorted(p.relative_to(tree) for p in tree.rglob('*')) == before
+
+
+def test_materialization_rejects_unexpected_root_digest(world, tmp_path):
+    from engine.incremental_checkpoint import IncrementalCheckpointError
+    tree = tmp_path / 'source-digest'
+    tree.mkdir()
+    descriptor = tree / 'checkpoint.icp.json'
+    receipt = save_incremental(world.store.path, descriptor)
+    scratch = tmp_path / 'digest-scratch'
+    scratch.mkdir()
+    with checkpoint_database(
+        descriptor, scratch_dir=scratch, expected_root_sha256=receipt['root_sha256']
+    ) as materialized:
+        assert materialized.is_file()
+    with pytest.raises(IncrementalCheckpointError, match='root digest mismatch'):
+        with checkpoint_database(
+            descriptor, scratch_dir=scratch, expected_root_sha256='0' * 64
+        ):
+            pytest.fail('mismatched root digest must not materialize')
+    assert not list(scratch.iterdir())
