@@ -16,18 +16,25 @@ def _message_for_memory(store, memory_id: int) -> int | None:
     return int(value) if value is not None else None
 
 
+def _housing_private_node(store, kind, object_id):
+    if kind == "action_proposal":
+        return store.scalar("SELECT action_type FROM action_proposals WHERE id=?", (object_id,)) in HOUSING_PRIVATE_ACTION_TYPES
+    if kind == "ledger_transaction":
+        return store.scalar("SELECT kind FROM transactions WHERE id=?", (object_id,)) == "construction_home_rent"
+    if kind == "event":
+        row = store.query_one("SELECT kind,payload_json FROM events WHERE id=?", (object_id,))
+        return bool(row and is_private_housing_event(row["kind"], load_json(row["payload_json"], {}) or {}))
+    return False
+
+
 def _node_allowed(store, policy, principal, node: dict, as_of_tick: int) -> bool:
     kind = str(node["kind"])
     object_id = int(node["id"])
+    if _housing_private_node(store, kind, object_id):
+        return False
     if kind == "message":
         return policy.can_read_field(
             principal, object_id, MessageField.EXISTENCE, as_of_tick).allowed
-    if kind == "action_proposal" and store.scalar(
-            "SELECT action_type FROM action_proposals WHERE id=?", (object_id,)) in HOUSING_PRIVATE_ACTION_TYPES:
-        return False
-    if kind == "ledger_transaction" and store.scalar(
-            "SELECT kind FROM transactions WHERE id=?", (object_id,)) == "construction_home_rent":
-        return False
     if kind == "memory":
         message_id = _message_for_memory(store, object_id)
         if message_id is not None:
@@ -201,6 +208,9 @@ def build_causal_projection(
     authorities: tuple[str, ...] = (),
     truth_audit=None,
 ) -> dict:
+    if _housing_private_node(store, kind, object_id):
+        # A denied housing root must not disclose its adjacent actor or contract.
+        return {"root": None, "nodes": [], "edges": [], "semantic_rows": [], "cycles": [], "truncated": False}
     raw = CausalLinkService(store).neighborhood(kind, object_id, depth=int(depth))
     policy = CommunicationPolicy(store, truth_audit=truth_audit)
     cutoff_tick = int(as_of_tick)

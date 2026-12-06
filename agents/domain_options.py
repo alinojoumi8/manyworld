@@ -215,7 +215,7 @@ def options_for(context: dict, policy: dict) -> tuple[list[dict], list[str]]:
 
     # These are engine-prepared alternatives, not action payloads parsed from
     # arbitrary text. Counterparty consent and execution-time checks still apply.
-    sources = ("construction_work", "household_decisions", "daily_time", "population_boundary",
+    sources = ("construction_work", "housing_rental", "household_decisions", "daily_time", "population_boundary",
                "legal_work", "estate_legal_work", "legal_representation", "institutional_work",
                "estate_property_market", "estate_unlisted_market", "startup_work")
     for key in sources:

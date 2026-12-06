@@ -1033,21 +1033,38 @@ class ConstructionEconomy:
                 f"{int(agent_id)}-{int(tick)}"),
         }
         if self.engine_semantics_version >= 24:
-            terms = self.e.housing.terms(project["id"])
-            if terms:
-                for site in self.store.query(
-                        "SELECT firm_id FROM production_sites WHERE product_key=? ORDER BY firm_id",
-                        (terms["product_key"],)):
-                    firm = self.e.firms.get(site["firm_id"])
-                    price = self.e.firms.product(firm)["unit_price_cents"]
-                    procurement = units * terms["units_per_work"] * price
-                    candidate = {**action, "supplier_firm_id": site["firm_id"], "procurement_cents": procurement}
-                    quote, reason = self.e.housing.material_quote(project, candidate)
-                    maximum_cost = (project["required_funding_cents"] * units +
-                                    project["required_work_units"] - 1) // project["required_work_units"]
-                    if quote and not reason and procurement <= min(maximum_cost, self.ledger.balance(project["escrow_account_id"])):
-                        return candidate
+            if self.store.scalar("SELECT region_id FROM agents WHERE id=?", (agent_id,)) != project["region_id"]:
                 return None
+            terms = self.e.housing.terms(project["id"])
+            if not terms:
+                return None
+            best = None
+            escrow = self.ledger.balance(project["escrow_account_id"])
+            required = project["required_work_units"]
+            for site in self.store.query(
+                    "SELECT firm_id FROM production_sites WHERE product_key=? ORDER BY firm_id",
+                    (terms["product_key"],)):
+                firm = self.e.firms.get(site["firm_id"])
+                price = self.e.firms.product(firm)["unit_price_cents"]
+                if price <= 0:
+                    continue
+                per_work = terms["units_per_work"] * price
+                batch = min(units, firm["inventory"] // terms["units_per_work"], escrow // per_work)
+                # Exact ceiling budget: if per-work cost exceeds average,
+                # a small batch can still fit the final cent of rounding.
+                excess = per_work * required - project["required_funding_cents"]
+                if excess > 0:
+                    batch = min(batch, (required - 1) // excess)
+                if batch <= 0 or (best and batch <= best["work_units"]):
+                    continue
+                candidate = {**action, "work_units": batch, "supplier_firm_id": site["firm_id"],
+                             "procurement_cents": batch * per_work}
+                quote, reason = self.e.housing.material_quote(project, candidate)
+                if quote and not reason:
+                    best = candidate
+                    if batch == units:
+                        break
+            return best
         return action
 
     def decision_context(
@@ -1082,6 +1099,10 @@ class ConstructionEconomy:
                     f"construction-permit-{int(permit['id'])}-approve"),
             }
 
+        local_owned = "AND p.region_id=? " if self.engine_semantics_version >= 24 else ""
+        owned_params = (int(agent_id), int(agent_id), int(agent_id))
+        if local_owned:
+            owned_params += (int(agent["region_id"]),)
         owned = self.store.query_one(
             "SELECT p.* FROM construction_projects p "
             "WHERE p.status IN ('proposed','permitting','funding','building') "
@@ -1092,8 +1113,8 @@ class ConstructionEconomy:
             "(p.owner_type='agency' AND p.owner_id IN "
             " (SELECT agency_id FROM agency_staff WHERE agent_id=? AND active=1 "
             "  AND role_key='permit_clerk' AND region_id=p.region_id))) "
-            "ORDER BY p.proposed_tick,p.id LIMIT 1",
-            (int(agent_id), int(agent_id), int(agent_id)),
+            + local_owned + "ORDER BY p.proposed_tick,p.id LIMIT 1",
+            owned_params,
         )
         if self.engine_semantics_version >= 20:
             candidates = self.e.project_rights.operated_projects(agent_id)
@@ -1176,12 +1197,14 @@ class ConstructionEconomy:
                 }
 
         if action is None and owned is None:
+            local_shared = "AND region_id=? " if self.engine_semantics_version >= 24 else ""
             shared = self.store.query_one(
                 "SELECT * FROM construction_projects "
                 "WHERE status IN ('funding','building') "
                 "AND target_place_type IN ('public_facility','workplace') "
-                "ORDER BY CASE target_place_type "
-                "WHEN 'public_facility' THEN 0 ELSE 1 END,proposed_tick,id LIMIT 1"
+                + local_shared + "ORDER BY CASE target_place_type "
+                "WHEN 'public_facility' THEN 0 ELSE 1 END,proposed_tick,id LIMIT 1",
+                (int(agent["region_id"]),) if local_shared else (),
             )
             if shared is not None:
                 action = (

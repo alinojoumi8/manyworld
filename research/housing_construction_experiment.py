@@ -97,6 +97,8 @@ def _report(world, baseline, count):
     if not e.ledger.reconcile()[0] or s.tick != DAYS:
         raise RuntimeError("housing experiment did not reach a reconciled completed day")
     daily = [build_construction_projects(s,as_of_tick=day)["housing_supply"] for day in range(1,DAYS+1)]
+    if any(sum(r["occupied_homes"] for r in daily[day-1]) != count for day in (8,9)):
+        raise RuntimeError("paid household-days did not settle actual evening occupancy")
     actual_payers = {r["payer_agent_id"] for r in s.query("SELECT DISTINCT payer_agent_id FROM housing_rent_days")}
     if not actual_payers <= set(RENTERS):
         raise RuntimeError("undeclared household paid for a rental day")
@@ -110,6 +112,7 @@ def _report(world, baseline, count):
     return {"baseline":baseline,"completed_rental_homes":completed,"consumed_material_units":units,
             "funded_construction_cents":s.scalar("SELECT COALESCE(SUM(contributed_funding_cents),0) FROM construction_projects"),
             "settled_rent_cents":revenues,"paid_household_days":paid,"unmet_requested_household_days":4-paid,
+            "occupied_household_days":sum(r["occupied_homes"] for day in daily for r in day),
             "declared_renter_outlays_cents": {str(actor): s.scalar(
                 "SELECT COALESCE(SUM(amount_cents),0) FROM housing_rent_days WHERE payer_agent_id=?", (actor,))
                 for actor in RENTERS},
@@ -143,12 +146,23 @@ def run(output):
         world = _open(path,config)
         try:
             _script(world,count,baseline)
+            _advance(world)
+            asyncio.run(world.step(pause_after_phase="EXECUTION"))
+            if (world.store.get_meta()["active_tick"] != 8 or world.store.tick != 7
+                    or world.store.scalar("SELECT COUNT(*) FROM housing_rent_days WHERE tick=8") != count):
+                raise RuntimeError("paid execution interruption did not persist")
+        finally:
+            world.close()
+        world = _open(path,config)
+        try:
+            _script(world,count,baseline)
             while world.store.tick < DAYS:
                 _advance(world)
             report = _report(world,baseline,count)
             if report["paid_provider_cost_usd"] != 0:
                 raise RuntimeError("housing experiment must be provider-free")
             report["interrupted_and_resumed"] = True
+            report["paid_execution_interruption_resumed"] = True
             report["authoritative_sha256"] = canonical_hashes(world.store)["authoritative_sha256"]
             bundle = export_bundle(world.store,root/"exports")
             report["export_contract"] = validate_bundle(bundle,database=world.store)["contract_id"]

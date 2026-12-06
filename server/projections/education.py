@@ -14,10 +14,21 @@ def is_private_education_event(kind, payload):
         and isinstance(action, dict) and action.get("type") in PRIVATE_ACTION_TYPES)
 
 
+def housing_private_action_type(kind, payload):
+    if not isinstance(payload, dict):
+        return None
+    if kind not in {"action_rejected", "participant_action_queued", "participant_action_replaced",
+                    "participant_action_executed", "participant_action_rejected",
+                    "external_action_queued", "external_action_executed", "external_action_rejected",
+                    "external_action_stale"}:
+        return None
+    action = payload.get("action")
+    action_type = action.get("type") if isinstance(action, dict) else payload.get("action_type")
+    return action_type if isinstance(action_type, str) and action_type in HOUSING_PRIVATE_ACTION_TYPES else None
+
+
 def is_private_housing_event(kind, payload):
-    action = payload.get("action") if isinstance(payload, dict) else None
-    return (kind in {"action_rejected", "participant_action_queued", "participant_action_replaced"}
-            and isinstance(action, dict) and action.get("type") in HOUSING_PRIVATE_ACTION_TYPES)
+    return housing_private_action_type(kind, payload) is not None
 
 
 def private_action_receipt(action_type, result):

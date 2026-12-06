@@ -673,8 +673,8 @@ class City:
             (int(tick), int(agent_id), slot, int(desired_place_id)),
         )
 
-    def _home_place(self, region_id: int, agent_id: int, tick=None):
-        if self.engine_semantics_version >= 24:
+    def _home_place(self, region_id: int, agent_id: int, tick=None, *, include_rental=True):
+        if self.engine_semantics_version >= 24 and include_rental:
             rented = self.e.housing.home(self.store.tick if tick is None else tick, region_id, agent_id)
             if rented is not None:
                 return int(rented)
@@ -719,7 +719,7 @@ class City:
     def _business_place(self, agent, tick=None) -> tuple[int, str, int | None] | None:
         agent_id = int(agent["id"])
         if self.engine_semantics_version >= 15 and int(agent["age"]) < 18:
-            home = self._home_place(int(agent["region_id"]), agent_id, tick)
+            home = self._home_place(int(agent["region_id"]), agent_id, tick, include_rental=False)
             return (home, "routine_home", int(agent["region_id"])) if home is not None else None
         staff = self.store.query_one(
             "SELECT place_id,agency_id FROM agency_staff "
@@ -773,19 +773,23 @@ class City:
         )
         for agent in agents:
             agent_id = int(agent["id"])
-            home_id = self._home_place(int(agent["region_id"]), agent_id, tick)
+            home_id = self._home_place(int(agent["region_id"]), agent_id, tick, include_rental=False)
             rental_home = (self.e.housing.home(tick, int(agent["region_id"]), agent_id)
                            if self.engine_semantics_version >= 24 else None)
-            if home_id is not None:
-                for slot in ("morning", "evening"):
+            for slot in ("morning", "evening"):
+                # The rent decision occurs after morning/business presence
+                # and delivered work were already recorded.
+                rented = slot == "evening" and rental_home is not None
+                desired_home = rental_home if rented else home_id
+                if desired_home is not None:
                     self._cancel_routine_except(
-                        agent_id, slot, home_id, tick)
+                        agent_id, slot, desired_home, tick)
                     self._ensure_lease(
                         agent_id=agent_id,
-                        place_id=home_id,
+                        place_id=desired_home,
                         slot=slot,
                         start_tick=int(tick),
-                        end_tick=int(tick) if rental_home is not None else LONG_LEASE_END,
+                        end_tick=int(tick) if rented else LONG_LEASE_END,
                         priority=10,
                         source_type="routine_home",
                         source_id=int(agent["region_id"]),
@@ -801,7 +805,7 @@ class City:
                     place_id=place_id,
                     slot="business",
                     start_tick=int(tick),
-                    end_tick=int(tick) if rental_home == place_id and source_type == "routine_home" else LONG_LEASE_END,
+                    end_tick=LONG_LEASE_END,
                     priority=60 if source_type == "agency_assignment" else (
                         50 if source_type == "routine_work" else 5),
                     source_type=source_type,
@@ -815,9 +819,15 @@ class City:
             "UPDATE occupancy_leases SET status='cancelled',ended_tick=? "
             "WHERE agent_id=? AND status='active'", (int(tick), int(agent_id)))
 
-    def establish_effective_presence(self, tick: int) -> None:
+    def establish_effective_presence(self, tick: int, *, paid_evening_only=False) -> None:
         if not self.enabled:
             return
+        member_query = (
+            "SELECT m.agent_id FROM housing_rent_days r "
+            "JOIN household_memberships m ON m.household_id=r.household_id "
+            "WHERE r.tick=? AND m.left_tick IS NULL"
+        ) if paid_evening_only else ""
+        scope = " AND l.slot='evening' AND l.agent_id IN (" + member_query + ")" if member_query else ""
         selection = (
             "SELECT ?,slot,agent_id,place_id,id,priority,source_type FROM ("
             " SELECT l.*,ROW_NUMBER() OVER ("
@@ -827,11 +837,16 @@ class City:
             " FROM occupancy_leases l "
             " JOIN agents a ON a.id=l.agent_id AND a.alive=1 "
             " JOIN places p ON p.id=l.place_id AND p.active=1 "
-            " WHERE l.status='active' AND l.start_tick<=? AND l.end_tick>=?"
+            " WHERE l.status='active' AND l.start_tick<=? AND l.end_tick>=?" + scope +
             ") ranked WHERE rn=1 ORDER BY agent_id,slot"
         )
         parameters = (int(tick), int(tick), int(tick))
-        self.store.execute("DELETE FROM effective_presence WHERE tick=?", (int(tick),))
+        if paid_evening_only:
+            self.store.execute("DELETE FROM effective_presence WHERE tick=? AND slot='evening' "
+                               "AND agent_id IN (" + member_query + ")", (int(tick), int(tick)))
+            parameters += (int(tick),)
+        else:
+            self.store.execute("DELETE FROM effective_presence WHERE tick=?", (int(tick),))
         insert = ("INSERT INTO effective_presence "
                   "(tick,slot,agent_id,place_id,lease_id,priority,source_type) ")
         self.store.execute(insert + selection, parameters)
@@ -1304,6 +1319,8 @@ class City:
         self._schedule_appointments(tick)
         self._sync_firm_workplaces(tick)
         self._sync_routine_leases(tick)
+        if self.engine_semantics_version >= 24 and self.e.housing.enabled:
+            self.establish_effective_presence(tick, paid_evening_only=True)
         self.record_metrics(tick)
 
     def _cancel_case_appointments(self, case_id: int, tick: int) -> None:

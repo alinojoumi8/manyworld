@@ -195,6 +195,9 @@ def render_cognition_and_civic_user_slices(context: Mapping[str, Any]) -> list[s
                 separators=(",", ":"),
                 ensure_ascii=False,
             )[:6000])
+    if context.get("housing_rental"):
+        lines.append("[OPTIONAL HOUSING RENTAL - COPY AT MOST ONE QUOTE] "
+                     + json.dumps(context["housing_rental"], separators=(",", ":"), ensure_ascii=False)[:6000])
     return lines
 
 
@@ -255,6 +258,9 @@ def assemble_domain_system_prompt(
         system += CIVIC_ACTIONS_SUFFIX
     if semantics_version >= 13 and context.get("construction_work"):
         system += CONSTRUCTION_ACTIONS_SUFFIX
+    if semantics_version >= 24 and context.get("housing_rental"):
+        system += ("\nHousing rental is optional: copy one exact rent_construction_home quote "
+                   "or omit it. Do not displace required civic or management decisions.")
     if context.get("institutional_work"):
         system += (
             SEMANTICS7_INSTITUTIONAL_ACTIONS_SUFFIX

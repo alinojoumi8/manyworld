@@ -1502,11 +1502,15 @@ class ExternalAgentService:
              _iso(), str(submission_id)))
         if int(getattr(updated, "rowcount", 0) or 0) != 1:
             return
+        action_type = load_json(row["action_json"], {}).get("type")
+        housing_action = (self.economy.engine_semantics_version >= 24
+                          and action_type in {"rent_construction_home", "specify_construction_materials"})
         self.store.log_event(
             tick, f"external_action_{status}",
             {"submission_id": str(submission_id), "connection_id": str(row["connection_id"]),
              "actor_id": int(row["actor_id"]), "event_ids": event_ids,
-             "resulting_state_hash": resulting_state_hash}, phase="EXECUTION",
+             "resulting_state_hash": resulting_state_hash,
+             **({"action_type": action_type} if housing_action else {})}, phase="EXECUTION",
             subject_type="agent", subject_id=int(row["actor_id"]), importance=1.5)
 
     def state_hash(self, actor_id: int) -> str:

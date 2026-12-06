@@ -491,11 +491,13 @@ class ParticipantService:
                 ):
                     items.append(exact_action(
                         action,
-                        (f"Book one rental day for {action['quoted_rent_cents']} cents"
-                         if action["type"] == "rent_construction_home" else
-                         "Advance an authorized construction project"),
+                        "Advance an authorized construction project",
                         f"construction-{index}",
                     ))
+        for index, action in enumerate((ctx.get("housing_rental") or {}).get("eligible_actions", [])):
+            items.append(exact_action(action,
+                f"Book one rental day for {action['quoted_rent_cents']} cents",
+                f"housing-rental-{index}"))
         if self.engine_semantics_version >= 7 and bool(agent["retired"]):
             # Retirees do not search for work. Their only liquidity action is a
             # bounded transfer between the two accounts declared on their row.

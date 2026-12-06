@@ -55,8 +55,8 @@ Only one booking per project, household and payer each day can settle. The
 recorded sole original owner receives the rent via balanced ledger transfer.
 Owner households cannot rent their own offered home. If title becomes shared
 or passes into estate custody, new bookings refuse; no automatic heir consent
-or rent distribution is inferred. Routine residence uses the paid home for
-that day only. Unbooked households use existing residential district anchors;
+or rent distribution is inferred. Routine evening residence settles to the paid home at FINALIZE for that
+day only; already delivered morning, work and travel presence are not rewritten. Unbooked households use existing residential district anchors;
 those anchors do not become market-priced dwellings. Paid and actually
 occupied homes remain distinct if membership changes after booking.
 
@@ -95,7 +95,7 @@ The rehearsal uses one synthetic seed and the same four declared local
 households. Control funds one home; treatment funds two. Both demand two
 household bookings on each of two days at the same fixed rent. The test
 requires completion and material payments, observed booked/unmet demand,
-ledger and production reconciliation, interruption and resume mid-day,
+ledger and production reconciliation, interruption/resume before work and after rent EXECUTION before evening settlement,
 exact provider-free replay, unchanged source SHA-256 and validated v14
 exports. It is an allocation comparison under fixed terms, not an empirical
 rent elasticity, full disposable income, or welfare estimate.

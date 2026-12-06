@@ -1303,20 +1303,25 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
                 item.pop("payload_json", None)
                 proposals.append(item)
         outcomes = [dict(row) for row in store.query(
-            "SELECT id,tick,phase,kind,subject_type,subject_id,importance FROM events "
+            "SELECT id,tick,phase,kind,subject_type,subject_id,importance,payload_json FROM events "
             "WHERE id>? AND tick<=? ORDER BY id LIMIT 100", (event_id, int(source["tick"]) + 30))]
         source_item = dict(source)
         source_payload = load_json(source["payload_json"], {})
         from .projections.education import (PRIVATE_EVENT_TYPES, PRIVATE_ACTION_TYPES,
                                             is_private_education_event, is_private_housing_event, HOUSING_PRIVATE_ACTION_TYPES, private_action_receipt)
         from .projections.decisions import observer_event_payload
-        if is_private_education_event(source["kind"], source_payload):
+        private_housing_source = is_private_housing_event(source["kind"], source_payload)
+        if is_private_education_event(source["kind"], source_payload) or private_housing_source:
             source_payload = observer_event_payload(source["kind"], source_payload)
             source_item.pop("payload_json", None)
-        if source["kind"] in PRIVATE_EVENT_TYPES or is_private_housing_event(source["kind"], load_json(source["payload_json"], {})):
+        if source["kind"] in PRIVATE_EVENT_TYPES or private_housing_source:
             source_item.update(subject_id=None,subject_type=None)
+        if private_housing_source:
+            return {"source_event": {**source_item, "payload": source_payload},
+                    "claims": [], "exposures": [], "actions": [], "outcomes": []}
         for outcome in outcomes:
-            if outcome["kind"] in PRIVATE_EVENT_TYPES:
+            outcome_payload = load_json(outcome.pop("payload_json"), {})
+            if outcome["kind"] in PRIVATE_EVENT_TYPES or is_private_housing_event(outcome["kind"], outcome_payload):
                 outcome.update(subject_id=None,subject_type=None)
         for proposal in proposals:
             if proposal["action_type"] in PRIVATE_ACTION_TYPES:

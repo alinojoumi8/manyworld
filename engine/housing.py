@@ -57,7 +57,7 @@ class HousingConstruction:
         if rent is not None and self._landlord(project) != actor_id:
             return reject("rental terms require the living sole original owner")
         currency = self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (project["escrow_account_id"],))
-        if not self.store.query_one(
+        if not self.e.production_network.enabled or not self.store.query_one(
             "SELECT 1 FROM production_sites s JOIN firms f ON f.id=s.firm_id "
             "WHERE s.product_key=? AND f.region_id=? AND f.currency_code=? "
             "AND f.status IN ('private','listed')",
@@ -156,6 +156,11 @@ class HousingConstruction:
         payee = self.ledger.agent_checking_id(recipient)
         if payer is None or payee is None or self.ledger.balance(payer) < amount:
             return reject("rent accounts or funds are insufficient")
+        for account_id, person in ((payer, actor_id), (payee, recipient)):
+            if not self.store.query_one(
+                    "SELECT 1 FROM accounts WHERE id=? AND owner_type='agent' AND owner_id=? AND kind='checking'",
+                    (account_id,person)):
+                return reject("rent accounts must belong to the recorded parties")
         currencies = {self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (a,))
                       for a in (payer, payee, project["escrow_account_id"])}
         if len(currencies) != 1:
@@ -165,7 +170,6 @@ class HousingConstruction:
                                     household_id=household, payer_agent_id=actor_id,
                                     recipient_agent_id=recipient, payer_account_id=payer,
                                     recipient_account_id=payee, amount_cents=amount, transaction_id=txn)
-        self.e.city._sync_routine_leases(tick)
         return {"ok": True, "project_id": project["id"], "rent_id": rent_id, "transaction_id": txn,
                 "paid_cents": amount, "tick": tick}
 
@@ -213,6 +217,7 @@ class HousingConstruction:
         for p in self.store.query(
                 "SELECT p.*,t.daily_rent_cents FROM construction_material_terms t "
                 "JOIN construction_projects p ON p.id=t.project_id JOIN accounts a ON a.id=p.escrow_account_id "
+                "JOIN places l ON l.id=p.place_id AND l.active=1 AND l.region_id=p.region_id "
                 "WHERE p.status='completed' AND p.completed_tick<=? AND p.region_id=? AND a.currency_code=? "
                 "AND t.daily_rent_cents<=? AND NOT EXISTS "
                 "(SELECT 1 FROM housing_rent_days r WHERE r.project_id=p.id AND r.tick=?) "
@@ -306,7 +311,11 @@ class HousingConstruction:
                         row["supplier_account_id"], amount, tick=row["tick"],
                         source_owner=("construction_project", project_id), target_owner=("firm", row["supplier_firm_id"]))
                     if wage:
-                        worker_account = self.ledger.agent_checking_id(row["actor_agent_id"])
+                        worker_account = self.store.scalar(
+                            "SELECT a.id FROM accounts a JOIN ledger_entries le ON le.account_id=a.id "
+                            "WHERE le.txn_id=? AND a.owner_type='agent' AND a.owner_id=? "
+                            "AND a.kind='checking' AND le.delta_cents>0",
+                            (row["wage_transaction_id"],row["actor_agent_id"]))
                         self.e.production_network._audit_transfer(
                             row["wage_transaction_id"], "construction_wage", project["escrow_account_id"],
                             worker_account, wage, tick=row["tick"], source_owner=("construction_project", project_id),
@@ -342,3 +351,13 @@ class HousingConstruction:
                 "AND m.joined_tick<=ep.tick AND (m.left_tick IS NULL OR m.left_tick>ep.tick))",
                 (boundary,)):
             raise ProductionError("rental residence lacks a paid household-day")
+
+        if tick is not None and tick <= boundary and self.store.query_one(
+                "SELECT 1 FROM housing_rent_days r JOIN construction_projects p ON p.id=r.project_id "
+                "JOIN household_memberships m ON m.household_id=r.household_id "
+                "JOIN agents a ON a.id=m.agent_id AND a.alive=1 AND a.region_id=p.region_id "
+                "LEFT JOIN effective_presence ep ON ep.agent_id=a.id AND ep.tick=r.tick AND ep.slot='evening' "
+                "WHERE r.tick=? AND m.left_tick IS NULL AND "
+                "(ep.agent_id IS NULL OR (ep.source_type='routine_home' AND ep.place_id<>p.place_id))",
+                (tick,)):
+            raise ProductionError("paid local household lacks settled evening residence")

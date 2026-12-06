@@ -366,11 +366,10 @@ class ContextBuilder:
             # checking funds on a routine housing choice.
             rent_options = self.e.housing.rent_options(tick, int(agent_row["id"]))
             if rent_options:
-                construction = ctx.setdefault("construction_work", {
-                    "rule": "copy one eligible action exactly or deliberately do nothing",
-                    "eligible_actions": []})
-                construction["eligible_actions"] += rent_options
-                construction["rental_contract"] = "Pay the quoted rent for one household on this day only; no automatic renewal."
+                ctx["housing_rental"] = {
+                    "rule": "Optional: copy an affordable quote exactly; do not replace required work or civic tasks.",
+                    "eligible_actions": rent_options,
+                    "rental_contract": "Pay the quoted rent for one household on this day only; no automatic renewal."}
         if self.engine_semantics_version >= 15:
             ctx["household"] = self.e.households.decision_context(int(agent_row["id"]), tick)
         if self.engine_semantics_version >= 17:

@@ -1,7 +1,7 @@
 """Read-only decision telemetry; never expose observations or private menus."""
 import json
 
-from .education import PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES, HOUSING_PRIVATE_ACTION_TYPES, private_action_receipt
+from .education import PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES, HOUSING_PRIVATE_ACTION_TYPES, housing_private_action_type, private_action_receipt
 
 
 def decision_summary(payload):
@@ -27,6 +27,9 @@ def decision_summary(payload):
 def observer_event_payload(kind, payload):
     if kind in PRIVATE_EVENT_TYPES:
         return {"visibility": "aggregate_only"}
+    housing_action = housing_private_action_type(kind, payload)
+    if housing_action:
+        return {"action": {"type": housing_action}, "visibility": "private_housing"}
     if isinstance(payload, dict) and kind in {"action_rejected", "participant_action_queued", "participant_action_replaced"}:
         action = payload.get("action")
         if isinstance(action, dict) and action.get("type") in PRIVATE_ACTION_TYPES:

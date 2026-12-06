@@ -39,22 +39,22 @@ def _terms(world, project, owner=18, **kwargs):
 
 
 def _fund(world, project, owner=18, funding=5000):
-    permit = _action(world, 2, owner, "apply_construction_permit", "permit-0001", project_id=project)
+    permit = _action(world, 2, owner, "apply_construction_permit", f"permit-{project:04d}", project_id=project)
     assert permit["ok"], permit
-    approved = _action(world, 3, 25, "decide_construction_permit", "approval-0001",
+    approved = _action(world, 3, 25, "decide_construction_permit", f"approval-{project:04d}",
         case_id=permit["permit_case_id"], decision="approve", reason_code="requirements_verified")
     assert approved["ok"], approved
-    funded = _action(world, 4, owner, "contribute_construction_funding", "funding-0001",
+    funded = _action(world, 4, owner, "contribute_construction_funding", f"funding-{project:04d}",
         project_id=project, amount_cents=funding)
     assert funded["ok"], funded
     world.economy.daily_time.prepare_day(5)
 
 
-def _work(world, project, *, supplier=1, tick=5, key="material-work", procurement=3196):
+def _work(world, project, *, actor=18, supplier=1, tick=5, key="material-work", procurement=3196):
     action = dict(project_id=project, work_units=2, wage_cents=500, procurement_cents=procurement)
     if supplier is not None:
         action["supplier_firm_id"] = supplier
-    return _action(world, tick, 18, "perform_construction_work", key, **action)
+    return _action(world, tick, actor, "perform_construction_work", key, **action)
 
 
 def _rent(world, project, actor=17, tick=5, key="rent-house-0001", amount=300):
@@ -99,6 +99,8 @@ def test_material_stock_wages_funding_and_paid_occupancy(world):
     before = {actor:e.ledger.balance(e.ledger.agent_checking_id(actor)) for actor in [17,18,19]}
     assert not _rent(world, project, actor=18, key="owner-rent")["ok"]
     assert not _rent(world, project, amount=299, key="wrong-rent")["ok"]
+    e.city.establish_effective_presence(5)
+    prior_morning = s.scalar("SELECT place_id FROM effective_presence WHERE agent_id=17 AND tick=5 AND slot='morning'")
     paid = _rent(world, project)
     assert paid["ok"], paid
     assert _rent(world, project)["idempotent"]
@@ -107,7 +109,9 @@ def test_material_stock_wages_funding_and_paid_occupancy(world):
     assert e.ledger.balance(e.ledger.agent_checking_id(17)) == before[17] - 300
     assert e.ledger.balance(e.ledger.agent_checking_id(18)) == before[18] + 300
     assert e.ledger.balance(e.ledger.agent_checking_id(19)) == before[19]
-    e.city.establish_effective_presence(5)
+    e.city.finalize(5)
+    assert s.scalar("SELECT place_id FROM effective_presence WHERE agent_id=17 AND tick=5 AND slot='morning'") == prior_morning
+    assert prior_morning != place
     assert s.scalar("SELECT place_id FROM effective_presence WHERE agent_id=17 AND tick=5 AND slot='evening'") == place
     assert e.city._home_place(1,17,6) != place
     assert s.scalar("SELECT MAX(end_tick) FROM occupancy_leases WHERE agent_id=17 AND place_id=?", (place,)) == 5
@@ -184,8 +188,9 @@ def test_public_api_historical_projection_and_material_contract(world):
     assert _terms(world, project)["ok"]
     _fund(world, project)
     assert _work(world, project)["ok"]
-    assert _rent(world, project)["ok"]
     world.economy.city.establish_effective_presence(5)
+    assert _rent(world, project)["ok"]
+    world.economy.city.finalize(5)
     world.store.set_meta(tick=5)
     app = FastAPI()
     install_v2_routes(app, world, SimpleNamespace(hosted_safe=False))
@@ -224,3 +229,115 @@ def test_refused_rent_public_receipt_does_not_link_private_household(world):
     assert event["payload"] == {"action":{"type":"rent_construction_home"},"visibility":"private_housing"}
     assert private_action_receipt("rent_construction_home",
         {"ok":True,"rent_id":1,"project_id":project,"transaction_id":42})[1] == {"ok":True,"visibility":"private_housing"}
+
+
+def test_occupied_owner_home_uses_paid_rental_only_in_evening(world):
+    loaner = _propose(world)["project_id"]
+    assert _terms(world, loaner)["ok"]
+    _fund(world, loaner)
+    rental = _work(world, loaner)["place_id"]
+    own_project = _propose(world, owner=17, name="owned")["project_id"]
+    assert _terms(world, own_project, owner=17, rent=None)["ok"]
+    _fund(world, own_project, owner=17)
+    own = _work(world, own_project, actor=17)["place_id"]
+    e, s = world.economy, world.store
+    e.city.run_nightly(6)
+    assert _rent(world,loaner,tick=6)["ok"]
+    e.city.finalize(6)
+    assert s.scalar("SELECT place_id FROM effective_presence WHERE agent_id=17 AND tick=6 AND slot='morning'") == own
+    assert s.scalar("SELECT place_id FROM effective_presence WHERE agent_id=17 AND tick=6 AND slot='evening'") == rental
+    e.housing.check_invariants(tick=6,completed_through=6)
+
+
+def test_small_material_work_option_uses_feasible_stock_and_local_worker(world):
+    project = _propose(world, funding=20_000)["project_id"]
+    assert _terms(world,project,units=12)["ok"]
+    _fund(world,project,funding=20_000)
+    e = world.economy
+    row = e.construction._project(project)
+    option = e.construction._work_action(18,5,row)
+    assert option["work_units"] == 1 and option["procurement_cents"] == 12*799
+    result = world.runtime.executor.execute_action(5,18,option)
+    assert result["ok"] and result["status"] == "building"
+    assert e.construction._work_action(18,5,e.construction._project(project)) is None
+    with e.store.savepoint("remote_worker_test"):
+        e.store.update("agents", 17, region_id=None)
+        assert e.construction._work_action(17,5,row) is None
+    e.production_network.check_invariants()
+
+
+def test_founder_rent_choice_is_optional_not_a_management_replacement(world):
+    project = _propose(world)["project_id"]
+    assert _terms(world,project)["ok"]
+    _fund(world,project)
+    assert _work(world,project)["ok"]
+    founder = world.economy.business_control.operator_at(3)
+    row = world.store.query_one("SELECT * FROM agents WHERE id=?", (founder,))
+    assert row["kind"] == "citizen" and founder != 18
+    context=world.runtime.ctx.build(row,5,firm_id=3,read_only=True)
+    assert context["housing_rental"]["eligible_actions"][0]["project_id"] == project
+    system,user=world.runtime.ctx.render_prompt(context)
+    assert "Housing rental is optional" in system
+    assert "OPTIONAL HOUSING RENTAL" in user
+    assert "Manage your firm" in user
+    assert "Decide whether to advance the supplied construction project" not in user
+
+
+def test_private_housing_terminal_events_and_denied_graph_root(world):
+    from causal import CausalLinkService
+    from server.projections.causal import build_causal_projection
+    from server.projections.envelope import ordinary_principal_for_store
+    from server.projections.events import build_events
+
+    s = world.store
+    project = _propose(world)["project_id"]
+    assert not _rent(world,project,tick=1)["ok"]
+    proposal_id = s.scalar("SELECT MAX(id) FROM action_proposals WHERE action_type='rent_construction_home'")
+    event_id = s.log_event(2,"external_action_executed",
+        {"submission_id":"private-submission","actor_id":17,"action_type":"rent_construction_home"},
+        phase="EXECUTION",subject_type="agent",subject_id=17)
+    public_neighbor = s.log_event(3,"public_neighbor",{"actor_id":17},
+        phase="EXECUTION",subject_type="agent",subject_id=17)
+    CausalLinkService(s).create("action_proposal",proposal_id,"event",public_neighbor,"triggered","engine")
+    projection = build_causal_projection(s,ordinary_principal_for_store(s),"action_proposal",proposal_id,as_of_tick=3)
+    assert projection["root"] is None and projection["nodes"] == projection["edges"] == projection["semantic_rows"] == []
+    event = build_events(s,as_of_tick=3,kinds=("external_action_executed",))["items"][0]
+    assert event["id"] == event_id and event["subject_id"] is None
+    assert event["payload"] == {"action":{"type":"rent_construction_home"},"visibility":"private_housing"}
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from server.v2_api import install_v2_routes
+    s.set_meta(tick=3)
+    app=FastAPI()
+    install_v2_routes(app,world,SimpleNamespace(hosted_safe=False))
+    with TestClient(app) as client:
+        private=client.get(f"/api/v2/causal/{event_id}").json()
+        assert private["source_event"]["subject_id"] is None
+        assert "payload_json" not in private["source_event"]
+        assert private["outcomes"] == private["actions"] == []
+        public_id=s.scalar("SELECT proposed_event_id FROM construction_projects WHERE id=?", (project,))
+        outcomes=client.get(f"/api/v2/causal/{public_id}").json()["outcomes"]
+        hidden=next(row for row in outcomes if row["id"] == event_id)
+        assert hidden["subject_id"] is None and "payload_json" not in hidden
+
+
+def test_same_household_cannot_book_two_homes_and_unaffordable_rent_refuses(world):
+    e, s = world.economy, world.store
+    first = _propose(world)["project_id"]
+    assert _terms(world,first)["ok"]
+    _fund(world,first)
+    assert _work(world,first)["ok"]
+    second = _propose(world,owner=19,name="second")["project_id"]
+    assert _terms(world,second,owner=19,rent=1_000_000_000)["ok"]
+    _fund(world,second,owner=19)
+    assert _work(world,second,actor=19)["ok"]
+    assert not _rent(world,second,actor=17,amount=1_000_000_000,key="unaffordable")["ok"]
+    assert s.scalar("SELECT COUNT(*) FROM housing_rent_days") == 0
+    assert _rent(world,first,actor=17)["ok"]
+    # A subsequent quote for another home is rejected before touching money,
+    # even if the competing rental would itself be unaffordable.
+    rejected = _rent(world,second,actor=17,amount=1_000_000_000,key="double-booking")
+    assert not rejected["ok"] and "already has a paid booking" in rejected["reason"]
+    assert s.scalar("SELECT COUNT(*) FROM housing_rent_days") == 1
+    assert e.ledger.reconcile()[0]

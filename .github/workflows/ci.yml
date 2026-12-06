@@ -435,6 +435,8 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements.lock
+      - name: Install locked dependencies
+        run: python -m pip install --require-hashes -r requirements.lock
       - name: Verify rental days, material deliveries, and compatible storage
         run: python -m pytest -q tests/test_housing_contract.py tests/test_semantics24_housing.py
       - name: Verify paired housing supply, interruption, and exact replay
