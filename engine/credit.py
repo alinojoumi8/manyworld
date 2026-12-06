@@ -14,7 +14,7 @@ import math
 from dataclasses import dataclass
 from typing import Optional
 
-from .bank_funding import FIRM_OPERATING_KINDS, FundingPolicy, ceiling_ratio
+from .bank_funding import FIRM_OPERATING_KINDS, FundingPolicy, ceiling_ratio, funding_requirements, lendable_capacity_cents
 from .ledger import Ledger, Leg, SYS_LOSS
 from .local_participation import is_local
 from .semantics import BANK_FUNDING_SEMANTICS_VERSION
@@ -142,6 +142,14 @@ class Bank:
                 "active_principal_cents": self.outstanding_loans(bank_id),
                 "capital_cash_cents": self.ledger.balance(bank["equity_account_id"]),
                 "clearing_payable_cents": self.clearing_overdraft_cents(bank_id)}
+
+    def lendable_capacity_cents(self, bank_id: int) -> int:
+        """Read-only stock capacity for prepared credit approval choices."""
+        bank = self.get(bank_id)
+        policy = self.funding_policy
+        if policy is None or not bank or bank["status"] != "open":
+            return 0
+        return lendable_capacity_cents(self.funding_snapshot(bank_id), bank["reserve_requirement_bps"], policy)
 
     def funding_shortfall(self, bank_id: int) -> int:
         """Current signed reserve-floor shortfall for opt-in funding rules."""
@@ -301,11 +309,8 @@ class Bank:
                     service * policy.firm_cash_flow_window_ticks * policy.min_firm_debt_service_coverage_bps):
                 record("insufficient_operating_cash_flow")
                 return None
-        floor = ceiling_ratio(state["deposit_cents"] + terms.amount_cents, bank["reserve_requirement_bps"])
-        floor += state["clearing_payable_cents"]
-        funding = max(0, floor + terms.amount_cents - state["reserves_cents"])
-        capital_floor = ceiling_ratio(state["active_principal_cents"] + terms.amount_cents,
-                                      policy.min_capital_buffer_bps)
+        floor, funding, capital_floor = funding_requirements(
+            state, bank["reserve_requirement_bps"], policy.min_capital_buffer_bps, terms.amount_cents)
         evidence.update(projected_reserve_floor_cents=floor, required_capital_funding_cents=funding,
                         projected_capital_floor_cents=capital_floor)
         if funding > 0 and policy.regime == "reserves_only":

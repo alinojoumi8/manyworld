@@ -1436,7 +1436,8 @@ def founder_decision(context: dict, *, consumption_probe: dict | None = None) ->
     # or if opt-in collateral makes a bank request unavailable (R13).
     if (cash < payroll and firm.get("is_private")
             and (firm.get("has_pending_loan") or recent_loan or loan_unavailable)
-            and not firm.get("has_pending_pitch")):
+            and not firm.get("has_pending_pitch")
+            and not (context.get("bank_funding_policy") or {}).get("startup_authorization_required")):
         actions.append({"type": "pitch_vc", "firm_id": firm["firm_id"],
                         "ask": max(500_00, payroll * 3),
                         "summary": f"growth capital for {firm.get('name', 'the firm')}"})

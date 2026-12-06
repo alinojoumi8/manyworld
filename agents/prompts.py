@@ -421,6 +421,9 @@ class ContextBuilder:
             ctx["election_work"] = self.e.ballots.context(int(agent_row["id"]), tick)
         if self.e.bank.funding_policy is not None:
             ctx["bank_funding_policy"] = self.e.bank.funding_policy.model_dump()
+            startup = self.config.get("entrepreneurship", {})
+            ctx["bank_funding_policy"]["startup_authorization_required"] = bool(
+                startup.get("enabled", False) and tick >= max(0, int(startup.get("activation_tick", 0))))
             if ctx.get("my_firm"):
                 ctx["bank_funding_policy"]["firm_bank_id"] = self.store.scalar(
                     "SELECT a.bank_id FROM firms f JOIN accounts a ON a.id=f.account_id WHERE f.id=?",

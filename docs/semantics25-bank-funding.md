@@ -76,3 +76,8 @@ the borrower's actual deposit bank and expose a whole-cent cash collateral
 pledge. A pledge does not move cash or imply a successful loan. The scripted
 founder requests an affordable pledge rather than silently assuming collateral.
 The bank's live underwriting decision remains authoritative at execution.
+Prepared bank approvals use the same projected reserve and capital floors as
+origination to bound total principal. Borrower cash flow, collateral and
+identity still require live underwriting. Entrepreneurship-enabled worlds
+continue to require the supplied startup pitch authorization; unavailable
+credit is not a bypass of that contract.

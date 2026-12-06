@@ -148,12 +148,11 @@ def enrich_decision_context(builder, actor, tick: int, context: dict) -> None:
             risk = json.loads(row["risk_policy_json"] or "{}")
             key = f"bank:{row['bank_id']}:{row['currency_code']}"
             balance = economy.ledger.balance(row["reserve_account_id"])
-            if funding is not None and funding.regime == "capital_supplemented":
-                from engine.bank_funding import ceiling_ratio
-                snapshot = economy.bank.funding_snapshot(row["bank_id"])
-                balance += max(0, snapshot["capital_cash_cents"] - ceiling_ratio(
-                    snapshot["active_principal_cents"], funding.min_capital_buffer_bps))
+            if funding is not None:
+                balance = economy.bank.lendable_capacity_cents(row["bank_id"])
             resources[key] = {"balance_cents": balance, "committed_cents": 0, "available_cents": balance}
+            if funding is not None and row["amount_cents"] > balance:
+                continue
             leverage = row["amount_cents"] / max(1, application["borrower_income_cents"])
             rate = int(context["policy_rate_bps"]) + 300 + int(600 * min(1, leverage))
             rate = max(int(risk.get("min_rate_bps", 300)), min(int(risk.get("max_rate_bps", 3000)), rate))

@@ -636,3 +636,54 @@ def test_opt_in_nightly_liquidity_snapshot_is_private_but_legacy_is_unchanged(op
     assert output[0]["payload"] == {"bank_id":1,"source":"night_close","visibility":"private_bank_funding"}
     legacy = {k:v for k,v in raw.items() if k != "bank_funding_regime"}
     assert observer_event_payload("liquidity_support_requested", legacy) == legacy
+
+
+def test_prepared_credit_approval_capacity_preserves_both_projected_floors(open_world):
+    from .conftest import make_agent
+    from engine.bank_funding import funding_requirements
+    from tests.test_jev_domains import domain_config
+
+    w = open_world()
+    b, l, s = w.economy.bank, w.economy.ledger, w.store
+    borrower, _ = make_agent(w.economy, 2, "Borrower", cash=10_000)
+    equity = b.get(2)["equity_account_id"]
+    l.transfer(1, equity, l.system_account(SYS_EXTERNAL), l.balance(equity)-100_000)
+    state = b.funding_snapshot(2)
+    capacity = b.lendable_capacity_cents(2)
+    assert 0 < capacity < 90_000
+    _, funding, capital_floor = funding_requirements(state, 1000, 1000, capacity)
+    assert state["capital_cash_cents"]-funding >= capital_floor
+    _, next_funding, next_floor = funding_requirements(state, 1000, 1000, capacity+1)
+    assert state["capital_cash_cents"]-next_funding < next_floor
+    application = w.runtime.executor.execute_action(1, borrower, {"type":"apply_loan", "bank_id":2,
+        "amount":90_000, "cash_collateral_cents":9000})
+    assert application["ok"], application
+    builder = w.runtime.ctx
+    builder.config["llm"]["decision_policy"] = domain_config("personal_finance")["llm"]["decision_policy"]
+    officer = s.query_one("SELECT * FROM agents WHERE id=3")
+    context = builder.build(officer, 2, read_only=True)
+    options = [row["action"] for row in context["prepared_decision_options"]
+               if row["action"].get("application_id") == application["application_id"]]
+    assert [option["type"] for option in options] == ["deny_loan"]
+    assert b.disburse_loan(2, 2, "agent", borrower, LoanTerms(capacity, 0, 30),
+                          collateral={"cash":(capacity+9)//10}) is not None
+    assert l.reconcile()[0]
+
+
+def test_unavailable_credit_does_not_invent_unauthorized_startup_pitch(open_world):
+    from agents.policies import founder_decision
+
+    w = open_world()
+    _, _, founder = _firm(w)
+    w.config["entrepreneurship"] = {"enabled":True, "activation_tick":0}
+    actor = w.store.query_one("SELECT * FROM agents WHERE id=?", (founder,))
+    context = w.runtime.ctx.build(actor, 2, read_only=True)
+    assert context["bank_funding_policy"]["startup_authorization_required"] is True
+    context["startup_work"] = {"eligible_actions":[]}
+    context["my_firm"].update(cash=1000, payroll=30_000, is_private=True,
+                              has_pending_loan=False, has_recent_loan_application=False, has_pending_pitch=False)
+    generic = {"type":"pitch_vc", "firm_id":1, "ask":90_000,
+               "summary":"growth capital for the firm"}
+    assert w.runtime.executor.pitch_prerequisite_error(2, founder, generic) is not None
+    choices = founder_decision(context)["actions"]
+    assert not any(a["type"] in {"apply_loan", "pitch_vc"} for a in choices)
