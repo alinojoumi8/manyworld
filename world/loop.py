@@ -179,6 +179,7 @@ class World:
         """Genesis for a fresh run (no-op if already initialised)."""
         if self.store.scalar("SELECT COUNT(*) FROM agents", default=0):
             self.economy.production_network.validate_existing()
+            self.economy.housing.check_invariants()
             if 12 <= self.engine_semantics_version < 20:
                 # Preserve legacy replay. New semantics resume the committed
                 # city; recalculating it here can apply later ownership to the
@@ -784,6 +785,9 @@ class World:
                         self._invalidate_world_state()
                 elif phase == "EVENING":
                     if "conversation_pairs" not in state:
+                        if self.engine_semantics_version >= 24:
+                            with self.store.savepoint(f"tick_{tick}_rental_evening"):
+                                self.economy.city.refresh_paid_evening_presence(tick)
                         planned_pairs = self.conversations.plan_pairs(tick)
                         state["conversation_pairs"] = [
                             list(pair) for pair in planned_pairs]
@@ -1325,6 +1329,12 @@ class World:
         except EducationError as error:
             raise ReconciliationError(f"tick {tick} FINALIZE: {error}") from error
         self.economy.packs.run_phase_hook("on_finalize", self.economy, tick)
+        if self.engine_semantics_version >= 24:
+            from engine.production_network import ProductionError
+            try:
+                self.economy.city.finalize_housing(tick)
+            except ProductionError as error:
+                raise ReconciliationError(f"tick {tick} FINALIZE: {error}") from error
         # Tick-T metrics describe the completed day, including its settled actions.
         self.metrics.snapshot(tick)
         # Predictions resolve against completed-day state.
@@ -1377,6 +1387,8 @@ class World:
                 self.economy.earned_wages.check_invariants()
                 self.economy.education.check_invariants(tick=tick)
                 self.economy.production_network.check_invariants(tick=tick)
+                self.economy.housing.check_invariants(
+                    tick=tick, completed_through=tick if phase == "FINALIZE" else self.store.tick)
             except (TimeBudgetError, WageClaimError, EducationError, ProductionError) as error:
                 raise ReconciliationError(f"tick {tick} {phase}: {error}") from error
         if self.engine_semantics_version >= 15:

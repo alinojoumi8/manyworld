@@ -62,6 +62,7 @@ from server.projections.city_conversations import build_city_conversations
 from server.projections.city_news import build_city_news
 from server.projections.city_activity import CATEGORIES, build_city_activity
 from server.projections.city_society import build_city_households, build_city_institutions
+from server.projections.construction import housing_supply_as_of
 from server.projections.construction import hidden_home_place_ids, redact_hidden_home_locations
 from server.projections.legal_relief import monetary_relief_as_of
 from server.projections.population import (
@@ -710,6 +711,9 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
                               if place["id"] not in hidden_homes]
         if "construction_projects" in selected:
             data["construction_projects"] = visible_construction
+            housing_supply = housing_supply_as_of(store, as_of_tick)
+            if housing_supply is not None:
+                data["housing_supply"] = housing_supply
         if "presence" in selected:
             # Presence can carry exact place coordinates. Keep peripheral
             # identities out of every observer mode so `all` can lay them out
@@ -1299,25 +1303,33 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
                 item.pop("payload_json", None)
                 proposals.append(item)
         outcomes = [dict(row) for row in store.query(
-            "SELECT id,tick,phase,kind,subject_type,subject_id,importance FROM events "
+            "SELECT id,tick,phase,kind,subject_type,subject_id,importance,payload_json FROM events "
             "WHERE id>? AND tick<=? ORDER BY id LIMIT 100", (event_id, int(source["tick"]) + 30))]
         source_item = dict(source)
         source_payload = load_json(source["payload_json"], {})
         from .projections.education import (PRIVATE_EVENT_TYPES, PRIVATE_ACTION_TYPES,
-                                            is_private_education_event, private_action_receipt)
+                                            is_private_education_event, is_private_housing_event, HOUSING_PRIVATE_ACTION_TYPES, private_action_receipt)
         from .projections.decisions import observer_event_payload
-        if is_private_education_event(source["kind"], source_payload):
+        private_housing_source = is_private_housing_event(source["kind"], source_payload)
+        if (source["kind"] == "typed_decision"
+                or is_private_education_event(source["kind"], source_payload) or private_housing_source):
             source_payload = observer_event_payload(source["kind"], source_payload)
             source_item.pop("payload_json", None)
-        if source["kind"] in PRIVATE_EVENT_TYPES:
+        if source["kind"] in PRIVATE_EVENT_TYPES or private_housing_source:
             source_item.update(subject_id=None,subject_type=None)
+        if private_housing_source:
+            return {"source_event": {**source_item, "payload": source_payload},
+                    "claims": [], "exposures": [], "actions": [], "outcomes": []}
         for outcome in outcomes:
-            if outcome["kind"] in PRIVATE_EVENT_TYPES:
+            outcome_payload = load_json(outcome.pop("payload_json"), {})
+            if outcome["kind"] in PRIVATE_EVENT_TYPES or is_private_housing_event(outcome["kind"], outcome_payload):
                 outcome.update(subject_id=None,subject_type=None)
         for proposal in proposals:
             if proposal["action_type"] in PRIVATE_ACTION_TYPES:
                 _, result = private_action_receipt(proposal["action_type"], load_json(proposal["result_json"], None))
                 proposal.update(result_json=json.dumps(result), rationale_summary=None)
+                if proposal["action_type"] in HOUSING_PRIVATE_ACTION_TYPES:
+                    proposal.update(actor_id=None)
         return {"source_event": {**source_item, "payload": source_payload},
                 "claims": claims, "exposures": exposures, "actions": proposals, "outcomes": outcomes}
 

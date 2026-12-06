@@ -1,7 +1,7 @@
 """Fail-closed command model and handler registration."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable, Type
 
 from pydantic import BaseModel, ValidationError as PydanticValidationError
@@ -22,6 +22,7 @@ from .models import AcceptEstatePropertyBid, PlaceEstatePropertyBid, WithdrawEst
 from .models import AcceptEstateUnlistedBid, PlaceEstateUnlistedBid, WithdrawEstateUnlistedBid
 from .models import CastElectionVote
 from .models import InstallProductionCapital, PurchaseProductionInput
+from .models import MaterialConstructionWork, RentConstructionHome, SpecifyConstructionMaterials
 from .models import CloseEducationSchool, EnrollEducation, PostQualifiedJob, SetEducationTimePlan, WithdrawEducation
 
 
@@ -53,6 +54,8 @@ class CommandRegistry:
             raise CommandValidationError(f"unknown action type: {command_type}")
         if semantics < definition.introduced_in_semantics:
             raise CommandValidationError(f"unknown action type: {command_type}")
+        if semantics >= 24 and command_type == "perform_construction_work":
+            return replace(definition, model=MaterialConstructionWork)
         return definition
 
     def validate(self, command_type: str, payload: dict, semantics: int) -> tuple[CommandDefinition, dict]:
@@ -82,6 +85,11 @@ COGNITION_MODELS = {
     "cancel_compute_plan": CancelComputePlan,
     "set_compute_sponsorship": SetComputeSponsorship,
     "study_skill": StudySkill,
+}
+
+HOUSING_MODELS = {
+    "specify_construction_materials": SpecifyConstructionMaterials,
+    "rent_construction_home": RentConstructionHome,
 }
 
 PRODUCTION_MODELS = {
@@ -144,6 +152,7 @@ def default_registry(known_types: Iterable[str]) -> CommandRegistry:
         | set(COGNITION_MODELS)
         | set(EDUCATION_MODELS)
         | set(PRODUCTION_MODELS)
+        | set(HOUSING_MODELS)
         | set(CIVIC_MODELS)
         | set(CONSTRUCTION_MODELS)
         | set(HOUSEHOLD_MODELS)
@@ -176,6 +185,8 @@ def default_registry(known_types: Iterable[str]) -> CommandRegistry:
         ))
     for command_type, model in EDUCATION_MODELS.items():
         registry.register(CommandDefinition(command_type, model, f"_do_{command_type}", 22))
+    for command_type, model in HOUSING_MODELS.items():
+        registry.register(CommandDefinition(command_type, model, f"_do_{command_type}", 24))
     for command_type, model in PRODUCTION_MODELS.items():
         registry.register(CommandDefinition(command_type, model, f"_do_{command_type}", 23))
     for command_type, model in CIVIC_MODELS.items():

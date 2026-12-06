@@ -1,7 +1,7 @@
 """Read-only decision telemetry; never expose observations or private menus."""
 import json
 
-from .education import PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES
+from .education import PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES, HOUSING_PRIVATE_ACTION_TYPES, housing_private_action_type, is_private_housing_event, private_action_receipt
 
 
 def decision_summary(payload):
@@ -16,7 +16,8 @@ def decision_summary(payload):
         "coverage_excluded_count": len(payload.get("coverage_exclusions", [])),
         "confidence": payload.get("confidence"), "escalated": payload.get("escalated") is True,
         "confidence_meaning": "Answer concentration, not probability of economic success",
-        "action_types": [a.get("type") for a in selected.get("actions", [])],
+        "action_types": [a.get("type") for a in selected.get("actions", [])
+                         if a.get("type") not in HOUSING_PRIVATE_ACTION_TYPES],
         "accepted": sum(o.get("ok") is True for o in outcomes), "attempted": len(outcomes),
         "provider_calls": len(calls), "cost_usd": sum(c.get("cost_usd", 0) for c in calls),
         "models": sorted({c.get("resolved_model") or c.get("requested_model", "unknown") for c in calls}),
@@ -26,17 +27,23 @@ def decision_summary(payload):
 def observer_event_payload(kind, payload):
     if kind in PRIVATE_EVENT_TYPES:
         return {"visibility": "aggregate_only"}
+    if kind == "typed_decision":
+        return decision_summary(payload)
+    housing_action = housing_private_action_type(kind, payload)
+    if housing_action:
+        return {"action": {"type": housing_action}, "visibility": "private_housing"}
     if isinstance(payload, dict) and kind in {"action_rejected", "participant_action_queued", "participant_action_replaced"}:
         action = payload.get("action")
         if isinstance(action, dict) and action.get("type") in PRIVATE_ACTION_TYPES:
-            return {"action": {"type": action["type"]}, "visibility": "private_education"}
+            _, redacted = private_action_receipt(action["type"], None)
+            return {"action": {"type": action["type"]}, "visibility": redacted["visibility"]}
     if kind == "bounded_selection":
         return {"service": payload.get("service"), "controller": payload.get("controller"),
                 "provider_calls": len(payload.get("calls", [])),
                 "cost_usd": sum(c.get("cost_usd", 0) for c in payload.get("calls", []))}
     if kind == "lobbying_activity" and isinstance(payload, dict) and "message_id" in payload:
         return {k: v for k, v in payload.items() if k != "message_id"}
-    return decision_summary(payload) if kind == "typed_decision" else payload
+    return payload
 
 
 def build_decision_workspace(store, *, as_of_tick):
@@ -62,7 +69,11 @@ def build_decision_workspace(store, *, as_of_tick):
         FROM events WHERE kind='bounded_selection' AND tick<=?
         GROUP BY json_extract(payload_json,'$.service') ORDER BY service
         """, (as_of_tick,))]
+    items = []
+    for row in rows:
+        payload = json.loads(row["payload_json"])
+        items.append({"id": row["id"], "tick": row["tick"],
+            "agent_id": None if is_private_housing_event("typed_decision", payload) else row["subject_id"],
+            **decision_summary(payload)})
     return {"total": total, "window": 200, "totals": totals, "totals_scope": "all_decisions_through_as_of_tick",
-        "services": services, "items": [
-        {"id": row["id"], "tick": row["tick"], "agent_id": row["subject_id"],
-         **decision_summary(json.loads(row["payload_json"]))} for row in rows]}
+        "services": services, "items": items}

@@ -5,7 +5,8 @@ from causal import CausalLinkService
 from communications.policy import CommunicationPolicy, MessageField, Principal
 from engine.store import load_json
 from .decisions import observer_event_payload
-from .education import PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES, private_action_receipt
+from .education import (PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES, HOUSING_PRIVATE_ACTION_TYPES,
+                        is_private_housing_event, private_action_receipt)
 
 
 def _message_for_memory(store, memory_id: int) -> int | None:
@@ -15,9 +16,22 @@ def _message_for_memory(store, memory_id: int) -> int | None:
     return int(value) if value is not None else None
 
 
+def _housing_private_node(store, kind, object_id):
+    if kind == "action_proposal":
+        return store.scalar("SELECT action_type FROM action_proposals WHERE id=?", (object_id,)) in HOUSING_PRIVATE_ACTION_TYPES
+    if kind == "ledger_transaction":
+        return store.scalar("SELECT kind FROM transactions WHERE id=?", (object_id,)) == "construction_home_rent"
+    if kind == "event":
+        row = store.query_one("SELECT kind,payload_json FROM events WHERE id=?", (object_id,))
+        return bool(row and is_private_housing_event(row["kind"], load_json(row["payload_json"], {}) or {}))
+    return False
+
+
 def _node_allowed(store, policy, principal, node: dict, as_of_tick: int) -> bool:
     kind = str(node["kind"])
     object_id = int(node["id"])
+    if _housing_private_node(store, kind, object_id):
+        return False
     if kind == "message":
         return policy.can_read_field(
             principal, object_id, MessageField.EXISTENCE, as_of_tick).allowed
@@ -45,7 +59,8 @@ def _semantic_row(
             "SELECT tick,phase,kind,subject_type,subject_id,importance,payload_json "
             "FROM events WHERE id=?", (object_id,))
         if row:
-            anonymous = row["kind"] in PRIVATE_EVENT_TYPES
+            anonymous = row["kind"] in PRIVATE_EVENT_TYPES or is_private_housing_event(
+                row["kind"], load_json(row["payload_json"], {}) or {})
             base.update({
                 "tick": int(row["tick"]), "phase": row["phase"], "label": row["kind"],
                 "subject_type": None if anonymous else row["subject_type"], "subject_id": None if anonymous else row["subject_id"],
@@ -193,6 +208,9 @@ def build_causal_projection(
     authorities: tuple[str, ...] = (),
     truth_audit=None,
 ) -> dict:
+    if _housing_private_node(store, kind, object_id):
+        # A denied housing root must not disclose its adjacent actor or contract.
+        return {"root": None, "nodes": [], "edges": [], "semantic_rows": [], "cycles": [], "truncated": False}
     raw = CausalLinkService(store).neighborhood(kind, object_id, depth=int(depth))
     policy = CommunicationPolicy(store, truth_audit=truth_audit)
     cutoff_tick = int(as_of_tick)

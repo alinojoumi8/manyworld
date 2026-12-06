@@ -2,7 +2,8 @@
 from .envelope import semantics_version
 from engine.education_privacy import ADULT_DAYS
 
-PRIVATE_ACTION_TYPES = frozenset({"enroll_education", "withdraw_education", "set_education_time_plan"})
+HOUSING_PRIVATE_ACTION_TYPES = frozenset({"rent_construction_home", "specify_construction_materials"})
+PRIVATE_ACTION_TYPES = frozenset({"enroll_education", "withdraw_education", "set_education_time_plan"}) | HOUSING_PRIVATE_ACTION_TYPES
 PRIVATE_EVENT_TYPES = frozenset({"education_application", "education_attendance", "education_enrollment_ended", "education_credential_awarded"})
 
 
@@ -13,11 +14,38 @@ def is_private_education_event(kind, payload):
         and isinstance(action, dict) and action.get("type") in PRIVATE_ACTION_TYPES)
 
 
+def housing_private_action_type(kind, payload):
+    if not isinstance(payload, dict):
+        return None
+    if kind == "typed_decision":
+        selected = payload.get("selected_candidate")
+        for candidate in payload.get("candidates", []):
+            if isinstance(candidate, dict) and selected is not None and candidate.get("id") == selected:
+                for action in candidate.get("actions", []):
+                    action_type = action.get("type") if isinstance(action, dict) else None
+                    if isinstance(action_type, str) and action_type in HOUSING_PRIVATE_ACTION_TYPES:
+                        return action_type
+        return None
+    if kind not in {"action_rejected", "participant_action_queued", "participant_action_replaced",
+                    "participant_action_executed", "participant_action_rejected",
+                    "external_action_queued", "external_action_executed", "external_action_rejected",
+                    "external_action_stale"}:
+        return None
+    action = payload.get("action")
+    action_type = action.get("type") if isinstance(action, dict) else payload.get("action_type")
+    return action_type if isinstance(action_type, str) and action_type in HOUSING_PRIVATE_ACTION_TYPES else None
+
+
+def is_private_housing_event(kind, payload):
+    return housing_private_action_type(kind, payload) is not None
+
+
 def private_action_receipt(action_type, result):
-    """Public observer diagnostics retain outcome, not ward or enrollment linkage."""
-    return {"type": action_type, "visibility": "private_education"}, {
+    """Public observer diagnostics retain outcomes, not private contract linkage."""
+    visibility = "private_housing" if action_type in HOUSING_PRIVATE_ACTION_TYPES else "private_education"
+    return {"type": action_type, "visibility": visibility}, {
         "ok": result.get("ok") if isinstance(result, dict) else None,
-        "visibility": "private_education",
+        "visibility": visibility,
     }
 
 

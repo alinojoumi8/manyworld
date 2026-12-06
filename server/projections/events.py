@@ -5,11 +5,12 @@ from engine.store import load_json
 
 from .activity import project_event_activity
 from .decisions import observer_event_payload
-from .education import PRIVATE_EVENT_TYPES
+from .education import PRIVATE_EVENT_TYPES, is_private_housing_event
 
 
 def _safe_event(row) -> dict:
-    if row["kind"] in PRIVATE_EVENT_TYPES:
+    if row["kind"] in PRIVATE_EVENT_TYPES or is_private_housing_event(
+            row["kind"], load_json(row["payload_json"], {}) or {}):
         row = dict(row)
         row.update(subject_id=None,subject_type=None)
     return {

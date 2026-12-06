@@ -289,6 +289,24 @@ class PerformConstructionWork(ConstructionCommand):
         StrictInt, Field(ge=0, le=1_000_000_000_000)] = 0
 
 
+class SpecifyConstructionMaterials(ConstructionCommand):
+    type: Literal["specify_construction_materials"]
+    project_id: Annotated[StrictInt, Field(gt=0)]
+    product_key: str = Field(min_length=1, max_length=96)
+    units_per_work: Annotated[StrictInt, Field(ge=1, le=1000)]
+    daily_rent_cents: Annotated[StrictInt, Field(ge=1, le=1_000_000_000)] | None = None
+
+
+class MaterialConstructionWork(PerformConstructionWork):
+    supplier_firm_id: Annotated[StrictInt, Field(gt=0)] | None = None
+
+
+class RentConstructionHome(ConstructionCommand):
+    type: Literal["rent_construction_home"]
+    project_id: Annotated[StrictInt, Field(gt=0)]
+    quoted_rent_cents: Annotated[StrictInt, Field(ge=1, le=1_000_000_000)]
+
+
 class CancelConstruction(ConstructionCommand):
     type: Literal["cancel_construction"]
     project_id: Annotated[StrictInt, Field(gt=0)]

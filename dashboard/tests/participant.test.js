@@ -90,3 +90,13 @@ test("participant form state survives catalog polls and resets only when the act
   assert.match(source, /\}, \[descriptorKey, participant\?\.queued_action\?\.id\]\);/);
   assert.doesNotMatch(source, /\}, \[descriptor, participant\?\.queued_action\?\.id\]\);/);
 });
+
+test("optional rental price is omitted when blank and preserved when entered", () => {
+  const descriptor = { type: "specify_construction_materials", variant: "construction-rental",
+    fields: [{ name: "project_id", kind: "hidden", default: 7 },
+      { name: "daily_rent_cents", kind: "number", required: false, default: "", min: 1 }] };
+  const initial = initialParticipantValues(descriptor, null);
+  assert.deepEqual(buildParticipantAction(descriptor, initial), { type: descriptor.type, variant: descriptor.variant, project_id: 7 });
+  assert.deepEqual(buildParticipantAction(descriptor, { ...initial, daily_rent_cents: "300" }),
+    { type: descriptor.type, variant: descriptor.variant, project_id: 7, daily_rent_cents: 300 });
+});

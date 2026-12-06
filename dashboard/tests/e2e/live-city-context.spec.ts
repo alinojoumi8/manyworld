@@ -776,3 +776,51 @@ test("mobile recorded playback keeps geography and keyboard evidence usable", as
   await page.getByText("How this day is drawn", { exact: true }).click();
   await expect(page.getByText("Reduced motion: chips step between placements without gliding.")).toBeVisible();
 });
+
+test("regional rental supply is an accessible historical table on desktop and mobile", async ({ page }, testInfo) => {
+  await mockCity(page, { semantics: 24, editFrame: frame => {
+    Object.assign(frame.data, { housing_supply: frame.tick < 6 ? [] : [{
+      region_id: 1, currency_code: "NSD", completed_rental_homes: 2, paid_household_days: 1,
+      occupied_homes: 1, unbooked_homes: 1, settled_rent_cents: 300,
+    }] });
+  } });
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.goto("/runs/run-demo/world?tick=6&view=list");
+  const housing = page.getByRole("region", {name: "Regional housing supply"});
+  await expect(housing.getByRole("table", {name: "Regional rental housing · tick 6"})).toBeVisible();
+  await expect(housing.getByRole("rowheader", {name: "North"})).toBeVisible();
+  await expect(housing.getByRole("cell", {name: "300 NSD"})).toBeVisible();
+  await page.screenshot({path: testInfo.outputPath("housing-supply-desktop.png"), animations: "disabled"});
+  await page.setViewportSize({width: 390, height: 844});
+  const scrollRegion = housing.getByRole("region", {name: "Housing supply table"});
+  await scrollRegion.scrollIntoViewIfNeeded();
+  await scrollRegion.focus();
+  await expect(scrollRegion).toBeFocused();
+  await page.screenshot({path: testInfo.outputPath("housing-supply-mobile.png"), animations: "disabled"});
+  await page.goto("/runs/run-demo/world?tick=5&view=list");
+  await expect(housing.getByText("No completed rental homes at this tick.")).toBeVisible();
+  await expect(housing.getByRole("table")).toHaveCount(0);
+});
+
+test("material and rent terms wrap rather than truncating in the city evidence lens", async ({ page }) => {
+  await mockCity(page, { semantics: 24, editFrame: frame => {
+    Object.assign(frame.data,{construction_projects:[{
+      project_id:80,project_key:"home-80",name:"Completed rental home",target_place_type:"private_home",
+      status:"completed",stage:"completed",region:{id:1,name:"North",x:.4,y:.4},site:{site_key:"home",x:.5,y:.4},
+      requirements:{funding_cents:5000,work_units:2},contributed:{funding_cents:5000,work_units:2},
+      settlement:{spent_cents:3696,refunded_cents:1304},milestone_count:0,updated_tick:6,
+      material_contract:{product_key:"a_long_registered_construction_material",currency_code:"NSD",
+        required_units:4,consumed_units:4,supplier_paid_cents:3196,daily_rent_cents:300}
+    }]});
+  } });
+  await page.setViewportSize({width:1440,height:1000});
+  await page.goto("/runs/run-demo/world?tick=6&project=80");
+  const lens=page.getByRole("complementary",{name:"Selected city evidence"});
+  const value=lens.getByText("4/4 a_long_registered_construction_material units",{exact:true});
+  await value.scrollIntoViewIfNeeded();
+  await expect(value).toBeVisible();
+  await expect.poll(()=>value.evaluate(el=>getComputedStyle(el).whiteSpace==="normal" && el.scrollWidth<=el.clientWidth)).toBe(true);
+  await page.setViewportSize({width:390,height:844});
+  await value.scrollIntoViewIfNeeded();
+  await expect.poll(()=>value.evaluate(el=>getComputedStyle(el).whiteSpace==="normal" && el.scrollWidth<=el.clientWidth)).toBe(true);
+});
