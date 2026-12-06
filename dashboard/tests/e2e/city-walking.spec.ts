@@ -141,3 +141,28 @@ test('rendered citizens turn along roads and clear every building throughout a d
   expect(new Set(samples.map(frame=>frame.citizens.find((c:any)=>c.id===1).heading)).size).toBeGreaterThan(1);
   await info.attach('road-day-samples',{body:JSON.stringify(samples),contentType:'application/json'});
 });
+
+test('direct historical 3D links play recorded days without opening a live socket',async({page})=>{
+  const liveReads:string[]=[];
+  await page.setViewportSize({width:1440,height:1000});
+  await installCityFixture(page,{agents:24,places:12,recordedDay:true});
+  await page.addInitScript(()=>{
+    (window as any).__projectionWsUrls=[];
+    const Base=window.WebSocket;
+    (window as any).WebSocket=class extends Base{constructor(url:string|URL,...rest:any[]){super(url,...(rest as [string]));if(String(url).includes('/ws'))(window as any).__projectionWsUrls.push(String(url));}};
+  });
+  page.on('request',r=>{
+    const pathname=new URL(r.url()).pathname;
+    if(['/api/run/status','/api/llm/runtime'].includes(pathname))liveReads.push(pathname);
+  });
+  await page.goto('/runs/city-fixture/world?view=3d&population=all&tick=1');
+  await expect(page.getByTestId('city-canvas')).toHaveAttribute('data-ready','true');
+  await expect.poll(async()=>(await probe(page))?.tick).toBe(1);
+  const play=page.getByRole('button',{name:'Play recorded day',exact:true});
+  await expect(play).toBeEnabled();
+  await play.click();
+  await expect.poll(async()=>(await probe(page)).elapsed).toBeGreaterThan(1000);
+  await page.getByRole('button',{name:'Pause recorded day',exact:true}).click();
+  expect(await page.evaluate(()=>(window as any).__projectionWsUrls)).toEqual([]);
+  expect(liveReads).toEqual([]);
+});
