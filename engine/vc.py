@@ -19,14 +19,16 @@ from typing import Optional
 
 from .ledger import Ledger
 from .store import Store
+from .semantics import FIRM_FINANCE_SEMANTICS_VERSION
 
 PITCH_TTL_TICKS = 14   # pending pitches expire like stale loan applications
 
 
 class VentureCapital:
-    def __init__(self, store: Store, ledger: Ledger):
+    def __init__(self, store: Store, ledger: Ledger, *, engine_semantics_version: int = 2):
         self.store = store
         self.ledger = ledger
+        self.engine_semantics_version = engine_semantics_version
 
     # ── founder side ─────────────────────────────────────────────────────────
     def can_pitch(self, firm_id: int, ask_cents: int) -> bool:
@@ -77,7 +79,7 @@ class VentureCapital:
 
         term_sheet = {"amount_cents": amount_cents, "equity_bps": equity_bps,
                       "shares_issued": new_shares, "pre_money_shares": outstanding}
-        self.ledger.transfer(tick, vc_acct, int(firm["account_id"]), amount_cents,
+        transaction_id = self.ledger.transfer(tick, vc_acct, int(firm["account_id"]), amount_cents,
                              kind="vc_investment", memo=f"VC round pitch {pitch_id}")
         self._adjust_holder(firm_id, vc_agent_id, new_shares)
         self.store.update("firms", firm_id, shares_outstanding=outstanding + new_shares)
@@ -89,7 +91,8 @@ class VentureCapital:
             "pitch_id": pitch_id, "firm_id": firm_id, "firm_name": firm["name"],
             "vc_agent_id": vc_agent_id, "amount_cents": amount_cents,
             "equity_bps": equity_bps, "shares_issued": new_shares,
-            "follow_on": bool(pitch["follow_on"])}, phase="EXECUTION",
+            "follow_on": bool(pitch["follow_on"]),
+            **({"transaction_id": transaction_id} if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION else {})}, phase="EXECUTION",
             subject_type="firm", subject_id=firm_id, importance=3.0)
         return {"ok": True, "pitch_id": pitch_id, "shares_issued": new_shares,
                 "amount_cents": amount_cents}

@@ -727,13 +727,15 @@ class RunController:
 
 def build_tick_payload(world: World, tick: int, summary: dict) -> dict:
     """Build the dashboard's current world snapshot for HTTP and WebSockets."""
+    from .projections.decisions import redact_firm_finance_provenance
+
     store = world.store
     metric_names = ("gdp_proxy", "cpi", "unemployment", "index", "policy_rate",
                     "money_supply", "gini", "sentiment")
     metrics = {name: store.metric_latest(name, 0.0) for name in metric_names}
     events = [
         {"id": int(row["id"]), "tick": int(row["tick"]), "kind": row["kind"],
-         "importance": row["importance"], "payload": load_json(row["payload_json"], {})}
+         "importance": row["importance"], "payload": redact_firm_finance_provenance(row["kind"], load_json(row["payload_json"], {}))}
         for row in store.query(
             "SELECT * FROM events WHERE tick=? AND importance>=1.5 ORDER BY id DESC LIMIT 12",
             (tick,))

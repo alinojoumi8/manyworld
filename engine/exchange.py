@@ -12,6 +12,7 @@ from typing import Optional
 
 from .ledger import Ledger, Leg
 from .store import Store
+from .semantics import FIRM_FINANCE_SEMANTICS_VERSION
 
 MARKET_PRICE = None  # market orders carry NULL limit_price_cents
 
@@ -27,10 +28,11 @@ class Fill:
 
 class Exchange:
     def __init__(self, store: Store, ledger: Ledger,
-                 circuit_breaker_drop: Optional[float] = None):
+                 circuit_breaker_drop: Optional[float] = None, *, engine_semantics_version: int = 2):
         self.store = store
         self.ledger = ledger
         self.estate_securities = None
+        self.engine_semantics_version = engine_semantics_version
         # Optional circuit breaker (TECH-SPEC §9): halt a symbol for the rest of
         # the session once it falls this fraction below the previous close.
         self.circuit_breaker_drop = circuit_breaker_drop
@@ -227,7 +229,9 @@ class Exchange:
         self.store.record_metric(tick, f"stock:{firm_id}", price)
         self.store.log_event(tick, "trade", {
             "firm_id": firm_id, "buyer": buyer_id, "seller": seller_id,
-            "qty": qty, "price_cents": price}, phase="MARKET",
+            "qty": qty, "price_cents": price,
+            **({"trade_id": trade, "transaction_id": transaction, "buyer_account_id": buyer_acct,
+                "seller_account_id": seller_acct} if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION else {})}, phase="MARKET",
             subject_type="firm", subject_id=firm_id, importance=1.5)
 
     def _cancel_order(self, order_id: int) -> None:

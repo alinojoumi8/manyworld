@@ -17,6 +17,8 @@ from dataclasses import asdict
 from typing import Optional
 
 from engine.core import Economy
+from engine.firm_finance import public_listings
+from engine.semantics import FIRM_FINANCE_SEMANTICS_VERSION
 from engine.keyed_random import policy_seed
 from engine.legal import DECISION_ROLES
 from engine.semantics import semantics_version
@@ -262,6 +264,12 @@ class ContextBuilder:
             if firm:
                 ctx["my_firm"] = self._firm_view(
                     firm, tick, recovery_settings_at_tick=recovery)
+                if (self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION
+                        and firm["status"] == "listed" and self.e.legal.controls(int(agent_row["id"]), "firm", int(firm["id"]))):
+                    last = self.store.scalar("SELECT MAX(tick) FROM firm_disclosures WHERE firm_id=? AND tick<?", (firm["id"], tick))
+                    if last is None or tick - last >= 30:
+                        ctx["firm_disclosure_action"] = {"type": "publish_disclosure", "firm_id": int(firm["id"]),
+                                                         "disclosure_type": "earnings", "lookback_ticks": 30}
                 ctx["firm_applications"] = self._firm_applications(
                     int(firm["id"]), include_posted_wage=recovery is not None,
                     actionable_only=recovery is not None,
@@ -1262,6 +1270,8 @@ class ContextBuilder:
         ws = self._ws(tick)
         if ws is not None:
             return ws.listed_firms(tick, currency_code)
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+            return public_listings(self.store, tick, currency_code)
         out = []
         currency_clause = " AND currency_code=?" if currency_code is not None else ""
         params = (currency_code,) if currency_code is not None else ()
@@ -2533,9 +2543,14 @@ class ContextBuilder:
                          + _compact_json(context["ipo_offerings"], 10))
         listed = context.get("listed_firms", [])
         if listed:
-            lines.append("[LISTED FIRMS — COPY firm_id; last_price IS HISTORICAL; "
-                         "VALUE YOUR limit_price FROM FUNDAMENTALS] "
-                         + _compact_json(listed, 12))
+            heading = ("[LISTED FIRMS — PRIOR-DAY PUBLIC DISCLOSURES AND EXECUTIONS ONLY; "
+                       "NULL MEANS UNOBSERVED; CASH PER SHARE IS NOT FAIR VALUE] "
+                       if "information_boundary_tick" in listed[0] else
+                       "[LISTED FIRMS — COPY firm_id; last_price IS HISTORICAL; VALUE YOUR limit_price FROM FUNDAMENTALS] ")
+            lines.append(heading + _compact_json(listed, 12))
+        if context.get("firm_disclosure_action"):
+            lines.append("[OPTIONAL PUBLIC FIRM DISCLOSURE — ENGINE DERIVES FACTS; NO FREE-TEXT CLAIMS] "
+                         + json.dumps(context["firm_disclosure_action"], separators=(",", ":")))
         if context.get("portfolio_day"):
             lines.append("[PORTFOLIO REVIEW DUE] If you hold listed shares, consider a "
                          "sell limit; if you have cash, consider a buy limit. Choose your "

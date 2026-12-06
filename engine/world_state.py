@@ -16,6 +16,8 @@ from collections import defaultdict
 from typing import Any, Iterable, Optional
 
 from .store import Store, load_json
+from .firm_finance import public_listings
+from .semantics import FIRM_FINANCE_SEMANTICS_VERSION
 
 
 class WorldState:
@@ -990,6 +992,10 @@ class WorldState:
         cached = self._listed_firms_cache.get(key)
         if cached is not None:
             return cached
+        if int(self.config.get("engine_semantics_version", 2)) >= FIRM_FINANCE_SEMANTICS_VERSION:
+            out = public_listings(self.store, tick, currency_code)
+            self._listed_firms_cache[key] = self.pin_shared_section(out)
+            return out
         out = []
         for f in self.firms_ordered:
             if f["status"] != "listed":

@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .firm_finance import firm_cash_flow
+from .semantics import FIRM_FINANCE_SEMANTICS_VERSION
 from .ledger import Leg, Ledger
 from .legal import LegalInstitution
 from .store import Store
@@ -16,11 +18,12 @@ TRADER_ARCHETYPES = ("retail", "fundamental", "momentum", "institutional", "mark
 
 class StartupLifecycle:
     def __init__(self, store: Store, ledger: Ledger, legal: LegalInstitution,
-                 config: dict | None = None):
+                 config: dict | None = None, *, engine_semantics_version: int = 2):
         self.store = store
         self.ledger = ledger
         self.legal = legal
         self.config = config or {}
+        self.engine_semantics_version = engine_semantics_version
         competition = self.config.get("competition", {})
         self.hhi_threshold = float(competition.get("hhi_threshold", 1800.0))
         self.delta_threshold = float(competition.get("delta_threshold", 100.0))
@@ -261,6 +264,11 @@ class StartupLifecycle:
         if not self.legal.controls(actor_id, "firm", firm_id):
             return {"ok": False, "reason": "actor does not control firm"}
         firm = self.store.query_one("SELECT * FROM firms WHERE id=?", (firm_id,))
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+            if firm["status"] not in {"private", "listed"}:
+                return {"ok": False, "reason": "firm is no longer operating"}
+            if tick < self.store.tick or (self.store.active_tick is not None and tick != self.store.active_tick):
+                return {"ok": False, "reason": "disclosure requires the current execution tick"}
         start = max(0, tick - max(1, lookback_ticks) + 1)
         sales = self.store.query(
             "SELECT id, json_extract(payload_json,'$.total_cents') AS total FROM events "
@@ -283,6 +291,13 @@ class StartupLifecycle:
                 "AND ((claimant_type='firm' AND claimant_id=?) OR (respondent_type='firm' AND respondent_id=?))",
                 (firm_id, firm_id), default=0)),
         }
+        provenance = {}
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+            frontier = int(self.store.scalar("SELECT COALESCE(MAX(id),0) FROM ledger_entries WHERE account_id=? AND tick<=?", (firm["account_id"], tick)))
+            facts.update(firm_cash_flow(self.store, int(firm["account_id"]), start, tick,
+                                        ledger_frontier=frontier))
+            facts["cash_cents"] = facts["closing_cash_cents"]
+            provenance["ledger_entry_frontier"] = frontier
         disclosure_id = self.store.insert(
             "firm_disclosures", tick=tick, firm_id=firm_id,
             disclosure_type=str(disclosure_type)[:60], period_start_tick=start, period_end_tick=tick,
@@ -292,7 +307,7 @@ class StartupLifecycle:
         self.store.log_event(tick, "firm_disclosure_published", {
             "disclosure_id": disclosure_id, "firm_id": firm_id,
             "disclosure_type": disclosure_type, "facts": facts,
-            "source_event_ids": [int(row["id"]) for row in sales]}, phase="EXECUTION",
+            "source_event_ids": [int(row["id"]) for row in sales], **provenance}, phase="EXECUTION",
             subject_type="firm", subject_id=firm_id, importance=2.5)
         return {"ok": True, "disclosure_id": disclosure_id, "facts": facts}
 
@@ -436,29 +451,43 @@ class StartupLifecycle:
             return {"ok": False, "reason": "actor does not control acquirer"}
         acquirer = self.store.query_one("SELECT * FROM firms WHERE id=?", (acquirer_id,))
         target = self.store.query_one("SELECT * FROM firms WHERE id=?", (target_id,))
+        modern = self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION
+        if modern and (acquirer["status"] not in {"private", "listed"} or target["status"] not in {"private", "listed"}):
+            return {"ok": False, "reason": "both firms must still be operating"}
         price = int(merger["price_cents"])
         source = int(acquirer["account_id"])
         if self.ledger.balance(source) < price:
             return {"ok": False, "reason": "acquirer cannot fund consideration"}
         holders = self.store.query("SELECT * FROM shares WHERE firm_id=? AND qty>0 ORDER BY id", (target_id,))
         total_shares = sum(int(row["qty"]) for row in holders)
+        if modern and (total_shares <= 0 or total_shares != target["shares_outstanding"] or not self.cap_table_reconciles(target_id)):
+            return {"ok": False, "reason": "target ownership does not reconcile"}
         target_account = int(target["account_id"])
         legs = [Leg(source, -price, "cash merger consideration")]
         allocated = 0
+        payouts = []
         for index, holder in enumerate(holders):
             amount = price - allocated if index == len(holders) - 1 else price * int(holder["qty"]) // max(1, total_shares)
-            account = self._holder_account(holder) or target_account
+            account = self._holder_account(holder)
+            if modern and account is None:
+                return {"ok": False, "reason": "target holder lacks a settlement account"}
+            account = account or target_account
+            payouts.append({"holder_type": holder["holder_type"], "holder_id": holder["holder_id"],
+                            "quantity": holder["qty"], "account_id": account, "amount_cents": amount})
             legs.append(Leg(account, amount, f"target shares {holder['qty']}"))
             allocated += amount
         if not holders:
             legs.append(Leg(target_account, price, "target consideration"))
         txn_id = self.ledger.post(tick, "merger_close", legs, memo=f"merger {merger_id}")
         self.store.update("firms", target_id, status="acquired", bankrupt_tick=None)
+        if modern:
+            self.store.execute("UPDATE orders SET status='cancelled' WHERE firm_id=? AND status IN ('open','partial')", (target_id,))
         self.store.execute("UPDATE ip_assets SET firm_id=? WHERE firm_id=?", (acquirer_id, target_id))
         self.store.update("mergers", merger_id, status="closed", closed_tick=tick)
         self.store.log_event(tick, "merger_closed", {"merger_id": merger_id,
             "acquirer_firm_id": acquirer_id, "target_firm_id": target_id,
-            "price_cents": price, "transaction_id": txn_id}, phase="EXECUTION",
+            "price_cents": price, "transaction_id": txn_id,
+            **({"settlement_payouts": payouts, "closing_shares": total_shares} if modern else {})}, phase="EXECUTION",
             subject_type="merger", subject_id=merger_id, importance=4.5)
         return {"ok": True, "merger_id": merger_id, "transaction_id": txn_id, "status": "closed"}
 

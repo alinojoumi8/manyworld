@@ -2089,3 +2089,29 @@ test("participant loan forms retain whole-cent personal and company collateral p
     {type:"apply_loan",variant:"firm",as_firm:true,firm_id:1,bank_id:1,amount:10000,cash_collateral_cents:1500,purpose:"working capital"},
   ]);
 });
+
+test("participant issuer queues only engine-authored disclosure terms", async ({ page }, testInfo) => {
+  await page.goto("/runs/run-demo/overview");
+  await page.evaluate(async () => {
+    const { mountParticipantHarness } = await import("/tests/e2e/fixtures/participantHarness.jsx");
+    const container = document.createElement("div");
+    container.id = "participant-disclosure-test-root";
+    document.body.append(container);
+    (window as any).__disclosureHarness = mountParticipantHarness(container, {
+      enabled: true, active: true, running: false, completed_tick: 1, next_tick: 2,
+      controlled_agent: { id: 14, name: "Company operator", occupation: "citizen", health: "healthy" },
+      action_catalog: [{ type: "publish_disclosure", variant: "earnings", label: "Publish recorded firm financials", enabled: true,
+        fields: [{ name: "firm_id", kind: "hidden", default: 1 },
+          { name: "disclosure_type", kind: "hidden", default: "earnings" },
+          { name: "lookback_ticks", kind: "hidden", default: 30 }] }],
+    }, { acceptActions: true });
+  });
+  const harness = page.locator("#participant-disclosure-test-root");
+  await expect(harness.getByLabel("Next action", { exact: true })).toHaveValue("publish_disclosure:earnings");
+  await harness.screenshot({ path: testInfo.outputPath("issuer-disclosure.png") });
+  await harness.getByRole("button", { name: "Queue action for next day" }).click();
+  const payloads = await page.evaluate(() => (window as any).__disclosureHarness.payloads);
+  expect(payloads.map(item => item.action)).toEqual([
+    { type: "publish_disclosure", variant: "earnings", firm_id: 1, disclosure_type: "earnings", lookback_ticks: 30 },
+  ]);
+});

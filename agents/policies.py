@@ -21,6 +21,7 @@ import re
 from typing import Any, Callable
 
 from engine.types import positive_integer_id
+from engine.firm_finance import valuation_anchor
 from engine.legal import DECISION_ROLES
 from engine.recovery import assess_recovery, minimum_viable_price_cents
 
@@ -606,16 +607,15 @@ def utility_citizen_decision(
                 "max_price": reserve,
             })
             reasons.append("submitting a utility-sized IPO bid")
-        listed = context.get("listed_firms", [])
+        listed = [f for f in context.get("listed_firms", [])
+                  if "information_boundary_tick" not in f or valuation_anchor(f)]
         if listed:
             pick = rng.choice(listed)
-            last_price = pick.get("last_price")
-            fundamental_price = max(
-                1,
-                int(pick.get("book_value_per_share") or 0),
-                int(pick.get("goods_price") or 0),
-            )
-            price = int(last_price or fundamental_price)
+            if "information_boundary_tick" in pick:
+                price = valuation_anchor(pick)
+            else:
+                fundamental_price = max(1, int(pick.get("book_value_per_share") or 0), int(pick.get("goods_price") or 0))
+                price = int(pick.get("last_price") or fundamental_price)
             held = int((state.get("shares") or {}).get(str(pick["firm_id"]), 0))
             opinion_bps = max(
                 -500,
@@ -912,7 +912,8 @@ def citizen_decision(context: dict, *, consumption_probe: dict | None = None) ->
             actions.append({"type": "place_ipo_bid", "offering_id": offering["offering_id"],
                             "qty": qty, "max_price": reserve})
             reasons.append("submitting a priced IPO bid")
-        listed = context.get("listed_firms", [])
+        listed = [f for f in context.get("listed_firms", [])
+                  if "information_boundary_tick" not in f or valuation_anchor(f)]
         modern_price_discovery = bool(context.get("actor_price_discovery_enabled"))
         if listed and not modern_price_discovery and cash > 50_000:
             # Recorded Semantics-5/6 runs used a nominal 100.00 fallback. Keep
@@ -940,12 +941,11 @@ def citizen_decision(context: dict, *, consumption_probe: dict | None = None) ->
             # independent valuations still set the first executable price.
             pick = unpriced_holdings[0] if unpriced_holdings else rng.choice(listed)
             last_price = pick.get("last_price")
-            fundamental_price = max(
-                1,
-                int(pick.get("book_value_per_share") or 0),
-                int(pick.get("goods_price") or 0),
-            )
-            price = int(last_price or fundamental_price)
+            if "information_boundary_tick" in pick:
+                price = valuation_anchor(pick)
+            else:
+                fundamental_price = max(1, int(pick.get("book_value_per_share") or 0), int(pick.get("goods_price") or 0))
+                price = int(pick.get("last_price") or fundamental_price)
             held = int(state.get("shares", {}).get(str(pick["firm_id"]), 0))
             risk = float(agent.get("risk_tolerance", 0.5))
             # A modern bootstrap listing has no engine-invented first price.
@@ -1478,6 +1478,10 @@ def founder_decision(context: dict, *, consumption_probe: dict | None = None) ->
         if opportunities:
             actions.append(dict(opportunities[0]["action"]))
             reasons.append("shipping against a funded cross-border contract")
+
+    if context.get("firm_disclosure_action"):
+        actions.append(dict(context["firm_disclosure_action"]))
+        reasons.append("publishing recorded firm financials")
 
     if not actions:
         # Founder still consumes as a household.

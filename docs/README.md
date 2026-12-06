@@ -26,6 +26,7 @@ each audience can find the authoritative level of detail.
 - [Physical production, suppliers and capital](semantics23-production-network.md) — Semantics 23
 - [Housing and material-backed construction](semantics24-housing-construction.md) — Semantics 24
 - [Cash-funded credit and underwriting](semantics25-bank-funding.md) — Semantics 25
+- [Firm cash flow, disclosure and listed securities](semantics26-firm-finance.md) — Semantics 26
 - [Daily random keys](semantics16-randomness.md) — version-16 mechanism/day/origin
   streams, explicit research declarations and goods/equity pilot limits.
 - [Configuration and providers](configuration.md) — profiles, inheritance,

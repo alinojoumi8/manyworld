@@ -773,6 +773,8 @@ class ParticipantService:
             elif action["type"] == "propose_household_move":
                 label = f"Propose household move to region {action['destination_region_id']}"
             items.append(exact_action(action, label, f"household-{index}"))
+        if ctx.get("firm_disclosure_action"):
+            items.append(exact_action(ctx["firm_disclosure_action"], "Publish recorded firm financials", "earnings"))
         if firm:
             firm_id = int(firm["firm_id"])
             firm_items = [

@@ -6,6 +6,7 @@ from copy import deepcopy
 from .decision_domains import ACTION_DOMAIN
 from .decision_candidates import _integer
 from llm.decisions import canonical_json
+from engine.firm_finance import valuation_anchor
 
 
 def options_for(context: dict, policy: dict) -> tuple[list[dict], list[str]]:
@@ -140,7 +141,9 @@ def options_for(context: dict, policy: dict) -> tuple[list[dict], list[str]]:
             if str(listing.get("currency_code") or currency) != currency:
                 continue
             last = listing.get("last_price")
-            anchor = last or max(int(listing.get("book_value_per_share") or 0), int(listing.get("goods_price") or 0))
+            public_only = "information_boundary_tick" in listing
+            anchor = (valuation_anchor(listing) if public_only else
+                      last or max(int(listing.get("book_value_per_share") or 0), int(listing.get("goods_price") or 0)))
             if not anchor:
                 exclusions.append("investment:missing_valuation_basis")
                 continue
@@ -148,7 +151,9 @@ def options_for(context: dict, policy: dict) -> tuple[list[dict], list[str]]:
             held = max(0, int(state.get("shares", {}).get(str(fid), 0)) - committed_shares.get(fid, 0))
             for bps in (-200, 0, 200):
                 limit = max(1, anchor * (10000 + bps) // 10000)
-                facts = {"valuation_basis": "last_trade" if last else "visible_fundamentals",
+                basis = (("public_execution_or_ipo" if last else "disclosed_cash_per_share") if public_only
+                         else ("last_trade" if last else "visible_fundamentals"))
+                facts = {"valuation_basis": basis,
                          "reference_cents": anchor, "limit_cents": limit, "fill_not_guaranteed": True}
                 for side, bound in (("buy", budget // limit), ("sell", held)):
                     bound = min(bound, policy["max_investment_quantity"])

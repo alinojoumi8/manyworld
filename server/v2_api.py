@@ -1309,11 +1309,13 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         source_payload = load_json(source["payload_json"], {})
         from .projections.education import (PRIVATE_EVENT_TYPES, PRIVATE_ACTION_TYPES,
                                             is_private_education_event, is_private_housing_event, HOUSING_PRIVATE_ACTION_TYPES, private_action_receipt)
-        from .projections.decisions import observer_event_payload, is_private_bank_funding_event
+        from .projections.decisions import (observer_event_payload, is_private_bank_funding_event,
+                                             is_private_firm_finance_event)
         private_housing_source = is_private_housing_event(source["kind"], source_payload)
         private_bank_source = is_private_bank_funding_event(source["kind"], source_payload)
         if (source["kind"] == "typed_decision"
-                or is_private_education_event(source["kind"], source_payload) or private_housing_source or private_bank_source):
+                or is_private_education_event(source["kind"], source_payload) or private_housing_source or private_bank_source
+                or is_private_firm_finance_event(source["kind"], source_payload)):
             source_payload = observer_event_payload(source["kind"], source_payload)
             source_item.pop("payload_json", None)
         if source["kind"] in PRIVATE_EVENT_TYPES or private_housing_source:

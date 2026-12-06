@@ -39,7 +39,28 @@ def is_private_bank_funding_event(kind, payload):
     return False
 
 
+# Semantics 26 links are private accounting provenance, not newly public facts.
+_FIRM_FINANCE_PROVENANCE = {
+    "firm_disclosure_published": {"ledger_entry_frontier"},
+    "trade": {"trade_id", "transaction_id", "buyer_account_id", "seller_account_id"},
+    "vc_funded": {"transaction_id"},
+    "merger_closed": {"settlement_payouts", "closing_shares"},
+}
+
+
+def is_private_firm_finance_event(kind, payload):
+    return isinstance(payload, dict) and bool(_FIRM_FINANCE_PROVENANCE.get(kind, set()) & payload.keys())
+
+
+def redact_firm_finance_provenance(kind, payload):
+    if is_private_firm_finance_event(kind, payload):
+        return {k: v for k, v in payload.items() if k not in _FIRM_FINANCE_PROVENANCE[kind]}
+    return payload
+
+
 def observer_event_payload(kind, payload):
+    if is_private_firm_finance_event(kind, payload):
+        return redact_firm_finance_provenance(kind, payload)
     if is_private_bank_funding_event(kind, payload):
         allowed = {
             "bank_underwriting": ("bank_id", "regime", "reason"),

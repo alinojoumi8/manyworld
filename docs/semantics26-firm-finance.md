@@ -1,0 +1,90 @@
+# Semantics 26 — firm cash flow, disclosure and securities (MW-31)
+
+## Information and accounting contract
+
+Select `runs/firm-finance-rehearsal.yaml` for this prospective daily-world
+contract. Semantics 1–25 continue to use their recorded observations and action
+behavior. There is no new schema or change to the hash-contract-v14 table set.
+
+- A listed security's decision catalog reports its currency, prior completed
+  day's latest distinct-party execution or actual IPO clearing price, and the
+  latest permitted issuer-published disclosure. Each observation has a date
+  and source identity. Until a price or disclosure exists, it is absent, not
+  zero or a synthetic first price. Same-day publication, trades and listing
+  changes become visible in the following morning information set.
+- The controller may use the existing `publish_disclosure` action to publish
+  measured facts. The normal scripted founder reviews publication when there
+  is no previous disclosure or it is at least 30 days old; typed and participant
+  paths offer the same authorized choice. There is no automatic omniscient
+  release. Published cash-per-share is explicitly a stale-able cash heuristic,
+  **not** book equity, a guaranteed redemption value, or a fair-value estimate.
+- The publication records the existing sale event IDs and a ledger-entry
+  frontier at execution. The cash-flow period includes actual settled legs
+  through that frontier, not later same-day settlements. Opening cash plus
+  signed operating inflow/outflow, primary-equity proceeds, debt proceeds,
+  debt settlement and other net legs equals closing cash. Operating categories
+  reuse the Semantics 25 definition. Transfers/other unknown categories remain
+  separate; financing is not earned revenue. Published aggregates contain no
+  loan counterparties, private cap table, term-sheet contents, or entry IDs.
+- The public catalog and Jev observation expose only allowed published fields.
+  Raw live cash, wallet/debt balances, inventories and hidden books do not enter
+  the listed-equity catalog. Public goods offers are still public offers;
+  the operator/controller's existing private context does not become public.
+
+## Corporate actions and private research receipt
+
+`research.firm_finance.firm_finance_receipt(store, firm_id, tick)` is a private
+operator-only receipt for a committed tick. It reads dated founder/float,
+inheritance, estate sales, equity funding, IPO allocation, trade, disclosure,
+loan and corporate-action journals. It checks primary equity and credit cash
+legs, links each secondary trade directly to its settlement transaction and compares cash journals without treating a secondary sale
+as issuer funding, and reconstructs per-holder quantities. At the terminal
+committed day it compares with the actual cap table, outstanding shares,
+issuer cash and active principal. A missing or contradictory receipt is an
+error rather than a made-up historical balance. Historical debt reconciliation
+requires the explicit Semantics 25 bank funding contract inherited by the
+rehearsal profile. The private receipt is not a public API or model input. Read a recorded database
+without writing it using `python -m research.firm_finance --database PATH --firm-id 1 --tick 5`.
+Keep its holder-level records in private evidence storage.
+
+IPO allocation reconciles issued quantity times clearing price to the issuer's
+ledger proceeds. Bankruptcy extinguishes shares and cancels open orders;
+historical snapshots still include the earlier security. The existing cash
+merger closes the target listing, cancels resting orders, verifies the target
+cap table and records exact holder-level consideration/rounding with the
+balanced cash transaction. The underlying target cap table is retained by the
+existing merger mechanism (it is **not** a continuing publicly tradable asset).
+The receipt does not claim a comprehensive legal acquisition of every target
+asset/liability or that share-price change constitutes real production.
+
+No dividend or split mutation is introduced by this link slice; those require
+separately specified payout/share-unit, estate custody and return-adjustment
+contracts before any total-return claims. Report cash-funded financing and
+observed execution marks separately. No real-company valuation or empirical
+predictions follow from this synthetic model.
+
+## Paired timing rehearsal
+
+```bash
+python -m pytest -q tests/test_semantics26_firm_finance.py
+python -m research.firm_finance_experiment --output /path/to/new-evidence-dir
+```
+
+The fixed initial declaration, issuer and investor, supplier order, decision
+rule and daily schedule are identical; only the authorized issuer publication
+day changes (2 vs 4). Observers submit the same two-share order rule **only**
+when the completed-day disclosure is visible. Check actual market fill timing,
+committed issuer cash, financing and share records, exact source/replay
+comparison, PRNG state and zero paid provider cost. The experiment is a local
+wiring/known-answer rehearsal, not statistical evidence that disclosure has a
+particular magnitude or direction of market impact.
+
+## Separate intraday decision (defer)
+
+Keep daily matching unchanged for W8/W9. A proposed future scheduler must
+specify deterministic session and sequence IDs, submission/expiry and message
+visibility boundaries, one daily aggregation, reserve and share revalidation,
+corporate-action order handling, and replay/scale budgets. A benchmark must
+first justify the added mechanism and declare what simulated time means.
+Neither daily observations nor any future simulated session IDs certify
+wall-clock latency arbitrage, HFT, or real market microstructure.

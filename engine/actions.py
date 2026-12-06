@@ -22,7 +22,7 @@ from .education import EducationError
 from .firms import DEFAULT_PRODUCT, normalize_business_idea
 from .households import HouseholdError
 from .ledger import Leg
-from .semantics import semantics_version
+from .semantics import FIRM_FINANCE_SEMANTICS_VERSION, semantics_version
 from .types import ActionEnvelope, ValidationError, positive_integer_id
 from .commands import CommandValidationError, default_registry
 from causal import CausalLinkService
@@ -1569,6 +1569,8 @@ class ActionExecutor:
         return self.e.startups.license_ip(tick, actor_id, action)
 
     def _do_publish_disclosure(self, tick, actor_id, action, phase) -> dict:
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION and phase != "EXECUTION":
+            return {"ok": False, "reason": "public disclosure requires the EXECUTION phase"}
         return self.e.startups.publish_disclosure(
             tick, actor_id, int(action.get("firm_id", 0)),
             str(action.get("disclosure_type", "earnings")), int(action.get("lookback_ticks", 30)))
