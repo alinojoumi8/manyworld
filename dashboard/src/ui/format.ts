@@ -409,6 +409,7 @@ const KIND_CODES: Record<string, string> = {
   commons_community_created: "COMC",
   commons_entry_published: "COMP",
   commons_entry_read: "COMR",
+  commons_feed_delivered: "COMD",
   commons_follow_changed: "COMF",
   commons_membership_joined: "COMJ",
   commons_moderation_applied: "COMM",
