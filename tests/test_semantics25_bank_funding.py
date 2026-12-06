@@ -510,13 +510,14 @@ def test_opt_in_interbank_donor_retains_its_actual_configured_floor(open_world):
     assert l.reconcile()[0]
 
 
-def test_settled_transfer_retry_retires_only_its_own_pending_request(open_world):
+@pytest.mark.parametrize("retry_amount", [500, 300])
+def test_settled_transfer_retry_retires_only_its_own_pending_request(open_world, retry_amount):
     from .conftest import make_agent
     from .test_lolr_decisions import _model_call
 
     w = open_world()
     b, l, s = w.economy.bank, w.economy.ledger, w.store
-    actor, _ = make_agent(w.economy, 2, "Original customer", cash=1000)
+    actor, account = make_agent(w.economy, 2, "Original customer", cash=1000)
     other, _ = make_agent(w.economy, 2, "Other customer", cash=1000)
     reserve = b.get(2)["reserve_account_id"]
     external = l.system_account(SYS_EXTERNAL)
@@ -535,8 +536,12 @@ def test_settled_transfer_retry_retires_only_its_own_pending_request(open_world)
     # original customer's specific support request.
     assert w.runtime.executor.execute_action(2, other, action)["ok"]
     assert b.pending_liquidity_request(request) is not None
-    l.transfer(3, external, reserve, 500)
-    assert w.runtime.executor.execute_action(3, actor, action)["ok"]
+    if retry_amount < 500:
+        l.transfer(3, account, external, 1000 - retry_amount)
+        assert b.live_liquidity_shortfall(b.pending_liquidity_request(request)) == retry_amount
+    l.transfer(3, external, reserve, retry_amount)
+    completed = w.runtime.executor.execute_action(3, actor, action)
+    assert completed["ok"] and completed["amount_cents"] == retry_amount
     assert b.reserves(2) == 0
     assert b.pending_liquidity_request(request) is None
     assert s.scalar("SELECT status FROM liquidity_support_requests WHERE request_event_id=?", (request,)) == "satisfied"
@@ -546,3 +551,36 @@ def test_settled_transfer_retry_retires_only_its_own_pending_request(open_world)
     assert not decision["ok"]
     assert s.scalar("SELECT COUNT(*) FROM transactions WHERE kind='lolr'") == 0
     assert l.reconcile()[0]
+
+
+def test_native_and_participant_personal_loan_use_primary_account_bank(open_world):
+    from agents.participant import ParticipantService
+    from tests.test_jev_domains import domain_config
+
+    w = open_world()
+    actor_id = 17
+    ledger, store = w.economy.ledger, w.store
+    primary = ledger.agent_checking_id(actor_id)
+    bank = store.scalar("SELECT bank_id FROM accounts WHERE id=?", (primary,))
+    assert bank == 1
+    external = ledger.system_account(SYS_EXTERNAL)
+    builder = w.runtime.ctx
+    actor = store.query_one("SELECT * FROM agents WHERE id=?", (actor_id,))
+    initial = builder.build(actor, 1, read_only=True)
+    amount = max(30_000, int(initial["state"].get("wage", 0)))
+    balance = (amount + 9)//10 + 100
+    assert ledger.balance(primary) > balance
+    ledger.transfer(1, primary, external, ledger.balance(primary)-balance)
+    other = ledger.create_account("agent", actor_id, "checking", bank_id=2, opening_cents=balance+100)
+    assert ledger.balance(other) > ledger.balance(primary)
+    builder.config["llm"]["decision_policy"] = domain_config("personal_finance")["llm"]["decision_policy"]
+    context = builder.build(actor, 2, read_only=True)
+    assert context["state"]["bank_id"] == 2
+    options = [row["action"] for row in context["prepared_decision_options"]
+               if row["action"]["type"] == "apply_loan" and not row["action"].get("as_firm")]
+    assert len(options) == 1 and options[0]["bank_id"] == bank
+    service = ParticipantService(store, builder, w.config)
+    descriptor = next(item for item in service.action_catalog(actor_id)
+                      if item["type"] == "apply_loan" and item["variant"] == "default")
+    field = next(f for f in descriptor["fields"] if f["name"] == "bank_id")
+    assert [o["value"] for o in field["options"]] == [bank]

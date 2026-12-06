@@ -428,7 +428,9 @@ class ParticipantService:
                 select("job_id", "Job", [{"value": j["job_id"],
                         "label": f"{j['title']} - {j['wage']}c"} for j in jobs])]},
             {"type": "apply_loan", "label": "Apply for a personal loan",
-                "fields": loan_fields(current_bank, 100_000, "personal expenses")},
+                "fields": loan_fields(self.store.scalar("SELECT bank_id FROM accounts WHERE id=?",
+                    (agent["checking_account_id"],)) if self.funding_policy else current_bank,
+                    100_000, "personal expenses")},
             {"type": "move_deposits", "label": "Move bank deposits", "fields": [
                 select("to_bank_id", "Destination bank", [{"value": b["id"], "label": b["name"]}
                        for b in destinations]),

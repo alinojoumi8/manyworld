@@ -21,7 +21,7 @@ def enrich_decision_context(builder, actor, tick: int, context: dict) -> None:
         health=actor["health"], retired=bool(actor["retired"]),
         risk_tolerance=float(actor["risk_tolerance"] if actor["risk_tolerance"] is not None else .5),
         political_lean=float(actor["political_lean"] or 0))
-    wallets = store.query("SELECT id,kind,currency_code,balance_cents FROM accounts WHERE owner_type='agent' AND owner_id=? ORDER BY id", (aid,))
+    wallets = store.query("SELECT id,kind,currency_code,balance_cents,bank_id FROM accounts WHERE owner_type='agent' AND owner_id=? ORDER BY id", (aid,))
     primary = next((r for r in wallets if r["id"] == actor["checking_account_id"]), None)
     resources = {}
     for wallet in wallets:
@@ -120,7 +120,7 @@ def enrich_decision_context(builder, actor, tick: int, context: dict) -> None:
             if funding is not None:
                 from engine.bank_funding import ceiling_ratio
                 pledge = ceiling_ratio(amount, funding.min_cash_collateral_bps)
-                eligible_bank = (context.get("state", {}).get("bank_id") if kind == "agent"
+                eligible_bank = (primary["bank_id"] if kind == "agent"
                                  else context.get("bank_funding_policy", {}).get("firm_bank_id"))
                 if balance < pledge:
                     continue

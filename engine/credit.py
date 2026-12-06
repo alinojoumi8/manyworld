@@ -154,6 +154,19 @@ class Bank:
         if request["source"] == "deposit_transfer":
             # The outflow, not the overnight reserve floor, is the obligation.
             required = request.get("required_outflow_cents", request["reserves_cents"] + request["shortfall_cents"])
+            identity = self._deposit_transfer_identity(request["request_event_id"])
+            if identity is not None:
+                actor, account, destination = identity
+                balance = self.store.scalar(
+                    "SELECT a.balance_cents FROM accounts a JOIN agents g ON g.id=a.owner_id "
+                    "JOIN banks d ON d.id=? AND d.status='open' AND d.currency_code=a.currency_code "
+                    "WHERE a.id=? AND a.owner_type='agent' AND g.id=? AND g.alive=1 "
+                    "AND a.kind='checking' AND a.bank_id=?", (destination, account, actor, bank_id))
+                # The requested transfer is no longer valid if its source or
+                # destination disappeared; cash spent meanwhile limits its need.
+                required = min(required, max(0, int(balance or 0)))
+            if required <= 0:
+                return 0
             return required - (self.reserves(bank_id) - self.clearing_overdraft_cents(bank_id))
         return self.funding_shortfall(bank_id)
 
@@ -175,12 +188,16 @@ class Bank:
             "request_event_id":event_id, "current_shortfall_cents":0}, phase=phase,
             subject_type="bank", subject_id=bank_id)
 
-    def complete_deposit_transfer_request(self, tick: int, bank_id: int, amount: int,
+    def _deposit_transfer_identity(self, event_id: int) -> list[int] | None:
+        payload = load_json(self.store.scalar("SELECT payload_json FROM events WHERE id=?", (event_id,)), {})
+        return payload.get("deposit_transfer_identity")
+
+    def complete_deposit_transfer_request(self, tick: int, bank_id: int,
                                           transfer_identity: tuple[int, int, int], *, phase: str) -> None:
         """A successful settlement discharges its specific outflow request.
 
-        Do not retire another customer's same-sized request and do not treat
-        post-settlement reserves as the remaining need of the completed action.
+        A successful same-customer/source/destination retry supersedes the old
+        amount; another customer's transfer cannot discharge it.
         Called within the same savepoint as the actual ledger transfer.
         """
         if self.funding_policy is None:
@@ -190,9 +207,7 @@ class Bank:
             return
         request = requests[0]
         event_id = request["request_event_id"]
-        payload = load_json(self.store.scalar("SELECT payload_json FROM events WHERE id=?", (event_id,)), {})
-        if (payload.get("deposit_transfer_identity") == list(transfer_identity)
-                and request.get("required_outflow_cents") == amount):
+        if self._deposit_transfer_identity(event_id) == list(transfer_identity):
             self._retire_liquidity_request(tick, bank_id, event_id, phase=phase)
 
     def capital_liquidity_support(self, tick: int, bank_id: int, shortfall: int) -> int:

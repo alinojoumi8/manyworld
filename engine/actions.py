@@ -798,8 +798,7 @@ class ActionExecutor:
             with self.store.savepoint("settled_deposit_transfer"):
                 self.e.ledger.transfer(tick, int(src["id"]), dest_acct, amount, kind="deposit_move",
                                        memo=f"move to bank {to_bank}")
-                self.e.bank.complete_deposit_transfer_request(tick, from_bank, amount,
-                                                              transfer_identity, phase=phase)
+                self.e.bank.complete_deposit_transfer_request(tick, from_bank, transfer_identity, phase=phase)
         else:
             self.e.ledger.transfer(tick, int(src["id"]), dest_acct, amount, kind="deposit_move",
                                    memo=f"move to bank {to_bank}")
