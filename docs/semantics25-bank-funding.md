@@ -31,7 +31,9 @@ in which **existing** bank cash balances may finance a new loan.
   Financing and endowments do not qualify as revenue. Firm loans must have an
   active borrower and positive operating evidence when coverage is required.
 - Record the underwriting inputs, decision and reason; approval records the
-  loan and funding/disbursement transaction references. Existing transaction and
+  loan and funding/disbursement transaction references. Borrower cash and
+  account evidence remains in the local recorded research artifact, not the
+  observer event payload. Existing transaction and
   event tables are already part of canonical replay/hash contract v14, so there
   is no new schema or reinterpretation of historical history.
 

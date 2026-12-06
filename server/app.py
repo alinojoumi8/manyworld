@@ -1116,7 +1116,7 @@ def create_app(world: World, *, served_ticks: int | None = None,
         limit: int = Query(default=80, ge=1, le=500),
         min_importance: float = Query(default=0.0, ge=0.0, le=1.0),
     ):
-        from server.projections.decisions import observer_event_payload
+        from server.projections.decisions import observer_event_payload, is_private_bank_funding_event
         from server.projections.education import is_private_education_event
         rows = store.recent_events(limit=limit, min_importance=min_importance)
         out = []
@@ -1124,7 +1124,7 @@ def create_app(world: World, *, served_ticks: int | None = None,
             raw_payload = load_json(r["payload_json"], {})
             payload = (
                 observer_event_payload(r["kind"], raw_payload if isinstance(raw_payload, dict) else {})
-                if hosted_safe or is_private_education_event(r["kind"],raw_payload)
+                if hosted_safe or is_private_education_event(r["kind"],raw_payload) or is_private_bank_funding_event(r["kind"],raw_payload)
                 else raw_payload
             )
             out.append({

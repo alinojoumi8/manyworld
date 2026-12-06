@@ -218,3 +218,21 @@ def test_stress_respects_loan_book_buffer_and_records_unabsorbed_loss(open_world
     assert payload["recovered_cents"] + payload["charged_off_cents"] == 10_000
     assert b.funding_snapshot(bank)["capital_cash_cents"] == 0
     assert l.reconcile()[0]
+
+
+def test_private_underwriting_evidence_stays_in_recorded_artifact(open_world):
+    from server.projections.events import build_events
+    from server.projections.decisions import observer_event_payload
+
+    w = open_world()
+    _operating_sale(w)
+    assert _loan(w) is not None
+    raw = _receipt(w)
+    assert raw["borrower_cash_cents"] > 0 and raw["borrower_account_id"]
+    items = build_events(w.store, as_of_tick=2, kinds=("bank_underwriting",))["items"]
+    assert len(items) == 1
+    assert items[0]["payload"] == {"bank_id":raw["bank_id"], "regime":"capital_supplemented",
+                                   "reason":"approved", "visibility":"private_bank_funding"}
+    assert _receipt(w) == raw
+    assert observer_event_payload("action_rejected", {"action":{"type":"apply_loan", "cash_collateral_cents":1000}}) == {
+        "visibility":"private_bank_funding"}
