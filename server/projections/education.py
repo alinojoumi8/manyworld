@@ -2,7 +2,8 @@
 from .envelope import semantics_version
 from engine.education_privacy import ADULT_DAYS
 
-PRIVATE_ACTION_TYPES = frozenset({"enroll_education", "withdraw_education", "set_education_time_plan"})
+HOUSING_PRIVATE_ACTION_TYPES = frozenset({"rent_construction_home", "specify_construction_materials"})
+PRIVATE_ACTION_TYPES = frozenset({"enroll_education", "withdraw_education", "set_education_time_plan"}) | HOUSING_PRIVATE_ACTION_TYPES
 PRIVATE_EVENT_TYPES = frozenset({"education_application", "education_attendance", "education_enrollment_ended", "education_credential_awarded"})
 
 
@@ -13,11 +14,18 @@ def is_private_education_event(kind, payload):
         and isinstance(action, dict) and action.get("type") in PRIVATE_ACTION_TYPES)
 
 
+def is_private_housing_event(kind, payload):
+    action = payload.get("action") if isinstance(payload, dict) else None
+    return (kind in {"action_rejected", "participant_action_queued", "participant_action_replaced"}
+            and isinstance(action, dict) and action.get("type") in HOUSING_PRIVATE_ACTION_TYPES)
+
+
 def private_action_receipt(action_type, result):
-    """Public observer diagnostics retain outcome, not ward or enrollment linkage."""
-    return {"type": action_type, "visibility": "private_education"}, {
+    """Public observer diagnostics retain outcomes, not private contract linkage."""
+    visibility = "private_housing" if action_type in HOUSING_PRIVATE_ACTION_TYPES else "private_education"
+    return {"type": action_type, "visibility": visibility}, {
         "ok": result.get("ok") if isinstance(result, dict) else None,
-        "visibility": "private_education",
+        "visibility": visibility,
     }
 
 

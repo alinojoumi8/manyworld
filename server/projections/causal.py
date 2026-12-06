@@ -5,7 +5,8 @@ from causal import CausalLinkService
 from communications.policy import CommunicationPolicy, MessageField, Principal
 from engine.store import load_json
 from .decisions import observer_event_payload
-from .education import PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES, private_action_receipt
+from .education import (PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES, HOUSING_PRIVATE_ACTION_TYPES,
+                        is_private_housing_event, private_action_receipt)
 
 
 def _message_for_memory(store, memory_id: int) -> int | None:
@@ -21,6 +22,12 @@ def _node_allowed(store, policy, principal, node: dict, as_of_tick: int) -> bool
     if kind == "message":
         return policy.can_read_field(
             principal, object_id, MessageField.EXISTENCE, as_of_tick).allowed
+    if kind == "action_proposal" and store.scalar(
+            "SELECT action_type FROM action_proposals WHERE id=?", (object_id,)) in HOUSING_PRIVATE_ACTION_TYPES:
+        return False
+    if kind == "ledger_transaction" and store.scalar(
+            "SELECT kind FROM transactions WHERE id=?", (object_id,)) == "construction_home_rent":
+        return False
     if kind == "memory":
         message_id = _message_for_memory(store, object_id)
         if message_id is not None:
@@ -45,7 +52,8 @@ def _semantic_row(
             "SELECT tick,phase,kind,subject_type,subject_id,importance,payload_json "
             "FROM events WHERE id=?", (object_id,))
         if row:
-            anonymous = row["kind"] in PRIVATE_EVENT_TYPES
+            anonymous = row["kind"] in PRIVATE_EVENT_TYPES or is_private_housing_event(
+                row["kind"], load_json(row["payload_json"], {}) or {})
             base.update({
                 "tick": int(row["tick"]), "phase": row["phase"], "label": row["kind"],
                 "subject_type": None if anonymous else row["subject_type"], "subject_id": None if anonymous else row["subject_id"],

@@ -233,6 +233,8 @@ def options_for(context: dict, policy: dict) -> tuple[list[dict], list[str]]:
             costs = details.get("requirements", {})
             if action.get("type") in {"lobby", "contribute_construction_funding"}:
                 costs = {personal: int(action.get("amount_cents", 0))}
+            if action.get("type") == "rent_construction_home":
+                costs = {personal: int(action["quoted_rent_cents"])}
             add(action, facts={"source": key, "terms": data.get("terms"),
                                "pending": data.get("pending", []), "bills": data.get("bills", []),
                                **details.get("facts", {})}, costs=costs,

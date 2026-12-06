@@ -23,6 +23,7 @@ each audience can find the authoritative level of detail.
   births, age, membership, care gaps, child demand, census and replay boundaries.
 - [Funded education and labor eligibility](semantics22-education.md) — Semantics 22
 - [Physical production, suppliers and capital](semantics23-production-network.md) — Semantics 23
+- [Housing and material-backed construction](semantics24-housing-construction.md) — Semantics 24
   school admission, time and tuition reconciliation, credentials, linked inspection and replay.
 - [Daily random keys](semantics16-randomness.md) — version-16 mechanism/day/origin
   streams, explicit research declarations and goods/equity pilot limits.

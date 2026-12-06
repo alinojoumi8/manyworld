@@ -39,6 +39,8 @@ See the [population evidence and admission boundary](../docs/plans/2026-09-09-op
 
 Semantics 23 requires the exact maintained v13 classifications, including the eight physical production, supplier and capital journals. Arbitrary purchase and installation request keys are redacted; earlier hash contracts omit the additive schema-32 receipt and require empty production journals.
 
+Semantics 24 requires maintained v14 classifications, including material terms, consumed deliveries and housing rent days. Earlier contracts omit the schema-33 receipt and require empty housing journals. V14 redacts rental settlement account and transaction links and pseudonymizes renter/recipient/household identifiers in the rent journal; the bundle is not a public anonymized dataset.
+
 Semantics 22 requires the exact maintained v12 classifications. It covers the
 eleven school, curriculum, enrollment, time, teaching, attendance, credential and
 job-requirement journals, including the existing position, urban and constitutional

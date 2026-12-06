@@ -365,6 +365,9 @@ class ConstructionEconomy:
                 "ok": False,
                 "reason": "construction permit requires a proposed project",
             }, project_id)
+        if self.engine_semantics_version >= 24 and self.e.housing.terms(project_id) is None:
+            return self._finish(tick, actor_id, action_type, action, {
+                "ok": False, "reason": "permit requires fixed physical material terms"}, project_id)
         agency_id = int(self.e.city._agency_for_region(int(project["region_id"])))
         case_id = self.store.insert(
             "construction_permit_cases",
@@ -650,6 +653,15 @@ class ConstructionEconomy:
             return self._finish(tick, actor_id, action_type, action, {
                 "ok": False, "reason": "construction escrow cannot cover work costs",
             }, project_id)
+        quote = None
+        if self.engine_semantics_version >= 24:
+            if self.store.scalar("SELECT region_id FROM agents WHERE id=?", (actor_id,)) != project["region_id"]:
+                return self._finish(tick, actor_id, action_type, action, {
+                    "ok": False, "reason": "material-backed construction requires a local worker"}, project_id)
+            quote, reason = self.e.housing.material_quote(project, action)
+            if reason:
+                return self._finish(tick, actor_id, action_type, action, {
+                    "ok": False, "reason": reason}, project_id)
         wage_transaction_id = None
         if wage_cents:
             checking_id = self.ledger.agent_checking_id(int(actor_id))
@@ -673,7 +685,9 @@ class ConstructionEconomy:
                 kind="construction_wage",
                 memo=f"project {project_id} wage to agent {actor_id}")
         procurement_transaction_id = None
-        if procurement_cents:
+        if quote is not None:
+            procurement_transaction_id = self.e.housing.deliver(tick, project, quote)
+        elif procurement_cents:
             currency = str(self.store.scalar(
                 "SELECT currency_code FROM accounts WHERE id=?",
                 (escrow_id,), default="USD") or "USD")
@@ -704,6 +718,8 @@ class ConstructionEconomy:
                 "procurement_cents": procurement_cents,
             }),
         )
+        if quote is not None:
+            self.e.housing.record_delivery(tick, contribution_id, quote, procurement_transaction_id)
         total_work = int(project["contributed_work_units"]) + work_units
         stage = self.stage_for(total_work, int(project["required_work_units"]))
         updates: dict[str, Any] = {
@@ -935,6 +951,8 @@ class ConstructionEconomy:
                 "site_key": str(project["site_key"]),
             },
         )
+        if self.engine_semantics_version >= 24:
+            self.store.update("places", place_id, x=project["site_x"], y=project["site_y"])
         refund_cents, refund_transaction_ids = self._refund_remaining(
             tick, project_id, terminal_reason="completed")
         self.store.update(
@@ -1004,7 +1022,7 @@ class ConstructionEconomy:
             remaining, max(1, int(self.config["work_units_per_action"])))
         if units <= 0:
             return None
-        return {
+        action = {
             "type": "perform_construction_work",
             "project_id": int(project["id"]),
             "work_units": units,
@@ -1014,6 +1032,23 @@ class ConstructionEconomy:
                 f"construction-project-{int(project['id'])}-work-"
                 f"{int(agent_id)}-{int(tick)}"),
         }
+        if self.engine_semantics_version >= 24:
+            terms = self.e.housing.terms(project["id"])
+            if terms:
+                for site in self.store.query(
+                        "SELECT firm_id FROM production_sites WHERE product_key=? ORDER BY firm_id",
+                        (terms["product_key"],)):
+                    firm = self.e.firms.get(site["firm_id"])
+                    price = self.e.firms.product(firm)["unit_price_cents"]
+                    procurement = units * terms["units_per_work"] * price
+                    candidate = {**action, "supplier_firm_id": site["firm_id"], "procurement_cents": procurement}
+                    quote, reason = self.e.housing.material_quote(project, candidate)
+                    maximum_cost = (project["required_funding_cents"] * units +
+                                    project["required_work_units"] - 1) // project["required_work_units"]
+                    if quote and not reason and procurement <= min(maximum_cost, self.ledger.balance(project["escrow_account_id"])):
+                        return candidate
+                return None
+        return action
 
     def decision_context(
         self, agent_id: int, tick: int,
@@ -1067,7 +1102,9 @@ class ConstructionEconomy:
             owned = min(candidates, key=lambda p: (p["proposed_tick"], p["id"])) if candidates else None
         if action is None and owned is not None:
             status = str(owned["status"])
-            if status == "proposed":
+            if status == "proposed" and self.engine_semantics_version >= 24 and self.e.housing.terms(owned["id"]) is None:
+                action = self.e.housing.material_option(tick, agent_id, owned)
+            elif status == "proposed":
                 action = {
                     "type": "apply_construction_permit",
                     "project_id": int(owned["id"]),

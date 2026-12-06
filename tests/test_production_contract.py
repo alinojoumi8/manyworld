@@ -51,10 +51,10 @@ def test_schema31_upgrade_preserves_source_and_prior_v12_table_content(tmp_path,
     failed=tmp_path/"failed-upgrade.db"
     failed.write_bytes(source_bytes)
     original=registry.registered_migrations()
-    broken=registry.Migration.create(32,original[-1].name,
+    broken=registry.Migration.create(32,next(m.name for m in original if m.version == 32),
         "CREATE TABLE production_sites (firm_id INTEGER PRIMARY KEY); SELECT * FROM nonexistent_upgrade_probe;")
     with monkeypatch.context() as context:
-        context.setattr(registry,"_MIGRATIONS",(*original[:-1],broken))
+        context.setattr(registry,"_MIGRATIONS",tuple(broken if m.version == 32 else m for m in original))
         with pytest.raises(registry.MigrationError):
             Store(str(failed))
     with closing(sqlite3.connect(str(failed))) as conn:
@@ -62,7 +62,7 @@ def test_schema31_upgrade_preserves_source_and_prior_v12_table_content(tmp_path,
         assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='production_sites'").fetchone()
     store=Store(str(failed))
     try:
-        assert store.scalar("SELECT MAX(version) FROM schema_migrations")==32
+        assert store.scalar("SELECT MAX(version) FROM schema_migrations")==33
         after=canonical_hashes(store)
         # A migrated copy honestly records the new schema_version in run_meta.
         # All other authoritative and derived table digests stay identical;

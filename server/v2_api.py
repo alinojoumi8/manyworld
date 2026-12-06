@@ -62,6 +62,7 @@ from server.projections.city_conversations import build_city_conversations
 from server.projections.city_news import build_city_news
 from server.projections.city_activity import CATEGORIES, build_city_activity
 from server.projections.city_society import build_city_households, build_city_institutions
+from server.projections.construction import housing_supply_as_of
 from server.projections.construction import hidden_home_place_ids, redact_hidden_home_locations
 from server.projections.legal_relief import monetary_relief_as_of
 from server.projections.population import (
@@ -710,6 +711,9 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
                               if place["id"] not in hidden_homes]
         if "construction_projects" in selected:
             data["construction_projects"] = visible_construction
+            housing_supply = housing_supply_as_of(store, as_of_tick)
+            if housing_supply is not None:
+                data["housing_supply"] = housing_supply
         if "presence" in selected:
             # Presence can carry exact place coordinates. Keep peripheral
             # identities out of every observer mode so `all` can lay them out
@@ -1304,12 +1308,12 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         source_item = dict(source)
         source_payload = load_json(source["payload_json"], {})
         from .projections.education import (PRIVATE_EVENT_TYPES, PRIVATE_ACTION_TYPES,
-                                            is_private_education_event, private_action_receipt)
+                                            is_private_education_event, is_private_housing_event, HOUSING_PRIVATE_ACTION_TYPES, private_action_receipt)
         from .projections.decisions import observer_event_payload
         if is_private_education_event(source["kind"], source_payload):
             source_payload = observer_event_payload(source["kind"], source_payload)
             source_item.pop("payload_json", None)
-        if source["kind"] in PRIVATE_EVENT_TYPES:
+        if source["kind"] in PRIVATE_EVENT_TYPES or is_private_housing_event(source["kind"], load_json(source["payload_json"], {})):
             source_item.update(subject_id=None,subject_type=None)
         for outcome in outcomes:
             if outcome["kind"] in PRIVATE_EVENT_TYPES:
@@ -1318,6 +1322,8 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
             if proposal["action_type"] in PRIVATE_ACTION_TYPES:
                 _, result = private_action_receipt(proposal["action_type"], load_json(proposal["result_json"], None))
                 proposal.update(result_json=json.dumps(result), rationale_summary=None)
+                if proposal["action_type"] in HOUSING_PRIVATE_ACTION_TYPES:
+                    proposal.update(actor_id=None)
         return {"source_event": {**source_item, "payload": source_payload},
                 "claims": claims, "exposures": exposures, "actions": proposals, "outcomes": outcomes}
 

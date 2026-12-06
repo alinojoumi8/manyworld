@@ -38,7 +38,7 @@ DOMAINS = {item.name: item for item in (
     _domain("learning_compute", "buy_compute_plan cancel_compute_plan set_compute_sponsorship study_skill"),
     _domain("regional", "create_trade_shipment request_migration"),
     _domain("estates", "place_estate_property_bid accept_estate_property_bid withdraw_estate_property_bid place_estate_unlisted_bid accept_estate_unlisted_bid withdraw_estate_unlisted_bid"),
-    _domain("construction", "construct_building cancel_urban_construction demolish_building propose_construction apply_construction_permit contribute_construction_funding perform_construction_work cancel_construction"),
+    _domain("construction", "construct_building cancel_urban_construction demolish_building propose_construction apply_construction_permit contribute_construction_funding perform_construction_work cancel_construction specify_construction_materials rent_construction_home"),
     _domain("production", "purchase_production_input install_production_capital", "retain"),
     _domain("education", "set_education_time_plan enroll_education withdraw_education close_education_school post_qualified_job", "retain"),
     _domain("household_time", "propose_partnership propose_household_move respond_household cancel_household_proposal separate_household set_time_plan"),

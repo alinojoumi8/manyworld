@@ -1,0 +1,73 @@
+"""Schema-33 and frozen Semantics 23 hash-contract compatibility."""
+from __future__ import annotations
+
+import hashlib
+from contextlib import closing
+import sqlite3
+
+import pytest
+
+from engine.actions import VALID_TYPES
+from engine.commands.registry import CommandValidationError, default_registry
+from engine.migrations import registry
+from engine.migrations.v033_housing_construction import TABLES
+from engine.store import Store
+from research.hashing import canonical_hashes, verify_hash_contract
+from research.export_bundle import export_bundle, validate_bundle
+
+
+def test_v14_classifies_new_journals(tmp_path):
+    with closing(Store(str(tmp_path/"housing.db"))) as store:
+        store.init_run_meta("housing",1,{"engine_semantics_version":24})
+        proof = verify_hash_contract(store)
+        assert proof["contract_id"] == "hash-contract-v14"
+        assert TABLES <= set(proof["tables"]["authoritative"])
+        bundle = export_bundle(store,tmp_path/"exports")
+        assert validate_bundle(bundle,database=store)["contract_id"] == "hash-contract-v14"
+
+
+def test_schema32_source_hashes_survive_additive_upgrade(tmp_path, monkeypatch):
+    source = tmp_path/"native-v32.db"
+    with monkeypatch.context() as old:
+        old.setattr("engine.schema.SCHEMA_VERSION",32)
+        old.setattr("engine.store.SCHEMA_VERSION",32)
+        with closing(Store(str(source))) as store:
+            store.init_run_meta("production",1,{"engine_semantics_version":23})
+            before = canonical_hashes(store)
+            assert before["contract_id"] == "hash-contract-v13"
+            assert store.scalar("SELECT MAX(version) FROM schema_migrations") == 32
+    source_bytes = source.read_bytes()
+    upgrade = tmp_path/"upgrade.db"
+    upgrade.write_bytes(source_bytes)
+    original = registry.registered_migrations()
+    broken = registry.Migration.create(33,original[-1].name,
+        "CREATE TABLE construction_material_terms(project_id INTEGER PRIMARY KEY); SELECT * FROM missing_probe;")
+    with monkeypatch.context() as context:
+        context.setattr(registry,"_MIGRATIONS",(*original[:-1],broken))
+        with pytest.raises(registry.MigrationError):
+            Store(str(upgrade))
+    with closing(sqlite3.connect(str(upgrade))) as conn:
+        assert conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 32
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='construction_material_terms'").fetchone()
+    with closing(Store(str(upgrade))) as store:
+        assert store.scalar("SELECT MAX(version) FROM schema_migrations") == 33
+        after = canonical_hashes(store)
+        assert after["contract_id"] == "hash-contract-v13"
+        assert {name for name in before["tables"] if before["tables"][name] != after["tables"][name]} == {"run_meta"}
+        assert before["derived_sha256"] == after["derived_sha256"]
+        assert not TABLES & set(after["tables"])
+    assert hashlib.sha256(source.read_bytes()).digest() == hashlib.sha256(source_bytes).digest()
+
+
+def test_new_commands_are_strictly_prospective():
+    commands = default_registry(VALID_TYPES)
+    payload = {"dedupe_key":"material-001","project_id":1,"product_key":"stone","units_per_work":2}
+    with pytest.raises(CommandValidationError):
+        commands.validate("specify_construction_materials",payload,23)
+    commands.validate("specify_construction_materials",payload,24)
+    with pytest.raises(CommandValidationError):
+        commands.validate("specify_construction_materials",{**payload,"units_per_work":True},24)
+    work = {"dedupe_key":"work-0001","project_id":1,"work_units":2,"supplier_firm_id":3}
+    with pytest.raises(CommandValidationError):
+        commands.validate("perform_construction_work",work,23)
+    commands.validate("perform_construction_work",work,24)

@@ -22,6 +22,7 @@ from .models import AcceptEstatePropertyBid, PlaceEstatePropertyBid, WithdrawEst
 from .models import AcceptEstateUnlistedBid, PlaceEstateUnlistedBid, WithdrawEstateUnlistedBid
 from .models import CastElectionVote
 from .models import InstallProductionCapital, PurchaseProductionInput
+from .models import MaterialConstructionWork, RentConstructionHome, SpecifyConstructionMaterials
 from .models import CloseEducationSchool, EnrollEducation, PostQualifiedJob, SetEducationTimePlan, WithdrawEducation
 
 
@@ -58,7 +59,8 @@ class CommandRegistry:
     def validate(self, command_type: str, payload: dict, semantics: int) -> tuple[CommandDefinition, dict]:
         definition = self.resolve(command_type, semantics)
         try:
-            command = definition.model.model_validate({"type": command_type, **payload})
+            model = MaterialConstructionWork if semantics >= 24 and command_type == "perform_construction_work" else definition.model
+            command = model.model_validate({"type": command_type, **payload})
         except PydanticValidationError as exc:
             detail = "; ".join(
                 f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
@@ -82,6 +84,11 @@ COGNITION_MODELS = {
     "cancel_compute_plan": CancelComputePlan,
     "set_compute_sponsorship": SetComputeSponsorship,
     "study_skill": StudySkill,
+}
+
+HOUSING_MODELS = {
+    "specify_construction_materials": SpecifyConstructionMaterials,
+    "rent_construction_home": RentConstructionHome,
 }
 
 PRODUCTION_MODELS = {
@@ -144,6 +151,7 @@ def default_registry(known_types: Iterable[str]) -> CommandRegistry:
         | set(COGNITION_MODELS)
         | set(EDUCATION_MODELS)
         | set(PRODUCTION_MODELS)
+        | set(HOUSING_MODELS)
         | set(CIVIC_MODELS)
         | set(CONSTRUCTION_MODELS)
         | set(HOUSEHOLD_MODELS)
@@ -176,6 +184,8 @@ def default_registry(known_types: Iterable[str]) -> CommandRegistry:
         ))
     for command_type, model in EDUCATION_MODELS.items():
         registry.register(CommandDefinition(command_type, model, f"_do_{command_type}", 22))
+    for command_type, model in HOUSING_MODELS.items():
+        registry.register(CommandDefinition(command_type, model, f"_do_{command_type}", 24))
     for command_type, model in PRODUCTION_MODELS.items():
         registry.register(CommandDefinition(command_type, model, f"_do_{command_type}", 23))
     for command_type, model in CIVIC_MODELS.items():

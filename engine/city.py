@@ -673,7 +673,11 @@ class City:
             (int(tick), int(agent_id), slot, int(desired_place_id)),
         )
 
-    def _home_place(self, region_id: int, agent_id: int):
+    def _home_place(self, region_id: int, agent_id: int, tick=None):
+        if self.engine_semantics_version >= 24:
+            rented = self.e.housing.home(self.store.tick if tick is None else tick, region_id, agent_id)
+            if rented is not None:
+                return int(rented)
         if self.engine_semantics_version >= 20 and self.construction_enabled:
             home = self.e.project_rights.household_home(region_id, agent_id)
             if home is not None:
@@ -715,7 +719,7 @@ class City:
     def _business_place(self, agent, tick=None) -> tuple[int, str, int | None] | None:
         agent_id = int(agent["id"])
         if self.engine_semantics_version >= 15 and int(agent["age"]) < 18:
-            home = self._home_place(int(agent["region_id"]), agent_id)
+            home = self._home_place(int(agent["region_id"]), agent_id, tick)
             return (home, "routine_home", int(agent["region_id"])) if home is not None else None
         staff = self.store.query_one(
             "SELECT place_id,agency_id FROM agency_staff "
@@ -769,7 +773,9 @@ class City:
         )
         for agent in agents:
             agent_id = int(agent["id"])
-            home_id = self._home_place(int(agent["region_id"]), agent_id)
+            home_id = self._home_place(int(agent["region_id"]), agent_id, tick)
+            rental_home = (self.e.housing.home(tick, int(agent["region_id"]), agent_id)
+                           if self.engine_semantics_version >= 24 else None)
             if home_id is not None:
                 for slot in ("morning", "evening"):
                     self._cancel_routine_except(
@@ -779,7 +785,7 @@ class City:
                         place_id=home_id,
                         slot=slot,
                         start_tick=int(tick),
-                        end_tick=LONG_LEASE_END,
+                        end_tick=int(tick) if rental_home is not None else LONG_LEASE_END,
                         priority=10,
                         source_type="routine_home",
                         source_id=int(agent["region_id"]),
@@ -795,7 +801,7 @@ class City:
                     place_id=place_id,
                     slot="business",
                     start_tick=int(tick),
-                    end_tick=LONG_LEASE_END,
+                    end_tick=int(tick) if rental_home == place_id and source_type == "routine_home" else LONG_LEASE_END,
                     priority=60 if source_type == "agency_assignment" else (
                         50 if source_type == "routine_work" else 5),
                     source_type=source_type,

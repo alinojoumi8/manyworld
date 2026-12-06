@@ -491,7 +491,9 @@ class ParticipantService:
                 ):
                     items.append(exact_action(
                         action,
-                        "Advance an authorized construction project",
+                        (f"Book one rental day for {action['quoted_rent_cents']} cents"
+                         if action["type"] == "rent_construction_home" else
+                         "Advance an authorized construction project"),
                         f"construction-{index}",
                     ))
         if self.engine_semantics_version >= 7 and bool(agent["retired"]):

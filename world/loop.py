@@ -179,6 +179,7 @@ class World:
         """Genesis for a fresh run (no-op if already initialised)."""
         if self.store.scalar("SELECT COUNT(*) FROM agents", default=0):
             self.economy.production_network.validate_existing()
+            self.economy.housing.check_invariants()
             if 12 <= self.engine_semantics_version < 20:
                 # Preserve legacy replay. New semantics resume the committed
                 # city; recalculating it here can apply later ownership to the
@@ -1377,6 +1378,8 @@ class World:
                 self.economy.earned_wages.check_invariants()
                 self.economy.education.check_invariants(tick=tick)
                 self.economy.production_network.check_invariants(tick=tick)
+                self.economy.housing.check_invariants(
+                    tick=tick, completed_through=tick if phase == "FINALIZE" else self.store.tick)
             except (TimeBudgetError, WageClaimError, EducationError, ProductionError) as error:
                 raise ReconciliationError(f"tick {tick} {phase}: {error}") from error
         if self.engine_semantics_version >= 15:

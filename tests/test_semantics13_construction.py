@@ -759,7 +759,7 @@ def test_schema_19_migrates_v18_additively_and_reopens_idempotently(
         tables = {
             row["name"] for row in upgraded.query(
                 "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name LIKE 'construction_%'")
+                "AND name LIKE 'construction_%' AND name NOT LIKE 'construction_material_%'")
         }
         assert tables == {
             "construction_projects",
