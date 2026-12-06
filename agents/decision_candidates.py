@@ -67,6 +67,8 @@ def _unsupported(context: dict) -> str | None:
         return "firm_management"
     if context.get("civic_required_action"):
         return "required_civic_action"
+    if (context.get("education") or {}).get("eligible_actions"):
+        return "education_retains_existing_route"
     family = context.get("household_decisions") or {}
     if family.get("pending") or (family.get("scripted_matching") and family.get("formation_day") and family.get("candidates")):
         return "household_decision_due"

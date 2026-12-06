@@ -827,6 +827,10 @@ def create_app(world: World, *, served_ticks: int | None = None,
                 payload = load_json(row["payload_json"], {})
                 result = load_json(row["result_json"], None)
                 rationale = None if hosted_safe else row["rationale_summary"]
+                from server.projections.education import PRIVATE_ACTION_TYPES, private_action_receipt
+                if row["action_type"] in PRIVATE_ACTION_TYPES:
+                    payload, result = private_action_receipt(row["action_type"], result)
+                    rationale = None
                 if hosted_safe and isinstance(payload, dict):
                     payload = dict(payload)
                     payload.pop("rationale_summary", None)

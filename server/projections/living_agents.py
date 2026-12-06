@@ -149,9 +149,11 @@ def _living_state(
         # Child attendance is private; a public skill trace must not reconstruct it.
         skill_rows = _dicts(store.query(
             "SELECT h.id,h.tick,h.agent_id,h.skill_key,h.old_level,h.new_level,h.xp_delta,h.new_xp,h.source "
-            "FROM agent_skill_history h LEFT JOIN person_lifecycle p ON p.agent_id=h.agent_id "
-            "WHERE h.tick<=? AND NOT (h.source LIKE 'education:%' AND "
-            "(p.birth_tick IS NULL OR h.tick-p.birth_tick<6570)) ORDER BY h.tick,h.id", (tick,)))
+            "FROM agent_skill_history h WHERE h.tick<=? AND NOT EXISTS (SELECT 1 FROM agent_skill_history private "
+            "LEFT JOIN person_lifecycle p ON p.agent_id=private.agent_id "
+            "WHERE private.agent_id=h.agent_id AND private.skill_key=h.skill_key AND private.tick<=? "
+            "AND private.source LIKE 'education:%' AND (p.birth_tick IS NULL OR private.tick-p.birth_tick<6570)) "
+            "ORDER BY h.tick,h.id", (tick, tick)))
     else:
         skill_rows = _dicts(store.query(
             "SELECT id,tick,agent_id,skill_key,old_level,new_level,xp_delta,new_xp,source "
@@ -805,6 +807,7 @@ def build_living_agents_workspace(
             "private_bodies_omitted": True,
             "peripheral_locations": "region_only_or_aggregated",
             "civic_cases": "aggregate_only",
+            **({"childhood_education_skill_history": "withheld"} if semantics_version(store) == 22 else {}),
         },
     }
 

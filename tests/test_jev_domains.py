@@ -24,7 +24,7 @@ def domain_config(*domains):
 
 def test_every_registered_command_and_commons_operation_is_classified():
     validate_coverage(VALID_TYPES)
-    assert len(ACTION_DOMAIN) == 103
+    assert len(ACTION_DOMAIN) == 108
     source = Path(__file__).resolve().parents[1] / "world/commons.py"
     method = next(n for n in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
                   if isinstance(n, ast.FunctionDef) and n.name == "act")
@@ -34,6 +34,19 @@ def test_every_registered_command_and_commons_operation_is_classified():
     assert names == COMMONS_OPERATIONS
     with pytest.raises(ValueError, match="coverage"):
         validate_coverage(VALID_TYPES | {"new_unreviewed_action"})
+
+
+def test_education_commands_have_explicit_existing_route_ownership():
+    assert DOMAINS["education"].mode == "retain"
+    context = observation()
+    context["education"] = {"eligible_actions": [{"type": "enroll_education", "student_id": 1,
+                                                  "program_id": 1, "request_key": "test"}]}
+    cfg = domain_config("consumption")
+    cfg["llm"]["decision_policy"]["strategic_review_interval_ticks"] = 0
+    menu = compile_candidates(context, context["tick"], decision_policy(cfg))
+    assert menu.unsupported_reason == "education_retains_existing_route"
+    with pytest.raises(ValueError, match="supported"):
+        decision_policy(domain_config("education"))
 
 
 def test_v4_is_explicit_opt_in_and_old_versions_reject_new_fields():

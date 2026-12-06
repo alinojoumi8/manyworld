@@ -10,17 +10,20 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
+import hashlib
 import json
 from pathlib import Path
 
+from engine.actions import ActionExecutor
 from engine.store import Store
 from research.export_bundle import export_bundle, validate_bundle
 from research.hashing import canonical_hashes
 from run_config import load_config
 from world.loop import World
+from world.replay_verify import verify_replay
 
 PROFILE = Path(__file__).resolve().parents[1] / "runs/education-rehearsal.yaml"
-APPLICANTS = (11, 14, 18)
+APPLICANTS = (11, 18, 21)
 DAYS = 4
 
 
@@ -37,12 +40,27 @@ def _baseline(store):
     return result
 
 
-def _script(world):
+def _seed_fixture(world):
+    # A single real vacancy, posted by its recorded operator, is held common
+    # across both arms. Credentials affect applications, not hiring guarantees.
+    owner = world.economy.business_control.operator_at(2)
+    result = ActionExecutor(world.economy).execute_action(0, owner, {
+        "type": "post_qualified_job", "firm_id": 2, "title": "Labor credential vacancy",
+        "wage": 200_000, "skill_key": "labor", "min_level": 1, "curriculum_id": 1})
+    if not result["ok"]:
+        raise RuntimeError(f"could not create declared vacancy: {result}")
+    job_id = result["job_id"]
     for actor in APPLICANTS:
         world.store.update("agents", actor, population_tier="core", pinned_core=1,
                            cadence_json='{"act":1,"portfolio":9999,"career":9999,"news":9999}')
+    return job_id
+
+
+def _script(world, job_id):
     work = world.economy.daily_time.p["normal_workday_minutes"]
     for purpose, original in list(world.gateway.scripted.policies.items()):
+        if purpose not in {"decision", "founder"}:
+            continue
         def scenario(context, original=original):
             actor = context.get("agent", {}).get("id")
             if actor not in APPLICANTS:
@@ -55,11 +73,18 @@ def _script(world):
             elif tick == 2:
                 action = {"type": "enroll_education", "request_key": f"enroll:{actor}",
                           "student_id": actor, "program_id": 1}
+            elif tick == 3 and not any(
+                    row["student_id"] == actor and row["status"] == "active"
+                    for row in (context.get("education") or {}).get("enrollments", [])):
+                action = {"type": "set_time_plan", "request_key": f"resume-work:{actor}",
+                          "work_minutes": work, "care_minutes": 0}
+            elif tick == 4:
+                action = {"type": "apply_job", "job_id": job_id}
             return {"reasoning": "Predeclared applicant capacity comparison", "actions": [action]}
         world.gateway.scripted.register(purpose, scenario)
 
 
-def _report(world, baseline):
+def _report(world, baseline, job_id):
     store = world.store
     school = world.economy.education.school_at(store.scalar("SELECT place_id FROM education_schools"), DAYS)
     applicants = []
@@ -86,6 +111,8 @@ def _report(world, baseline):
                 "SELECT c.currency_code,SUM(w.gross_cents) gross_cents,SUM(w.gross_cents-w.tax_cents) net_cents "
                 "FROM wage_settlements w JOIN wage_claims c ON c.id=w.claim_id "
                 "WHERE c.employee_id=? AND w.kind='payment' GROUP BY c.currency_code ORDER BY c.currency_code", (actor,))],
+            "qualified_job_eligible": world.economy.education.job_eligible(actor, job_id),
+            "qualified_job_application": store.scalar("SELECT state FROM applications WHERE agent_id=? AND job_id=?", (actor, job_id)),
             "job_applications": store.scalar("SELECT COUNT(*) FROM applications WHERE agent_id=?", (actor,)),
             "employer_id": store.scalar("SELECT employer_id FROM agents WHERE id=?", (actor,)),
         })
@@ -98,6 +125,7 @@ def _report(world, baseline):
         "SELECT f.currency_code,COUNT(*) trades,SUM(t.qty) shares,SUM(t.qty*t.price_cents) realized_cents "
         "FROM trades t JOIN firms f ON f.id=t.firm_id GROUP BY f.currency_code ORDER BY f.currency_code")]
     return {"school": school, "applicants": applicants,
+            "credential_vacancy": dict(store.query_one("SELECT id,firm_id,status,wage_cents FROM jobs WHERE id=?", (job_id,))),
             "open_vacancies": store.scalar("SELECT COUNT(*) FROM jobs WHERE status='open'"),
             "goods_executions": goods, "equity_executions": equity,
             "equity_price_observed": bool(equity),
@@ -123,13 +151,14 @@ def run(output):
         try:
             world.initialize()
             baseline = _baseline(store)
-            _script(world)
+            job_id = _seed_fixture(world)
+            _script(world, job_id)
             for _ in range(DAYS):
                 asyncio.run(world.step())
             if store.tick != DAYS or not world.economy.ledger.reconcile()[0]:
                 raise RuntimeError("arm did not reach a reconciled boundary")
             world.economy.education.check_invariants()
-            report = _report(world, baseline)
+            report = _report(world, baseline, job_id)
             if report["paid_provider_cost_usd"] != 0:
                 raise RuntimeError("experiment is strictly provider-free")
             report["authoritative_sha256"] = canonical_hashes(store)["authoritative_sha256"]
@@ -140,12 +169,39 @@ def run(output):
             arms[label] = report
         finally:
             world.close()
+        # The CLI replay repeats the declaration/seed fixture, not an imagined
+        # alternate ancestry. Recorded source decisions are the only wake input.
+        source_path = root / "world.db"
+        before = hashlib.sha256(source_path.read_bytes()).hexdigest()
+        replay_config = copy.deepcopy(config)
+        replay_config["replay_source_path"] = str(source_path)
+        replay_store = Store(str(root / "replay.db"))
+        replay_store.init_run_meta(label + "-replay", config["seed"], replay_config)
+        replay = World(replay_store, replay_config, replay=True)
+        try:
+            replay.initialize()
+            if _baseline(replay_store) != baseline or _seed_fixture(replay) != job_id:
+                raise RuntimeError("declared replay fixture differs from source")
+            def unexpected_provider(_context):
+                raise RuntimeError("recorded replay must not call a provider")
+            for purpose in list(replay.gateway.scripted.policies):
+                replay.gateway.scripted.register(purpose, unexpected_provider)
+            for _ in range(DAYS):
+                asyncio.run(replay.step())
+            proof = verify_replay(source_path, replay_store.path)
+            if not proof["exact"]:
+                raise RuntimeError(f"recorded education experiment replay differs: {proof['differences']}")
+            report["replay_exact"] = True
+        finally:
+            replay.close()
+        if hashlib.sha256(source_path.read_bytes()).hexdigest() != before:
+            raise RuntimeError("recorded replay modified the source world")
     if [a["baseline"] for a in arms["control"]["applicants"]] != [a["baseline"] for a in arms["treatment"]["applicants"]]:
         raise RuntimeError("paired applicant baselines differ")
     result = {"claim": "controlled mechanics comparison only", "seed": base_config["seed"], "ticks": DAYS,
               "varying_term": "education.schools[0].seats: 1 versus 2", "arms": arms,
               "limitations": ["One synthetic seed and three applicants; no causal population claim.",
-                              "Work minutes include realized displacement and missed work; both arms request the same explicit study plan.",
+                              "Both arms request study; refused applicants restore their ordinary work plan. Actual work minutes and eligibility are measured; job offers or hiring are not guaranteed.",
                               "An empty equity execution list is a non-trading outcome, not an estimated price.",
                               "Earned wage claims are separate from actually paid wages."]}
     with (output / "comparison.json").open("x") as stream:

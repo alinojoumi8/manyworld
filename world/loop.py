@@ -1075,7 +1075,11 @@ class World:
         if self.engine_semantics_version < 18:
             e.firms.produce(tick)
         # Lifecycle draws (illness, deaths + estates, aging, retirement, births).
-        e.lifecycle.run_nightly(tick)
+        from engine.education import EducationError
+        try:
+            e.lifecycle.run_nightly(tick)
+        except EducationError as error:
+            raise ReconciliationError(f"tick {tick} NIGHT_CLOSE: {error}") from error
         # Government: unemployment benefits + periodic elections (P1 R12).
         e.gov.run_nightly(tick)
         # VC portfolio sweep: write-offs + stale pitches (P1 R13).
@@ -1113,7 +1117,10 @@ class World:
             # Resolve population and location before allocating this day's time.
             e.city.run_nightly(tick)
             e.daily_time.prepare_day(tick)
-            e.education.settle_day(tick)
+            try:
+                e.education.settle_day(tick)
+            except EducationError as error:
+                raise ReconciliationError(f"tick {tick} NIGHT_CLOSE: {error}") from error
             e.firms.process_payroll(tick)
             e.firms.produce(tick)
             self._bank_liquidity_sweep(tick)
@@ -1305,7 +1312,11 @@ class World:
             except HouseholdError as error:
                 raise ReconciliationError(f"tick {tick} FINALIZE: {error}") from error
         self.economy.urban.finalize(tick)
-        self.economy.education.reconcile(tick, end_of_day=True)
+        from engine.education import EducationError
+        try:
+            self.economy.education.reconcile(tick, end_of_day=True)
+        except EducationError as error:
+            raise ReconciliationError(f"tick {tick} FINALIZE: {error}") from error
         self.economy.packs.run_phase_hook("on_finalize", self.economy, tick)
         # Tick-T metrics describe the completed day, including its settled actions.
         self.metrics.snapshot(tick)

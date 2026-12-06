@@ -723,6 +723,14 @@ class CognitionEconomy:
             "agent_skill_history", tick=tick, agent_id=agent_id,
             skill_key=skill_key, old_level=old_level, new_level=new_level,
             xp_delta=int(xp_delta), new_xp=new_xp, source=source)
+        if announce and new_level != old_level and self.engine_semantics_version == 22:
+            # A later public milestone must not disclose cumulative childhood
+            # education XP. Private skill state and the journal stay complete.
+            announce = not self.store.query_one(
+                "SELECT 1 FROM agent_skill_history h LEFT JOIN person_lifecycle p ON p.agent_id=h.agent_id "
+                "WHERE h.agent_id=? AND h.skill_key=? AND h.tick<=? AND h.source LIKE 'education:%' "
+                "AND (p.birth_tick IS NULL OR h.tick-p.birth_tick<6570) LIMIT 1",
+                (agent_id, skill_key, tick))
         if announce and new_level != old_level:
             self.store.log_event(
                 tick, "skill_level_changed",

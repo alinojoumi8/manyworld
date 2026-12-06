@@ -5,6 +5,7 @@ from causal import CausalLinkService
 from communications.policy import CommunicationPolicy, MessageField, Principal
 from engine.store import load_json
 from .decisions import observer_event_payload
+from .education import PRIVATE_ACTION_TYPES, private_action_receipt
 
 
 def _message_for_memory(store, memory_id: int) -> int | None:
@@ -55,10 +56,13 @@ def _semantic_row(
             "SELECT tick,actor_id,action_type,validation_status,result_json "
             "FROM action_proposals WHERE id=?", (object_id,))
         if row:
+            result = load_json(row["result_json"], None)
+            if row["action_type"] in PRIVATE_ACTION_TYPES:
+                _, result = private_action_receipt(row["action_type"], result)
             base.update({
                 "tick": int(row["tick"]), "label": row["action_type"],
                 "actor_id": int(row["actor_id"]), "status": row["validation_status"],
-                "result": load_json(row["result_json"], None),
+                "result": result,
             })
     elif kind == "ledger_transaction":
         row = store.query_one(

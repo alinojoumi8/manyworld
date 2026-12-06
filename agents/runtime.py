@@ -1254,11 +1254,11 @@ class AgentRuntime:
         """Return only a currently authorized, live recovery employment action."""
         action_type = str(action.get("type") or "")
         if action_type not in {
-                "post_job", "make_job_offer", "counter_job_offer",
+                "post_job", "post_qualified_job", "make_job_offer", "counter_job_offer",
                 "accept_job_offer", "hire"}:
             return None
         try:
-            if action_type == "post_job":
+            if action_type in {"post_job", "post_qualified_job"}:
                 firm_id = int(action.get("firm_id", 0))
                 if firm_id <= 0:
                     firm_id = int(self.executor._owned_firm(actor_id) or 0)
@@ -1449,7 +1449,7 @@ class AgentRuntime:
                     return "recovery policy rejects a wage below the configured floor"
                 if state.assessment.allowed_new_hires < 1:
                     return f"recovery policy rejects action: {state.assessment.reason}"
-                if action_type == "post_job" and state.open_vacancies > 0:
+                if action_type in {"post_job", "post_qualified_job"} and state.open_vacancies > 0:
                     return "recovery policy rejects duplicate live vacancy"
                 if (action_type in {"hire", "accept_job_offer"}
                         and self._recovery_completed_hires.get(firm_id, 0)

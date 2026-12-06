@@ -684,8 +684,6 @@ class ContextBuilder:
             "portfolio_day": portfolio_day,
             "career_day": career_day,
         }
-        if self.engine_semantics_version == 22:
-            context["jobs"] = [job for job in context["jobs"] if self.e.education.job_eligible(agent_id, job["job_id"])]
         policy = self.config.get("llm", {}).get("decision_policy") or {}
         if policy.get("version") in {POLICY_VERSION_V3, POLICY_VERSION_V4}:
             # Own active applications only, bounded to the already visible jobs.
@@ -1150,7 +1148,10 @@ class ContextBuilder:
     def _open_jobs(self, currency_code: str | None = None, *,
                    applicant_agent_id: int | None = None) -> list[dict]:
         ws = self._ws()
-        if ws is not None:
+        # Qualification is person-specific and must precede the twenty-job
+        # visibility cap. The legacy shared WorldState menu remains untouched.
+        education_filter = self.engine_semantics_version == 22 and applicant_agent_id is not None
+        if ws is not None and not education_filter:
             return ws.open_jobs_for(currency_code, applicant_agent_id=applicant_agent_id)
         currency_clause = " AND f.currency_code=?" if currency_code is not None else ""
         own_firm_clause = (
@@ -1159,8 +1160,16 @@ class ContextBuilder:
         params = tuple(
             value for value in (currency_code, applicant_agent_id)
             if value is not None)
+        qualification_clause = ""
+        if education_filter:
+            qualification_clause = (
+                " AND NOT EXISTS (SELECT 1 FROM job_education_requirements q WHERE q.job_id=j.id "
+                "AND (COALESCE((SELECT level FROM agent_skills k WHERE k.agent_id=? AND k.skill_key=q.skill_key),0)<q.min_level "
+                "OR (q.curriculum_id IS NOT NULL AND NOT EXISTS "
+                "(SELECT 1 FROM education_credentials c WHERE c.student_id=? AND c.curriculum_id=q.curriculum_id))))")
+            params += (applicant_agent_id, applicant_agent_id)
         order_clause = (
-            " ORDER BY j.wage_cents DESC,j.id LIMIT 20" if currency_code is not None
+            " ORDER BY j.wage_cents DESC,j.id LIMIT 20" if currency_code is not None or education_filter
             else " ORDER BY j.wage_cents DESC LIMIT 20")
         out = []
         for j in self.store.query(
@@ -1170,7 +1179,7 @@ class ContextBuilder:
                 " AND ap.state IN ('pending','negotiating')) "
                 "AS application_count FROM jobs j "
                 "JOIN firms f ON f.id=j.firm_id "
-                f"WHERE j.status='open'{currency_clause}{own_firm_clause} "
+                f"WHERE j.status='open'{currency_clause}{own_firm_clause}{qualification_clause} "
                 f"{order_clause}", params):
             item = {"job_id": int(j["id"]), "firm_id": int(j["firm_id"]),
                     "title": j["title"], "wage": int(j["wage_cents"]),

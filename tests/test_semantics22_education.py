@@ -233,6 +233,8 @@ def test_recorded_world_rehearsal_resume_and_exact_replay(tmp_path):
                 world.store.update("agents", actor, population_tier="core", pinned_core=1,
                     cadence_json='{"act":1,"portfolio":9999,"career":9999,"news":9999}')
         for purpose, original in list(world.gateway.scripted.policies.items()):
+            if not replay and purpose not in {"decision", "founder"}:
+                continue
             def scenario(context, original=original):
                 assert not replay, "Replay must not call the scripted provider"
                 actor = context.get("agent", {}).get("id")
@@ -295,6 +297,20 @@ def test_recorded_world_rehearsal_resume_and_exact_replay(tmp_path):
         completed = public_adult_education(source.store, student, 4)[0]
         assert completed["status"] == "completed" and completed["awarded_tick"] == 4
         assert completed["place_id"] == place_id
+        from fastapi.testclient import TestClient
+        from server.app import create_app
+        client = TestClient(create_app(source))
+        outputs = client.get(f"/api/agents/{student}/outputs?kind=action").json()["items"]
+        admission = next(row for row in outputs if row["action_type"] == "enroll_education")
+        assert admission["payload"] == {"type":"enroll_education","visibility":"private_education"}
+        assert admission["result"] == {"ok":True,"visibility":"private_education"}
+        event_id = source.store.scalar("SELECT id FROM events WHERE kind='education_application' ORDER BY id LIMIT 1")
+        response = client.get(f"/api/v2/causal/{event_id}")
+        assert response.status_code == 200
+        public = response.json()["source_event"]
+        assert public["payload"] == {"visibility":"aggregate_only"}
+        assert "payload_json" not in public
+        client.close()
     finally:
         source.close()
     before = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -346,6 +362,16 @@ def test_declared_genesis_minor_reaches_majority_on_recorded_birthday(school_wor
     _day(e, birthday+1)
     assert store.scalar("SELECT delivered_minutes FROM education_enrollments WHERE id=?", (admitted["enrollment_id"],)) == 120
     assert store.scalar("SELECT student_id FROM education_credentials WHERE enrollment_id=?", (admitted["enrollment_id"],)) == minor
+    # Subsequent adult practice must not back-compute childhood attendance XP.
+    e.cognition.award_xp(birthday+1, minor, "labor", 100, "adult_practice")
+    from server.projections.living_agents import build_agent_journey
+    journey = build_agent_journey(store, agent_id=minor, as_of_tick=birthday+1)
+    assert not any(skill["skill_key"] == "labor" for skill in journey["skills"])
+    assert journey["education"] == []
+    assert store.scalar("SELECT COUNT(*) FROM events WHERE kind='skill_level_changed' AND subject_id=?", (minor,)) == 0
+    from server.projections.events import build_events
+    public = build_events(store, as_of_tick=birthday+1, kinds=("education_application","education_attendance","education_credential_awarded"))
+    assert public["items"] and all(item["subject_id"] is None and item["payload"] == {"visibility":"aggregate_only"} for item in public["items"])
 
 
 def test_departure_and_calendar_close_refund_without_reinstatement(school_world):
@@ -369,3 +395,118 @@ def test_departure_and_calendar_close_refund_without_reinstatement(school_world)
     assert e.ledger.balance(second_account) == 1000
     e.education.reconcile(11, end_of_day=True)
     e.education.check_invariants()
+
+
+def test_cognition_prerequisite_and_credentials_cannot_be_bought_twice(school_world, monkeypatch):
+    from engine.education import Education, EducationError
+    e, _, _, students, _, program = school_world
+    first, account = students[0]
+    executor = ActionExecutor(e)
+    with monkeypatch.context() as patch:
+        patch.setattr(e.cognition, "enabled", False)
+        with pytest.raises(EducationError, match="cognition"):
+            Education(e, {"schools": [{}]})
+        assert "cognition" in _apply(executor, first, program, "disabled")["reason"]
+        assert e.ledger.balance(account) == 1000
+    assert _plan(executor, first, "study")["ok"]
+    assert _apply(executor, first, program, "first")["ok"]
+    _day(e, 1)
+    _day(e, 2)
+    initial = e.ledger.balance(account)
+    assert _apply(executor, first, program, "already-qualified", tick=2)["reason"] == "credential_already_awarded"
+    assert e.ledger.balance(account) == initial
+
+
+def test_standalone_labor_and_visibility_limit_use_requirements(school_world, monkeypatch):
+    from agents.memory import Memory
+    from agents.prompts import ContextBuilder
+    from engine.labor import Labor
+    from types import SimpleNamespace
+    e, owner, _, students, school, program = school_world
+    first, _ = students[0]
+    curriculum = e.store.scalar("SELECT curriculum_id FROM education_programs WHERE id=?", (program,))
+    action = {"type": "post_qualified_job", "firm_id": school, "title": "Credential job",
+              "wage": 500_000, "skill_key": "labor", "min_level": 1, "curriculum_id": curriculum}
+    executor = ActionExecutor(e)
+    ids = [executor.execute_action(0, owner, action)["job_id"] for _ in range(20)]
+    ordinary = e.labor.post_job(0, school, "Ordinary job", 10_000)
+    labor = Labor(e.store, engine_semantics_version=22)
+    assert labor.apply_job(0, first, ids[0]) is None
+    assert labor.apply_job(0, first, ordinary) is not None
+    builder = ContextBuilder(e, Memory(e.store), {"engine_semantics_version":22})
+    assert ordinary in {row["job_id"] for row in builder._open_jobs(applicant_agent_id=first)}
+    # Even a hydrated shared WorldState cannot pre-truncate applicant-specific options.
+    fake = SimpleNamespace(valid=True, open_jobs_for=lambda *a, **k: pytest.fail("shared capped jobs used"))
+    monkeypatch.setattr(e, "world_state", fake, raising=False)
+    assert ordinary in {row["job_id"] for row in builder._open_jobs(applicant_agent_id=first)}
+
+
+def test_escrow_batch_guard_and_legacy_death_waterfall(school_world, monkeypatch):
+    from engine.ledger import LedgerError, Leg
+    e, _, _, students, _, program = school_world
+    payer, account = students[0]
+    child = e.households.birth(1, payer)
+    e.store.update("agents", child, age=10)
+    admitted = _apply(ActionExecutor(e), payer, program, "payer", student=child, tick=1)
+    assert admitted["ok"]
+    escrow = e.store.scalar("SELECT escrow_account_id FROM education_enrollments WHERE id=?", (admitted["enrollment_id"],))
+    # Exercise the batch fast path without the estate receipt hook.
+    monkeypatch.setattr(e.ledger, "cash_receipt_hook", None)
+    monkeypatch.setattr(e.lifecycle.estate_cases, "enabled", False)
+    first = e.store.scalar("SELECT COUNT(*) FROM transactions")
+    with pytest.raises(LedgerError, match="escrow"):
+        e.ledger.post_batch(2, [("transfer", [Leg(account, -1), Leg(escrow, 1)], "")])
+    with pytest.raises(LedgerError, match="escrow"):
+        e.ledger.post_pair_transfers_batch(2, "transfer", [(account, escrow, 1)])
+    assert e.store.scalar("SELECT COUNT(*) FROM transactions") == first
+    assert e.ledger.balance(escrow) == 200
+    e.lifecycle.settle_death(2, payer)
+    assert e.ledger.balance(account) == 0
+    assert e.ledger.balance(escrow) == 0
+    row = e.store.query_one("SELECT * FROM education_enrollments WHERE id=?", (admitted["enrollment_id"],))
+    assert row["end_reason"] == "payer_died_without_estate" and row["refunded_cents"] == 200
+    assert e.ledger.reconcile()[0]
+    e.education.check_invariants()
+
+
+def test_qualified_job_obeys_runtime_recovery_checks(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agents.runtime import RecoveryHiringState
+    from .test_workforce_recovery_bugs import _world
+    world = _world(tmp_path, "qualified-recovery.db", engine_semantics_version=22)
+    try:
+        firm = world.store.query_one("SELECT * FROM firms ORDER BY id LIMIT 1")
+        actor = firm["founder_agent_id"]
+        monkeypatch.setattr(world.runtime, "_recovery_hiring_state", lambda *args:
+            RecoveryHiringState(1000, SimpleNamespace(allowed_new_hires=1, reason="ok"), 1, 1, None))
+        action = {"type":"post_qualified_job", "firm_id":firm["id"], "title":"Qualified worker",
+                  "wage":0, "skill_key":"labor", "min_level":1}
+        rejected = world.runtime.executor.execute_action(1, actor, action)
+        assert not rejected["ok"] and "floor" in rejected["reason"]
+        rejected = world.runtime.executor.execute_action(1, actor, dict(action,wage=1000))
+        assert not rejected["ok"] and "duplicate" in rejected["reason"]
+        assert world.store.scalar("SELECT COUNT(*) FROM job_education_requirements") == 0
+    finally:
+        world.close()
+
+
+def test_education_reconciliation_error_halts_and_rolls_back_phase(tmp_path, monkeypatch):
+    import asyncio
+    from engine.education import EducationError
+    from engine.ledger import ReconciliationError
+    from run_config import load_config
+    from .test_semantics17_household_decisions import _world
+    config = load_config("runs/education-rehearsal.yaml")
+    config.update(checkpoint_dir=str(tmp_path/"checkpoints"),checkpoint_every=0)
+    world = _world(tmp_path/"halt.db", config)
+    try:
+        def fail(tick):
+            raise EducationError("declared corrupt education escrow")
+        monkeypatch.setattr(world.economy.education, "settle_day", fail)
+        with pytest.raises(ReconciliationError,match="education escrow"):
+            asyncio.run(world.step())
+        assert world.store.tick == 0 and world.store.get_meta()["status"] == "halted"
+        assert world.store.scalar("SELECT COUNT(*) FROM education_sessions") == 0
+        assert world.store.scalar("SELECT COUNT(*) FROM events WHERE kind='reconciliation_failure'") == 1
+    finally:
+        world.close()

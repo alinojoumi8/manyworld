@@ -332,6 +332,9 @@ def assemble_domain_system_prompt(
         system += ("\nSemantics 22 education: copy supplied eligible_actions for enrollment, withdrawal, school closure or study plans. "
                    "Tuition is prepaid from the acting payer; only supported attendance earns XP and fees. "
                    "Adults must plan study time. Credentials affect eligibility, not guaranteed hiring.")
+    if semantics_version == 22 and context.get("my_firm"):
+        system += ("\nAn authorized employer may post_qualified_job{firm_id,title,wage,skill_key,min_level,curriculum_id?}. "
+                   "Choose a known skill and level 0–5; a credential must be a known curriculum ID.")
     if (context.get("estate_unlisted_market") or {}).get("policy"):
         system += (
             "\nPrivate estate share actions: place_estate_unlisted_bid{lot_id,qty,buyer_account_id,"

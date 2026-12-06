@@ -172,10 +172,10 @@ def wire_civic_and_estate_services(economy: Any, config: dict) -> None:
 def bind_cross_subsystem_hooks(economy: Any) -> None:
     """Attach deterministic cross-subsystem collaborators and ledger hooks."""
     economy.firms.daily_time = economy.daily_time
-    economy.labor.education = economy.education
     economy.firms.earned_wages = economy.earned_wages
     economy.firms.urban = economy.urban
 
+    economy.lifecycle.education = economy.education
     economy.lifecycle.earned_wages = economy.earned_wages
     economy.lifecycle.business_control = economy.business_control
     economy.lifecycle.urban = economy.urban

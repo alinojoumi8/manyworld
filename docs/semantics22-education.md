@@ -9,7 +9,7 @@ eleven permanent education journals; hash/export v12 is required for Semantics 2
 
 ## School and admission
 
-A school requires a real active firm with its own settlement account and a
+A school requires enabled cognition, a real active firm with its own settlement account and a
 recorded local workplace. It has one frozen curriculum and one whole class per
 day. Seat limits, calendar, learner-to-teacher ratio, minimum teacher skill,
 required minutes and rational XP/minute are declared parameters. A school firm
@@ -55,7 +55,9 @@ or unavailable student records a missed attempt without charging fees. A
 credential is awarded once only after the required delivered minutes.
 Withdrawal, migration out of the region, death, school closure or calendar
 expiry refunds unearned tuition to the original payer (using existing estate
-receipt routing when needed). Adulthood retains identity and progress but ends
+receipt routing when needed). If the estates pack is disabled, a payer's
+death cancels their outstanding enrollment and refunds fees before the ordinary
+inheritance waterfall. Adulthood retains identity and progress but ends
 guardian authority over new commitments. Return does not silently reenroll.
 Education does not award jobs or a wage premium: employers still decide and
 competing qualified applicants may be unsuccessful. The earlier career-review
@@ -70,12 +72,15 @@ python -m research.education_access --output reports/out/education-access-NEW
 ```
 
 The command refuses existing output directories. Both arms use seed 1, the same
-three named applicants, four days, identical scripted applications/time plans,
-and zero paid provider cost. Only funded seat capacity varies (one vs two).
+three named applicants, four days, identical scripted rules, one genuine
+credential-qualified vacancy and zero paid provider cost. Rejected applicants
+restore their ordinary work plan; all applicants attempt the same job. Only
+funded seat capacity varies (one vs two).
 The comparison retains refusals, baseline cash/age/employment, work minutes,
 attendance, fees/refunds, skill XP, credentials, vacancies, wage accruals and
 payments, realized goods sales and equity trades. Empty trades are not prices.
-Each arm has a database and independently read-back v12 Parquet bundle. This is
+Each arm has a source database, independently read-back v12 Parquet bundle and
+exact replay database using the same declared seed fixture and recorded decisions. This is
 a controlled mechanics test, not an empirical or causal population estimate.
 No long-horizon, hosted, live-provider or paid acceptance is implied.
 
@@ -85,7 +90,8 @@ minutes, tuition receipts, refunds/escrow and credentials at that completed
 tick. See adult-origin enrollment evidence on People → Journey; the school link
 retains the run/tick. Child-origin enrollment is private to the participant's
 own/current ward context; the public school view exposes no student or payer
-identities. Exports retain simulated IDs for authorized research reconciliation.
+identities. Public cumulative skill histories with childhood attendance are
+withheld so subsequent adult practice cannot reveal that private contribution. Exports retain simulated IDs for authorized research reconciliation.
 
 Focused tests:
 `python -m pytest -q tests/test_education_contract.py tests/test_semantics22_education.py`.

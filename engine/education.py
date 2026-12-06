@@ -29,6 +29,17 @@ def _key(value, name):
     return value
 
 
+def education_job_eligible(store, agent_id, job_id):
+    terms = store.query_one("SELECT * FROM job_education_requirements WHERE job_id=?", (job_id,))
+    if not terms:
+        return True
+    level = store.scalar("SELECT level FROM agent_skills WHERE agent_id=? AND skill_key=?",
+                         (agent_id, terms["skill_key"]), default=0)
+    return level >= terms["min_level"] and (terms["curriculum_id"] is None or store.query_one(
+        "SELECT 1 FROM education_credentials WHERE student_id=? AND curriculum_id=?",
+        (agent_id, terms["curriculum_id"])) is not None)
+
+
 class Education:
     def __init__(self, economy, config=None):
         self.e = economy
@@ -46,6 +57,8 @@ class Education:
         self.schools = config.get("schools", [])
         if not isinstance(self.schools, list) or len(self.schools) > 1000:
             raise EducationError("schools must be a bounded list")
+        if self.schools and not self.e.cognition.enabled:
+            raise EducationError("institutional education requires enabled cognition")
 
     def initialize(self):
         """Admit declared institutions during genesis, not through fabricated firms."""
@@ -56,6 +69,8 @@ class Education:
     def register_school(self, tick, spec):
         if not self.enabled:
             raise EducationError("school registration requires Semantics 22")
+        if not self.e.cognition.enabled:
+            raise EducationError("institutional education requires enabled cognition")
         required = {"school_key", "firm_id", "curriculum_key", "skill_key", "session_minutes",
                     "required_minutes", "xp_numerator", "xp_denominator", "min_teacher_level",
                     "learners_per_teacher", "seats", "fee_per_session_cents", "first_tick", "last_tick"}
@@ -158,6 +173,8 @@ class Education:
     def apply(self, tick, actor_id, student_id, program_id, request_key):
         if not self.enabled:
             return {"ok": False, "reason": "education requires Semantics 22"}
+        if not self.e.cognition.enabled:
+            return {"ok": False, "reason": "institutional education requires enabled cognition"}
         actor, student, program = self._person(actor_id), self._person(student_id), self._program(program_id)
         if not actor or not student or not program:
             return {"ok": False, "reason": "unknown education participant or program"}
@@ -244,6 +261,16 @@ class Education:
             self.store.update("education_schools", school_id, closed_tick=tick)
             self.reconcile(tick)
         return {"ok": True, "school_id": school_id}
+
+    def before_death(self, tick, payer_id):
+        """Without an estate receipt hook, return unused fees before inheritance."""
+        if not self.enabled:
+            return
+        with self.store.savepoint("education_payer_death"):
+            for row in self.store.query(
+                    "SELECT e.* FROM education_enrollments e JOIN accounts a ON a.id=e.payer_account_id "
+                    "WHERE e.status='active' AND a.owner_type='agent' AND a.owner_id=? ORDER BY e.id", (payer_id,)):
+                self._end(tick, row, "student_died" if row["student_id"] == payer_id else "payer_died_without_estate")
 
     def reconcile(self, tick, *, end_of_day=False):
         if not self.enabled:
@@ -467,15 +494,7 @@ class Education:
                 "eligible_actions": actions, "policy": "prepaid_whole_sessions_v1"} if programs or enrollments or credentials else None
 
     def job_eligible(self, agent_id, job_id):
-        if not self.enabled:
-            return True
-        terms = self.store.query_one("SELECT * FROM job_education_requirements WHERE job_id=?", (job_id,))
-        if not terms:
-            return True
-        level = self.store.scalar("SELECT level FROM agent_skills WHERE agent_id=? AND skill_key=?",
-                                  (agent_id, terms["skill_key"]), default=0)
-        return level >= terms["min_level"] and (terms["curriculum_id"] is None or self.store.query_one(
-            "SELECT 1 FROM education_credentials WHERE student_id=? AND curriculum_id=?", (agent_id, terms["curriculum_id"])) is not None)
+        return not self.enabled or education_job_eligible(self.store, agent_id, job_id)
 
     def post_qualified_job(self, tick, action):
         if not self.enabled:

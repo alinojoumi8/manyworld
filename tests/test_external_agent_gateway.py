@@ -1445,3 +1445,43 @@ def test_mcp_probe_headers_cannot_transfer_identity_or_grant_tools(world10: Worl
         "jsonrpc": "2.0", "id": 3, "method": "ping"}).json()["result"] == {}
     malformed = call("tools/call", {"name": "ae_turn_wait", "arguments": {"wait_seconds": "invalid"}})
     assert malformed["error"]["code"] == -32602
+
+
+def test_semantics22_external_queue_and_negative_control_input_order(tmp_path):
+    source_dir = tmp_path / "source-22"
+    source_dir.mkdir()
+    source = _world(source_dir, engine_semantics_version=22)
+    replay = None
+    try:
+        a, b = _connection(source, owner="a"), _connection(source, owner="b")
+        service = source.runtime.external
+        auth_a = service.authenticate(a["credential"]["token"], rate_limit=False)
+        auth_b = service.authenticate(b["credential"]["token"], rate_limit=False)
+        target = tmp_path / "replay-control.db"
+        with sqlite3.connect(target) as conn:
+            source.store.conn.backup(conn)
+        turn_a, turn_b = service.turn(auth_a), service.turn(auth_b)
+        queued = service.submit_action(auth_a, {"target_tick":turn_a["target_tick"], "action":{"type":"do_nothing"},
+            "observed_projection_hash":turn_a["projection_hash"], "idempotency_key":"ordered-success"})
+        stale = service.submit_action(auth_b, {"target_tick":turn_b["target_tick"], "action":{"type":"do_nothing"},
+            "observed_projection_hash":"0"*64, "idempotency_key":"ordered-stale"})
+        assert queued["status"] == "queued" and stale["status"] == "stale"
+        _, decisions = service.decisions_for_tick(turn_a["target_tick"])
+        source.runtime.execute_decisions(turn_a["target_tick"], decisions)
+        source.store.commit()
+        config = deepcopy(source.config)
+        config["replay_source_path"] = source.store.path
+        replay = World(Store(str(target), create=False), config, replay=True)
+        replay.runtime.external._replay_decisions(turn_a["target_tick"], before_night=True)
+        sql = "SELECT id,kind,payload_json FROM events WHERE phase='CONTROL' AND kind IN ('external_action_queued','external_action_stale') ORDER BY id"
+        assert [tuple(row) for row in replay.store.query(sql)] == [tuple(row) for row in source.store.query(sql)]
+        assert [row["kind"] for row in replay.store.query(sql)] == ["external_action_queued","external_action_stale"]
+        _, recorded = replay.runtime.external.decisions_for_tick(turn_a["target_tick"])
+        replay.runtime.execute_decisions(turn_a["target_tick"], recorded)
+        replay.store.commit()
+        proof = verify_replay(source.store.path, replay.store.path)
+        assert proof["exact"], proof["differences"]
+    finally:
+        if replay:
+            replay.close()
+        source.close()

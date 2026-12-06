@@ -1481,12 +1481,14 @@ class ExternalAgentService:
                                 "agent": dict(agent) if agent else None,
                                 "accounts": accounts})
 
-    def _restore_replay_negative_inputs(self, source) -> None:
+    def _restore_replay_negative_inputs(self, source, *, before_event_id=None) -> None:
         """Restore rejected boundary inputs as audit evidence, never decisions."""
+        boundary = " AND id<?" if before_event_id is not None else ""
+        params = (self.store.tick, before_event_id) if before_event_id is not None else (self.store.tick,)
         events = source.execute(
             "SELECT * FROM events WHERE tick=? AND phase='CONTROL' "
-            "AND kind IN ('external_action_rejected','external_action_stale') ORDER BY id",
-            (self.store.tick,)).fetchall()
+            "AND kind IN ('external_action_rejected','external_action_stale')" + boundary + " ORDER BY id",
+            params).fetchall()
         with self.store.savepoint('external_negative_inputs'):
             for event in events:
                 data = load_json(event['payload_json'], {})
@@ -1628,10 +1630,22 @@ class ExternalAgentService:
                      str(turn_row["envelope_json"]), int(turn_row["event_cursor"]),
                      str(turn_row["deadline_at"]), str(turn_row["status"]),
                      str(turn_row["created_at"]), _iso()))
-            if before_night and self.economy.engine_semantics_version != 21:
+            ordered_control = before_night and self.economy.engine_semantics_version == 22
+            queued_events = {}
+            if ordered_control:
+                queued_events = {event["submission_id"]: event["id"] for event in conn.execute(
+                    "SELECT id,json_extract(payload_json,'$.submission_id') submission_id FROM events "
+                    "WHERE tick=? AND phase='CONTROL' AND kind='external_action_queued' ORDER BY id",
+                    (self.store.tick,))}
+                if any(row["id"] not in queued_events for row in rows):
+                    raise RuntimeError("recorded external submission has no queued CONTROL event")
+                rows = sorted(rows, key=lambda row: queued_events[row["id"]])
+            elif before_night and self.economy.engine_semantics_version != 21:
                 self._restore_replay_negative_inputs(conn)
             out = []
             for row in rows:
+                if ordered_control:
+                    self._restore_replay_negative_inputs(conn, before_event_id=queued_events[row["id"]])
                 actor = self.store.query_one("SELECT alive FROM agents WHERE id=?", (int(row["actor_id"]),))
                 if actor is None:
                     continue
@@ -1689,6 +1703,8 @@ class ExternalAgentService:
                             "llm_call_id": None, "external_submission_id": str(row["id"]),
                             "external_connection_id": str(row["connection_id"]),
                             "replay_source_submission_id": str(row["id"])})
+            if ordered_control:
+                self._restore_replay_negative_inputs(conn)
             if self._attendance_enabled():
                 if attendance_table is not None:
                     for attendance in missed_rows:

@@ -12,6 +12,8 @@ test('school inspector follows the selected historical tick and keeps funding ag
   await expect(school).toContainText('2 accepted · 1 refused');
   await expect(school).toContainText('400 prepaid · 200 earned · 0 refunded · 200 in escrow');
   await expect(school).toContainText('No pupil or payer identities');
+  expect(await school.locator('dd').evaluateAll(rows=>rows.every(row=>
+    getComputedStyle(row).whiteSpace!=='nowrap' && row.scrollWidth<=row.clientWidth))).toBeTruthy();
   await page.setViewportSize({width:390,height:844});
   await expect(school).toBeVisible();
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBeTruthy();

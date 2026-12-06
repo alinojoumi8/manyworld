@@ -21,6 +21,8 @@ each audience can find the authoritative level of detail.
   reviewed inference allowances, model draws, pause/resume and price evidence.
 - [Persistent people and household needs](semantics15-households.md) — version-15
   births, age, membership, care gaps, child demand, census and replay boundaries.
+- [Funded education and labor eligibility](semantics22-education.md) — Semantics 22
+  school admission, time and tuition reconciliation, credentials, linked inspection and replay.
 - [Daily random keys](semantics16-randomness.md) — version-16 mechanism/day/origin
   streams, explicit research declarations and goods/equity pilot limits.
 - [Configuration and providers](configuration.md) — profiles, inheritance,
