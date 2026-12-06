@@ -33,7 +33,7 @@ def test_registered_semantics_and_v13_export(tmp_path):
         store.close()
 
 
-def test_schema31_upgrade_and_v12_canonical_hashes_are_preserved(tmp_path,monkeypatch):
+def test_schema31_upgrade_preserves_source_and_prior_v12_table_content(tmp_path,monkeypatch):
     path=tmp_path/"historical.db"
     with monkeypatch.context() as historical:
         historical.setattr("engine.schema.SCHEMA_VERSION",31)

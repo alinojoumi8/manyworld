@@ -1531,3 +1531,50 @@ def test_semantics22_later_wake_restores_submission_at_original_control_tick(tmp
     finally:
         if replay: replay.close()
         source.close()
+
+
+def test_semantics23_cancelled_wake_and_replacement_replay_in_control_order(tmp_path):
+    from run import open_run, replay_headless
+
+    source_root = tmp_path / 'source'
+    source_root.mkdir()
+    world = _world(source_root, engine_semantics_version=23,
+                   local_turn_renewal_contract='paused-next-turn-v2')
+    source = Path(world.store.path)
+    try:
+        service = world.runtime.external
+        created = service.create_connection(tenant_id='test', owner_id='owner',
+                                            display_name='Citizen', tier='actor')
+        asyncio.run(world.step())
+        auth = service.authenticate(created['credential']['token'], rate_limit=False)
+        turn = service.turn(auth)
+
+        def submit(turn, key):
+            return service.submit_action(auth, {'target_tick': turn['target_tick'],
+                'action': {'type': 'do_nothing'}, 'observed_projection_hash': turn['projection_hash'],
+                'idempotency_key': key})
+
+        first = submit(turn, 'cancelled')
+        assert first['status'] == 'queued'
+        for status in ('suspended', 'active'):
+            service.update_connection(auth['id'], owner_id='owner', tenant_id='test', status=status)
+        assert service.receipt(auth, first['submission_id'])['status'] == 'rejected'
+        renewed = service.renew_local_turn(auth, target_tick=turn['target_tick'])
+        second = submit(renewed, 'replacement')
+        assert second['status'] == 'queued'
+        asyncio.run(world.step())
+        assert service.receipt(auth, second['submission_id'])['status'] == 'executed'
+    finally:
+        world.close()
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    store, replay, _ = open_run({}, None, 'world', replay_source_dir=source_root,
+                                 data_dir=tmp_path / 'replay')
+    try:
+        asyncio.run(replay_headless(replay, 2))
+        proof = verify_replay(source, store.path)
+        assert proof['exact'], proof['differences']
+        assert store.scalar("SELECT COUNT(*) FROM external_action_submissions WHERE status='rejected'") == 1
+        assert store.scalar("SELECT COUNT(*) FROM external_action_submissions WHERE status='executed'") == 1
+    finally:
+        replay.close()
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == digest

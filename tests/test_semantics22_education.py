@@ -182,6 +182,7 @@ def test_learner_absence_atomic_settlement_and_retry(school_world, monkeypatch):
     e.education.check_invariants()
 
 
+@pytest.mark.parametrize("school_world", [{}, {"semantics":23}], indirect=True)
 def test_child_authority_adulthood_and_payer_death(school_world):
     e, owner, _, students, _, program = school_world
     guardian, account = students[0]
@@ -343,8 +344,9 @@ def test_recorded_world_rehearsal_resume_and_exact_replay(tmp_path):
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
 
 
-@pytest.mark.parametrize("school_world",[{},{"xp_numerator":1,"xp_denominator":120}],indirect=True,
-                         ids=["whole-xp","fractional-carry"])
+@pytest.mark.parametrize("school_world", [{}, {"xp_numerator":1,"xp_denominator":120},
+                         {"semantics":23,"xp_numerator":1,"xp_denominator":120}], indirect=True,
+                         ids=["whole-xp","fractional-carry","semantics23-fractional"])
 def test_declared_genesis_minor_reaches_majority_on_recorded_birthday(school_world):
     e, _, _, students, _, program = school_world
     parent, _ = students[0]
@@ -532,6 +534,7 @@ def test_education_reconciliation_error_halts_and_rolls_back_phase(tmp_path, mon
         world.close()
 
 
+@pytest.mark.parametrize("school_world", [{}, {"semantics":23}], indirect=True)
 def test_deceased_student_refund_settles_before_estate_and_empty_closure_is_logged(school_world):
     e, owner, _, students, _, program = school_world
     student, _ = students[0]
@@ -613,6 +616,12 @@ def test_school_and_credential_contract_is_cumulative_in_semantics23(school_worl
     actor=students[0][0]
     execute=ActionExecutor(e)
     assert e.education.enabled and e.production_network.enabled
+    from engine.production_network import ProductionError
+    e.production_network.specs = [{"firm_id":firm,"resource_units":100}]
+    with pytest.raises(ProductionError,match="school labor cannot also produce goods"):
+        e.production_network.initialize()
+    assert e.store.scalar("SELECT COUNT(*) FROM production_sites")==0
+    e.production_network.specs = []
     assert _plan(execute,actor,"study")["ok"]
     admitted=_apply(execute,actor,program,"school")
     assert admitted["ok"]

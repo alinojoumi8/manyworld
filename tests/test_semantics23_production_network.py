@@ -6,6 +6,7 @@ import pytest
 
 from engine.actions import ActionExecutor
 from engine.core import Economy
+from engine.education import EducationError
 from engine.production_network import ProductionError
 from tests.conftest import make_agent, make_bank
 
@@ -75,6 +76,11 @@ def test_real_supplier_receipts_recipe_capacity_and_wear(network):
     assert not _buy(e,buyer,1,5,20,"ore-1",1)["ok"]
     cap = _install(e,buyer,"install-1",1)
     assert cap["ok"]
+    # Purchasing/installing after the day-one zero-output settlement cannot
+    # reuse the labor that already received its batch receipt.
+    e.firms.produce(1)
+    assert s.scalar("SELECT produced_units FROM production_batches WHERE firm_id=3 AND tick=1")==0
+    assert s.scalar("SELECT COUNT(*) FROM firm_labor_days WHERE firm_id=3 AND tick=1")==1
     assert _install(e,buyer,"install-1",1)["idempotent_retry"]
     assert not _install(e,buyer,"second-install",1)["ok"]
     assert [e.ledger.balance(s.scalar("SELECT account_id FROM firms WHERE id=?", (i,))) for i in (1,2,3)] == [
@@ -111,6 +117,9 @@ def test_real_supplier_receipts_recipe_capacity_and_wear(network):
     assert e.production_network.site_at(3,5)["capital"]["remaining_lifetime_units"]==4
     assert e.production_network.site_at(1,5)["resource_remaining_units"]==0
     e.production_network.check_invariants()
+    # The full-history material audit agrees with each independent daily scan.
+    for day in range(1,6):
+        e.production_network.check_invariants(tick=day)
     # Reconciliation must fail on a stock not supported by recorded receipts.
     with pytest.raises(ProductionError, match="finished inventory"):
         with s.savepoint("corrupt_test"):
@@ -147,6 +156,9 @@ def test_legacy_explicit_opt_out(store):
     e=Economy(store,{"engine_semantics_version":22},random.Random(1),random.Random(2))
     assert not e.production_network.enabled
     assert not e.production_network.purchase(1,1,{})["ok"]
+    e.production_network.initialize()
+    e.production_network.validate_existing()
+    e.production_network.check_invariants()
     assert store.scalar("SELECT COUNT(*) FROM production_sites")==0
 
 
@@ -169,7 +181,7 @@ def test_cash_refusal_and_untyped_trade_block(network):
     e.production_network.check_invariants()
 
 def test_historical_context_and_real_participant_catalog(tmp_path):
-    from agents.participant import ParticipantService
+    from agents.participant import ParticipantError, ParticipantService
     from research.production_network_experiment import _open
     from run_config import load_config
     config=load_config("runs/production-network-rehearsal.yaml")
@@ -183,11 +195,103 @@ def test_historical_context_and_real_participant_catalog(tmp_path):
         assert [site["firm_id"] for site in ctx["production_network"]["sites"]]==[3]
         system,prompt=world.runtime.ctx.render_prompt(ctx)
         assert "Semantics 23 physical production" in system and "PRODUCTION NETWORK" in prompt
-        catalog=ParticipantService(s,world.runtime.ctx,config).action_catalog(operator)
-        assert "purchase_production_input" in {item["type"] for item in catalog}
+        participant=ParticipantService(s,world.runtime.ctx,config)
+        catalog=participant.action_catalog(operator)
+        offer=next(item for item in catalog if item["type"]=="purchase_production_input")
+        action=offer["action"]
+        assert participant.normalize_action(operator,action)["supplier_firm_id"]==action["supplier_firm_id"]
+        with pytest.raises(ParticipantError,match="stale"):
+            participant.normalize_action(operator,{**action,"supplier_firm_id":999})
+        supplier=action["supplier_firm_id"]
+        owner=world.economy.business_control.operator_at(supplier)
+        assert ActionExecutor(world.economy).execute_action(0,owner,{
+            "type":"set_price","firm_id":supplier,"price":action["unit_price_cents"]+1})["ok"]
+        with pytest.raises(ParticipantError,match="not available"):
+            participant.normalize_action(operator,action)
+        latest=participant.action_catalog(operator)
+        assert offer["variant"] not in {item.get("variant") for item in latest}
         outsider=s.scalar("SELECT id FROM agents WHERE id NOT IN (SELECT founder_agent_id FROM firms) AND kind='citizen' AND age>=18 LIMIT 1")
         assert world.economy.production_network.decision_context(outsider,0) is None
         place=s.scalar("SELECT id FROM places WHERE owner_type='firm' AND owner_id=3 AND kind='firm_workplace'")
         assert world.economy.city.place_detail(place,0)["production_network"]["firm_id"]==3
     finally:
         world.close()
+
+
+def test_school_registration_cannot_reuse_production_firm(network):
+    e,_=network
+    s=e.store
+    assert e.cognition.enabled
+    with pytest.raises(EducationError,match="school labor cannot also produce goods"):
+        e.education.register_school(0,{"school_key":"shared","firm_id":3,
+            "curriculum_key":"labor-v1","skill_key":"labor","session_minutes":60,
+            "required_minutes":120,"xp_numerator":1,"xp_denominator":6,
+            "min_teacher_level":1,"learners_per_teacher":2,"seats":2,
+            "fee_per_session_cents":100,"first_tick":1,"last_tick":10})
+    assert s.scalar("SELECT COUNT(*) FROM education_schools")==0
+    e.production_network.check_invariants()
+
+
+def test_retail_and_supplier_receipt_dates_are_authoritative(network):
+    e,owners=network
+    s=e.store
+    _day(e,1)
+    firm=e.firms.get(1)
+    buyer=e.ledger.agent_checking_id(owners[3])
+    before=firm["inventory"]
+    with pytest.raises(ProductionError,match="payment does not reconcile"):
+        with s.savepoint("wrong_retail_day"):
+            txn=e.ledger.transfer(1,buyer,firm["account_id"],20,kind="goods_purchase")
+            s.update("firms",1,inventory=before-1)
+            e.production_network.retail_receipt(2,firm,owners[3],buyer,1,20,txn)
+            e.production_network.check_invariants()
+    assert s.scalar("SELECT inventory FROM firms WHERE id=1")==before
+    assert not s.scalar("SELECT COUNT(*) FROM production_retail_sales")
+    with pytest.raises(ProductionError,match="payment does not reconcile"):
+        with s.savepoint("wrong_supplier_day"):
+            source=e.firms.get(3)["account_id"]
+            txn=e.ledger.transfer(1,source,firm["account_id"],20,kind="supplier_purchase")
+            s.update("firms",1,inventory=before-1)
+            s.insert("supplier_orders",tick=2,actor_id=owners[2],request_key="bad-day",
+                buyer_firm_id=3,supplier_firm_id=1,product_key="ore",quantity=1,
+                unit_price_cents=20,currency_code="USD",buyer_account_id=source,
+                supplier_account_id=firm["account_id"],status="fulfilled",transaction_id=txn)
+            e.production_network.check_invariants()
+    assert not s.scalar("SELECT COUNT(*) FROM supplier_orders")
+    e.production_network.check_invariants()
+
+
+def test_production_and_retail_failed_receipts_roll_back(network,monkeypatch):
+    e,owners=network
+    s=e.store
+    _day(e,1)
+    assert _buy(e,owners[2],1,6,20,"ore",1)["ok"]
+    assert _buy(e,owners[2],2,1,101,"machine",1)["ok"]
+    assert _install(e,owners[2],"install",1)["ok"]
+    e.daily_time.prepare_day(2)
+    original=s.insert
+    def fail_labor(table,**fields):
+        if table=="firm_labor_days" and fields["firm_id"]==3:
+            raise RuntimeError("injected labor receipt failure")
+        return original(table,**fields)
+    with monkeypatch.context() as context:
+        context.setattr(s,"insert",fail_labor)
+        with pytest.raises(RuntimeError,match="injected labor"):
+            e.daily_time.produce(2,e.firms.get(3))
+    assert not s.scalar("SELECT COUNT(*) FROM production_batches WHERE firm_id=3 AND tick=2")
+    assert not s.scalar("SELECT COUNT(*) FROM production_input_uses")
+    assert not s.scalar("SELECT COUNT(*) FROM production_capital_uses")
+    e.daily_time.produce(2,e.firms.get(3))
+    assert s.scalar("SELECT inventory FROM firms WHERE id=3")==3
+    with e.firms.firm_batch_cache():
+        with monkeypatch.context() as context:
+            def fail_retail(*args,**kwargs):
+                raise RuntimeError("injected retail receipt failure")
+            context.setattr(e.production_network,"retail_receipt",fail_retail)
+            with pytest.raises(RuntimeError,match="injected retail"):
+                e.firms.buy_goods(2,owners[3],3,2)
+        assert s.scalar("SELECT inventory FROM firms WHERE id=3")==3
+        assert e.firms.buy_goods(2,owners[3],3,3)["qty"]==3
+    assert s.scalar("SELECT inventory FROM firms WHERE id=3")==0
+    e.production_network.check_invariants()
+    assert e.ledger.reconcile()[0]

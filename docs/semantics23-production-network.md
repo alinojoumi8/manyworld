@@ -68,11 +68,15 @@ capital life and allocated cost, production limits, and signed ledger legs.
 Phase failures halt through the normal reconciliation boundary. No receipts
 are rewritten. Schema 32 adds eight permanent journals. Hash-contract-v13
 classifies them as authoritative; earlier empty extensions remain compatible. An explicitly migrated copy records its
-new schema version in run metadata; the original source remains untouched.
+new schema version and consequently a changed run-metadata digest; the original
+source and its exact canonical hashes remain untouched.
 Default research export redacts arbitrary order and installation keys in the dedicated journals; authorized recorded action evidence remains part of the existing research contract.
 
 The participant/native decision context shows controlled sites and actual
-supplier quotes; actions recheck the current terms. The City place inspector
+supplier quotes; catalog identities include exact order terms and reject stale
+choices rather than redirecting a purchase. Actions recheck the current terms.
+Explicit external administrative cancellations record ordered CONTROL receipts
+under 23, so a cancelled submission and its replacement replay in source order. The City place inspector
 shows historical stock, recipe, daily output limits, paid supplier flows and
 capital at the selected completed tick. A missing batch is shown as missing,
 not as invented output.

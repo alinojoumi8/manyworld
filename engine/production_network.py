@@ -6,6 +6,8 @@ existing finished-goods inventory is mutable. Money always uses the ledger.
 """
 from __future__ import annotations
 
+from collections import defaultdict
+
 from .semantics import PRODUCTION_SEMANTICS_VERSION
 
 
@@ -350,12 +352,12 @@ class ProductionNetwork:
                           buyer_account_id=buyer_account_id, seller_account_id=firm["account_id"],
                           quantity=quantity, unit_price_cents=price, transaction_id=transaction_id)
 
-    def _audit_transfer(self, txn_id, kind, source, target, cents, *, source_owner, target_owner, currency=None):
-        txn = self.store.query_one("SELECT kind FROM transactions WHERE id=?", (txn_id,))
+    def _audit_transfer(self, txn_id, kind, source, target, cents, *, tick, source_owner, target_owner, currency=None):
+        txn = self.store.query_one("SELECT kind,tick FROM transactions WHERE id=?", (txn_id,))
         src, dst = (self.store.query_one("SELECT * FROM accounts WHERE id=?", (a,)) for a in (source, target))
         legs = {r["account_id"]: r["total"] for r in self.store.query(
             "SELECT account_id,SUM(delta_cents) AS total FROM ledger_entries WHERE txn_id=? GROUP BY account_id", (txn_id,))}
-        if (not txn or txn["kind"] != kind or not src or not dst
+        if (not txn or txn["kind"] != kind or txn["tick"] != tick or not src or not dst
                 or (src["owner_type"],src["owner_id"]) != source_owner
                 or (dst["owner_type"],dst["owner_id"]) != target_owner
                 or src["currency_code"] != dst["currency_code"]
@@ -398,13 +400,13 @@ class ProductionNetwork:
             if order["status"] == "fulfilled" and (tick is None or order["tick"] == tick):
                 self._audit_transfer(order["transaction_id"], "supplier_purchase", order["buyer_account_id"],
                                      order["supplier_account_id"], order["quantity"] * order["unit_price_cents"],
-                                     source_owner=("firm",order["buyer_firm_id"]),
+                                     tick=order["tick"], source_owner=("firm",order["buyer_firm_id"]),
                                      target_owner=("firm",order["supplier_firm_id"]),currency=order["currency_code"])
         scope, params = ("", ()) if tick is None else (" WHERE tick=?", (tick,))
         for sale in self.store.query("SELECT * FROM production_retail_sales"+scope+" ORDER BY id",params):
             self._audit_transfer(sale["transaction_id"], "goods_purchase", sale["buyer_account_id"],
                                  sale["seller_account_id"], sale["quantity"] * sale["unit_price_cents"],
-                                 source_owner=("agent",sale["buyer_agent_id"]),target_owner=("firm",sale["firm_id"]))
+                                 tick=sale["tick"], source_owner=("agent",sale["buyer_agent_id"]),target_owner=("firm",sale["firm_id"]))
         for machine in self.store.query("SELECT c.*,o.buyer_firm_id,o.product_key,o.tick AS purchased_tick,o.status,"
                                         "o.unit_price_cents FROM production_capital c JOIN supplier_orders o ON o.id=c.order_id ORDER BY c.id"):
             site = self.site(machine["firm_id"])
@@ -421,13 +423,31 @@ class ProductionNetwork:
                         use["quantity"] > site["machine_daily_units"] or next_worn > life or use["cost_cents"] != expected_cost):
                     raise ProductionError("capital capacity or allocated cost does not reconcile")
                 worn = next_worn
-        for batch in self.store.query("SELECT * FROM production_batches"+scope+" ORDER BY id",params):
+        # The full audit advances material stock once through the receipt
+        # history, not once through every old lot for every production day.
+        # Same-day purchases and uses are applied only before the next day.
+        material_stock = defaultdict(int)
+        material_events = iter(self.store.query(
+            "SELECT tick,buyer_firm_id AS firm_id,product_key,quantity AS delta "
+            "FROM supplier_orders WHERE status='fulfilled' UNION ALL "
+            "SELECT b.tick,b.firm_id,o.product_key,-u.quantity FROM production_input_uses u "
+            "JOIN production_batches b ON b.id=u.batch_id JOIN supplier_orders o ON o.id=u.order_id "
+            "ORDER BY tick,firm_id,product_key")) if tick is None else iter(())
+        event = next(material_events, None)
+        for batch in self.store.query("SELECT * FROM production_batches"+scope+" ORDER BY tick,id",params):
+            while event is not None and event["tick"] < batch["tick"]:
+                material_stock[event["firm_id"], event["product_key"]] += event["delta"]
+                event = next(material_events, None)
             site = self.site(batch["firm_id"])
             labor = self.store.query_one("SELECT * FROM firm_labor_days WHERE firm_id=? AND tick=?",
                                          (batch["firm_id"], batch["tick"]))
             recipe = self.recipe(batch["firm_id"])
-            material = min(sum(lot["remaining"] for lot in self._lots(batch["firm_id"], key, batch["tick"],
-                           before_production=True)) // units for key, units in recipe.items()) if recipe else None
+            if tick is None:
+                material = min(material_stock[batch["firm_id"], key] // units
+                               for key, units in recipe.items()) if recipe else None
+            else:
+                material = min(sum(lot["remaining"] for lot in self._lots(batch["firm_id"], key, batch["tick"],
+                               before_production=True)) // units for key, units in recipe.items()) if recipe else None
             resource = None if site["resource_units"] is None else site["resource_units"] - int(
                 self.store.scalar("SELECT COALESCE(SUM(produced_units),0) FROM production_batches WHERE firm_id=? AND tick<?",
                                   (batch["firm_id"], batch["tick"])))

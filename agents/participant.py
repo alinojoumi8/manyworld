@@ -723,10 +723,10 @@ class ParticipantService:
             items.append(exact_action(action,
                 f"Plan tomorrow: {action['work_minutes']} min work, {action['care_minutes']} min care",
                 f"daily-time-{index}"))
-        for index, action in enumerate((ctx.get("production_network") or {}).get("eligible_actions", [])):
+        for action in (ctx.get("production_network") or {}).get("eligible_actions", []):
             label = (f"Buy {action['quantity']} input units from firm {action['supplier_firm_id']}"
                      if action["type"] == "purchase_production_input" else f"Install a purchased machine at firm {action['firm_id']}")
-            items.append(exact_action(action, label, f"production-{index}"))
+            items.append(exact_action(action, label, f"production-{action['request_key']}"))
         for index, action in enumerate((ctx.get("education") or {}).get("eligible_actions", [])):
             label = action["type"].replace("_", " ").capitalize()
             if action["type"] == "set_education_time_plan":
@@ -908,8 +908,9 @@ class ParticipantService:
             if len(path) > 1:
                 nested_allowed.setdefault(path[0], set()).add(path[1])
             kind = field.get("kind")
-            if (action_type in {'found_company', 'pitch_vc'}
-                    and descriptor.get('available') is True) and kind == 'hidden':
+            exact_production = action_type in {"purchase_production_input", "install_production_capital"}
+            if kind == 'hidden' and (exact_production or (
+                    action_type in {'found_company', 'pitch_vc'} and descriptor.get('available') is True)):
                 supplied = _path_value(action, path, field.get('default'))
                 if supplied != field.get('default'):
                     raise ParticipantError(409, f'{name} is stale or unavailable')

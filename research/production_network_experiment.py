@@ -121,9 +121,16 @@ def _report(world, baseline, terms):
     cost = sum(r["material_cost_cents"]+r["capital_use_cost_cents"] for r in maker_batches)
     retail = [dict(r) for r in s.query("SELECT tick,buyer_agent_id,quantity,unit_price_cents,transaction_id "
                                      "FROM production_retail_sales WHERE firm_id=3 ORDER BY id")]
+    output_quote = world.economy.firms.product(world.economy.firms.get(3))["unit_price_cents"]
+    input_quote = world.economy.firms.product(world.economy.firms.get(1))["unit_price_cents"]
+    if (output_quote != terms["output_quote_cents"] or input_quote != terms["input_quote_cents"]
+            or any(r["unit_price_cents"] != output_quote for r in retail)
+            or any(p["unit_price_cents"] != input_quote for p in purchases
+                   if p["status"] == "fulfilled" and p["product_key"] == "materials_good")):
+        raise RuntimeError("actual settlements or posted quotes differ from intervention terms")
     # Excludes historical opening-stock COGS, wages, other operating costs
     # and tax; this is batch contribution at the declared quote, not profit.
-    contribution = qty * terms["output_quote_cents"] - cost
+    contribution = qty * output_quote - cost
     material_cash = sum(p["quantity"]*p["unit_price_cents"] for p in purchases
                         if p["status"]=="fulfilled" and p["product_key"]=="materials_good")
     machine_cash = sum(p["quantity"]*p["unit_price_cents"] for p in purchases

@@ -280,7 +280,7 @@ class ExternalAgentService:
             "UPDATE external_agent_connections SET status=?,updated_at=? WHERE id=?",
             (status, now, connection_id))
         if status in {"suspended", "revoked"}:
-            self._close_pending(connection_id, f"connection_{status}")
+            self._close_pending(connection_id, f"connection_{status}", record_control=True)
             self._cancel_pending_arrival(connection_id, f"connection_{status}")
         if status == "revoked":
             self.store.execute(
@@ -317,7 +317,7 @@ class ExternalAgentService:
         cursor = self.store.execute(
             "UPDATE external_agent_credentials SET revoked_at=? WHERE connection_id=? "
             "AND revoked_at IS NULL", (now, connection_id))
-        self._close_pending(connection_id, "credentials_revoked")
+        self._close_pending(connection_id, "credentials_revoked", record_control=True)
         self._audit(connection_id, "credential.revoked", "changed", {})
         self.store.commit()
         self._notify_turn_waiters()
@@ -1989,8 +1989,16 @@ class ExternalAgentService:
             "request_count=request_count+1", (connection_id, window))
 
     def _close_pending(self, connection_id: str, reason: str,
-                       *, target_tick: int | None = None) -> None:
+                       *, target_tick: int | None = None, record_control: bool = False) -> None:
         clause = " AND target_tick=?" if target_tick is not None else ""
+        # In the new contract, external administrative cancellations are
+        # ordered inputs too. A replacement for this wake must replay after
+        # the original queued receipt was closed, not while it is still live.
+        cancelled = (self.store.query(
+            "SELECT id,actor_id,target_tick,action_json FROM external_action_submissions "
+            "WHERE connection_id=? AND status='queued'" + clause + " ORDER BY actor_id,target_tick,id",
+            (str(connection_id), *((int(target_tick),) if target_tick is not None else ())))
+            if record_control and self.economy.engine_semantics_version >= 23 else ())
         params: tuple[Any, ...] = (
             "rejected",
             _canonical([{"validator": "connection_state", "ok": False,
@@ -2010,6 +2018,14 @@ class ExternalAgentService:
             "UPDATE external_agent_turns SET status='fallback',updated_at=? "
             "WHERE connection_id=? AND status IN ('open','submitted')" + clause,
             turn_params)
+        for row in cancelled:
+            action = load_json(row["action_json"], {})
+            self.store.log_event(
+                self.store.tick, "external_action_rejected",
+                {"submission_id": row["id"], "connection_id": str(connection_id),
+                 "actor_id": row["actor_id"], "target_tick": row["target_tick"],
+                 "action_type": action.get("type")},
+                phase="CONTROL", subject_type="agent", subject_id=row["actor_id"], importance=1.2)
 
     def _cancel_pending_arrival(self, connection_id: str, reason: str) -> None:
         request = self.store.query_one(
