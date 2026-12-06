@@ -65,3 +65,38 @@ SELECT tick, closing_residents, known_living_outside, total_known_living,
 FROM read_parquet('bundle-*/population_resident_census.parquet')
 ORDER BY tick;
 ```
+
+### W5 closed-world cohort reconciliation (Semantics 15–20)
+
+Use `research.cohort_report.cohort_report` to reconstruct a selected committed
+day from the exported person origins, household membership and guardianship
+intervals. It independently checks permanent person identity and birth
+provenance against the exported agent records, the census counts, preceding closing
+population, unique living membership and eligible same-household guardians.
+An invalid or partial boundary is refused even if its archive hashes are valid.
+
+```python
+from contextlib import closing
+from engine.store import open_read_only_connection
+from research.cohort_report import cohort_report
+
+with closing(open_read_only_connection(source_path, require_closed=True)) as source:
+    report = cohort_report(bundle, tick=2, database=source)
+```
+
+The versioned readout (`w5-cohort-report-v1`) binds the bundle hash and tick,
+includes the reconciled census, and groups living people by origin, simulated
+birth-year index (`floor(birth_tick/365)`, relative to day zero), and age band
+(`under_6`, `6_to_17`, `18_plus`). A birth-year index for a genesis person is
+based on its declared synthetic age basis, not a birth observed in the run.
+Unassigned minors are counted separately; legacy dependent estimates are not
+invented as people. Age bands do not establish schooling, employment or actual
+retirement status. The report contains aggregate counts, not personal IDs;
+the underlying bundle remains private research data.
+
+Without `database=source` the result checks the archive and its internal cohort
+relationships only and sets `source_validated` to false. No simulation rule,
+stored database, Parquet layout or existing hash contract is changed. This is
+a selected-boundary verification, not a full-horizon campaign or empirical
+validation. The separate open-population draft and pre-household semantics are
+outside its scope.

@@ -7,6 +7,7 @@ import pytest
 
 from engine.households import Households
 from engine.lifecycle import Lifecycle
+from research.cohort_report import cohort_report
 from research.export_bundle import export_bundle, validate_bundle
 from research.hashing import canonical_hashes
 from research.household_positions import household_positions
@@ -191,8 +192,21 @@ def test_native_daily_majority_revokes_guardianship_and_cancels_obsolete_move(
                 assert tuple(retiree) == (65, 1)
                 assert store.scalar("SELECT COUNT(*) FROM events WHERE kind='retirement' AND subject_id=? AND tick=?",
                                     (ids["retiring"], day)) == 1
-                manifest = validate_bundle(export_bundle(store, tmp_path / "boundary-export"))
+                bundle = export_bundle(store, tmp_path / "boundary-export")
+                manifest = validate_bundle(bundle, database=store)
                 assert manifest["tables"]["estate_cases"]["row_count"] == 1
+                before_majority = cohort_report(bundle, ids["adult_tick"] - 1)
+                majority = cohort_report(bundle, ids["adult_tick"])
+                assert sum(row["people"] for row in before_majority["cohorts"]
+                           if row["age_band"] == "6_to_17") == 1
+                assert sum(row["people"] for row in majority["cohorts"]
+                           if row["age_band"] != "18_plus") == 0
+                # The surviving companion assumes custody if the owner dies
+                # before majority; neither timeline creates an orphan gap.
+                assert before_majority["census"]["unassigned_minors"] == 0
+                assert majority["census"]["unassigned_minors"] == 0
+                assert before_majority["census"]["deaths"] == death_lead_days
+                assert majority["census"]["deaths"] == 1 - death_lead_days
             report = household_positions(store, tick=day)
             for tick, previous in history.items():
                 assert household_positions(store, tick=tick) == previous
