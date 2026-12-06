@@ -94,6 +94,14 @@ def _report(world, baseline, job_id):
         if not admission:
             raise RuntimeError("an applicant has no recorded admission outcome")
         enrollment = store.query_one("SELECT * FROM education_enrollments WHERE application_id=?", (admission["id"],))
+        attempts = store.query(
+            "SELECT id,result_json FROM action_proposals WHERE tick=? AND actor_id=? "
+            "AND action_type='apply_job' AND json_extract(payload_json,'$.job_id')=?", (DAYS, actor, job_id))
+        if len(attempts) != 1:
+            raise RuntimeError("an applicant has no unique recorded qualified-job attempt")
+        attempt_result = json.loads(attempts[0]["result_json"] or "{}")
+        if not isinstance(attempt_result.get("ok"), bool):
+            raise RuntimeError("an applicant has no recorded qualified-job result")
         applicants.append({
             "baseline": base, "application": dict(admission),
             "attendance_minutes": enrollment["delivered_minutes"] if enrollment else 0,
@@ -112,6 +120,7 @@ def _report(world, baseline, job_id):
                 "FROM wage_settlements w JOIN wage_claims c ON c.id=w.claim_id "
                 "WHERE c.employee_id=? AND w.kind='payment' GROUP BY c.currency_code ORDER BY c.currency_code", (actor,))],
             "qualified_job_eligible": world.economy.education.job_eligible(actor, job_id),
+            "qualified_job_attempt": {"proposal_id": attempts[0]["id"], "result": attempt_result},
             "qualified_job_application": store.scalar("SELECT state FROM applications WHERE agent_id=? AND job_id=?", (actor, job_id)),
             "job_applications": store.scalar("SELECT COUNT(*) FROM applications WHERE agent_id=?", (actor,)),
             "employer_id": store.scalar("SELECT employer_id FROM agents WHERE id=?", (actor,)),

@@ -10,6 +10,9 @@ test('school inspector follows the selected historical tick and keeps funding ag
   await expect(school).toContainText('0 prepaid · 0 earned · 0 refunded · 0 in escrow');
   await page.goto('/runs/city-fixture/world?view=atlas&population=all&place=2&tick=2');
   await expect(school).toContainText('2 accepted · 1 refused');
+  await expect(school).toContainText('400 prepaid · 0 earned · 0 refunded · 400 in escrow');
+  await page.goto('/runs/city-fixture/world?view=atlas&population=all&place=2&tick=3');
+  await expect(school).toContainText('2 accepted · 1 refused');
   await expect(school).toContainText('400 prepaid · 200 earned · 0 refunded · 200 in escrow');
   await expect(school).toContainText('No pupil or payer identities');
   const values = school.locator('dd');

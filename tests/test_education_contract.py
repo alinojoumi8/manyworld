@@ -23,6 +23,8 @@ def test_new_education_tables_are_authoritative_and_exported(tmp_path):
         contract = verify_hash_contract(store)
         assert contract["contract_id"] == "hash-contract-v12"
         assert TABLES <= set(contract["tables"]["authoritative"])
+        assert [row["name"] for row in store.query(
+            "PRAGMA index_info(ix_education_attendance_enrollment)")] == ["enrollment_id", "session_id"]
         before = canonical_hashes(store)
         store.insert("education_curricula", curriculum_key="labor", version=1, skill_key="labor",
                      session_minutes=60, required_minutes=120, xp_numerator=1, xp_denominator=6,

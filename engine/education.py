@@ -178,7 +178,8 @@ class Education:
         actor, student, program = self._person(actor_id), self._person(student_id), self._program(program_id)
         if not actor or not student or not program:
             return {"ok": False, "reason": "unknown education participant or program"}
-        if not isinstance(request_key, str) or not request_key.strip() or len(request_key) > 96:
+        if (not isinstance(request_key, str) or not request_key.strip()
+                or len(request_key) > 96 or "\x00" in request_key):
             return {"ok": False, "reason": "invalid request_key"}
         prior = self.store.query_one("SELECT * FROM education_applications WHERE actor_id=? AND request_key=?", (actor_id, request_key))
         if prior:

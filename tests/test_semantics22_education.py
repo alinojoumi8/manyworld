@@ -141,6 +141,9 @@ def test_time_conflict_unfunded_and_mismatched_retry(school_world):
     assert not _plan(executor, teacher, "missing-journey", work=budget-60, study=60)["ok"]
     assert _plan(executor, teacher, "includes-journey", work=budget-60-journey, study=60)["ok"]
     assert not _plan(executor, first, "balanced", work=budget-61, study=61)["ok"]
+    for invalid in ("\x00", "\x00suffix", "prefix\x00"):
+        assert _apply(executor, first, program, invalid)["reason"] == "invalid request_key"
+    assert e.store.scalar("SELECT COUNT(*) FROM education_applications") == 0
     sink = e.ledger.system_account("sys:education_service")
     e.ledger.transfer(0, second_cash, sink, e.ledger.balance(second_cash))
     assert _apply(executor, second, program, "unfunded")["reason"] == "payer_funding_unavailable"
@@ -513,12 +516,15 @@ def test_education_reconciliation_error_halts_and_rolls_back_phase(tmp_path, mon
     world = _world(tmp_path/"halt.db", config)
     try:
         def fail(tick):
+            world.store.log_event(tick, "education_phase_rollback_probe", {}, phase="EXECUTE")
+            assert world.store.scalar("SELECT COUNT(*) FROM events WHERE kind='education_phase_rollback_probe'") == 1
             raise EducationError("declared corrupt education escrow")
         monkeypatch.setattr(world.economy.education, "settle_day", fail)
         with pytest.raises(ReconciliationError,match="education escrow"):
             asyncio.run(world.step())
         assert world.store.tick == 0 and world.store.get_meta()["status"] == "halted"
         assert world.store.scalar("SELECT COUNT(*) FROM education_sessions") == 0
+        assert world.store.scalar("SELECT COUNT(*) FROM events WHERE kind='education_phase_rollback_probe'") == 0
         assert world.store.scalar("SELECT COUNT(*) FROM events WHERE kind='reconciliation_failure'") == 1
     finally:
         world.close()

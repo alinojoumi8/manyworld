@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import asyncio
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -1458,7 +1459,9 @@ def test_semantics22_external_queue_and_negative_control_input_order(tmp_path):
         auth_a = service.authenticate(a["credential"]["token"], rate_limit=False)
         auth_b = service.authenticate(b["credential"]["token"], rate_limit=False)
         target = tmp_path / "replay-control.db"
-        with sqlite3.connect(target) as conn:
+        source.store.commit()
+        assert not source.store.conn.in_transaction
+        with closing(sqlite3.connect(target)) as conn:
             source.store.conn.backup(conn)
         turn_a, turn_b = service.turn(auth_a), service.turn(auth_b)
         queued = service.submit_action(auth_a, {"target_tick":turn_a["target_tick"], "action":{"type":"do_nothing"},
@@ -1499,7 +1502,9 @@ def test_semantics22_later_wake_restores_submission_at_original_control_tick(tmp
         source._spawn_due_arrivals(1)
         auth = service.authenticate(created["credential"]["token"],rate_limit=False)
         target = tmp_path/"future-replay.db"
-        with sqlite3.connect(target) as conn:
+        source.store.commit()
+        assert not source.store.conn.in_transaction
+        with closing(sqlite3.connect(target)) as conn:
             source.store.conn.backup(conn)
         turn = service.turn(auth)
         assert turn["target_tick"]==7 and source.store.tick==0
