@@ -228,7 +228,7 @@ DEFINITIONS += POPULATION_DEFINITIONS
 def metric_definition(name: str, *, semantics_version: int | None = None) -> MetricDefinition | None:
     """Select the newest applicable contract, or the legacy contract without a run."""
     # W6 is a closed-world contract; do not apply the reserved population draft.
-    if semantics_version == 22:
+    if semantics_version >= 22:
         semantics_version = 20
     selected = None
     for definition in DEFINITIONS:
@@ -246,7 +246,7 @@ def metric_definition(name: str, *, semantics_version: int | None = None) -> Met
 
 def metric_catalog(*, semantics_version: int | None = None) -> dict:
     """List all versions, or one compatible contract per key for a selected run."""
-    if semantics_version == 22:
+    if semantics_version >= 22:
         semantics_version = 20
     definitions = DEFINITIONS
     if semantics_version is not None:
@@ -293,7 +293,7 @@ def read_metric_observation(store: Store, name: str, tick: int) -> dict:
         return unavailable("unregistered_metric")
     if tick > int(meta["tick"]):
         return unavailable("future_tick")
-    if (20 if semantics == 22 else semantics) < definition.min_semantics:
+    if (20 if semantics >= 22 else semantics) < definition.min_semantics:
         return unavailable("incompatible_metric_semantics")
     if meta["active_tick"] is not None and tick >= int(meta["active_tick"]):
         return unavailable("uncommitted_tick")

@@ -370,8 +370,10 @@ class ContextBuilder:
             ctx["daily_time"] = self.e.daily_time.decision_context(int(agent_row["id"]), tick)
             if ctx.get("household"):
                 ctx["household"]["care_time_allocation"] = "recorded_daily_minutes"
-        if self.engine_semantics_version == 22:
+        if self.engine_semantics_version >= 22:
             ctx["education"] = self.e.education.decision_context(int(agent_row["id"]), tick)
+        if self.engine_semantics_version >= 23:
+            ctx["production_network"] = self.e.production_network.decision_context(int(agent_row["id"]), tick)
         entrepreneurship = self.config.get("entrepreneurship", {})
         if (
             bool(entrepreneurship.get("enabled", False))
@@ -1150,7 +1152,7 @@ class ContextBuilder:
         ws = self._ws()
         # Qualification is person-specific and must precede the twenty-job
         # visibility cap. The legacy shared WorldState menu remains untouched.
-        education_filter = self.engine_semantics_version == 22 and applicant_agent_id is not None
+        education_filter = self.engine_semantics_version >= 22 and applicant_agent_id is not None
         if ws is not None and not education_filter:
             return ws.open_jobs_for(currency_code, applicant_agent_id=applicant_agent_id)
         currency_clause = " AND f.currency_code=?" if currency_code is not None else ""
@@ -2377,6 +2379,9 @@ class ContextBuilder:
         if context.get("daily_time"):
             lines.append("[DAILY TIME - COMMITTED AND DELIVERED MINUTES] "
                          + json.dumps(context["daily_time"], separators=(",", ":")))
+        if context.get("production_network"):
+            lines.append("[PRODUCTION NETWORK - OWN FIRMS AND RECORDED SUPPLIER QUOTES] "
+                         + json.dumps(context["production_network"], separators=(",", ":")))
         if context.get("education"):
             lines.append("[PRIVATE EDUCATION - OWN AND CURRENT WARDS] " + json.dumps(context["education"], separators=(",", ":")))
         lines.extend(render_cognition_and_civic_user_slices(context))

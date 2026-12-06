@@ -463,7 +463,7 @@ class Lifecycle:
             and getattr(self.cash_estates, "enabled", False)
         )
         use_any_estates = use_estate_cases or use_cash_estates
-        if self.engine_semantics_version == 22:
+        if self.engine_semantics_version >= 22:
             self.education.before_death(tick, agent_id, settle_payer=not use_estate_cases)
 
         # 1) Settle debts via the creditor waterfall (dead agent's cash first).

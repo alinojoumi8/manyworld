@@ -311,6 +311,11 @@ class DailyTime:
             prod = self.e.firms.product(firm)
             prior = self.store.scalar("SELECT carry_numerator FROM firm_labor_days WHERE firm_id=? AND tick<? ORDER BY tick DESC LIMIT 1", (firm_id, tick), default=0)
             desired, carry = divmod(productive * int(prod["output_per_worker"]) + int(prior), self.p["normal_workday_minutes"])
+            network = getattr(self.e, "production_network", None)
+            site = network.site(firm_id) if network is not None else None
+            if site is not None:
+                network.settle(tick, firm, site, productive, management, desired, carry)
+                return
             unit_cost = max(1, int(prod["base_input_cost_cents"] * self.e.firms.commodity_index()))
             produced = max(0, min(desired, self.e.ledger.balance(firm["account_id"]) // unit_cost))
             self.store.insert("firm_labor_days", tick=tick, firm_id=firm_id, productive_minutes=productive,

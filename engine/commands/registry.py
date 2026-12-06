@@ -21,6 +21,7 @@ from .models import (CancelHouseholdProposal, ProposeHouseholdMove,
 from .models import AcceptEstatePropertyBid, PlaceEstatePropertyBid, WithdrawEstatePropertyBid
 from .models import AcceptEstateUnlistedBid, PlaceEstateUnlistedBid, WithdrawEstateUnlistedBid
 from .models import CastElectionVote
+from .models import InstallProductionCapital, PurchaseProductionInput
 from .models import CloseEducationSchool, EnrollEducation, PostQualifiedJob, SetEducationTimePlan, WithdrawEducation
 
 
@@ -83,6 +84,11 @@ COGNITION_MODELS = {
     "study_skill": StudySkill,
 }
 
+PRODUCTION_MODELS = {
+    "purchase_production_input": PurchaseProductionInput,
+    "install_production_capital": InstallProductionCapital,
+}
+
 EDUCATION_MODELS = {
     "set_education_time_plan": SetEducationTimePlan,
     "enroll_education": EnrollEducation,
@@ -137,6 +143,7 @@ def default_registry(known_types: Iterable[str]) -> CommandRegistry:
         set(COMMUNICATION_MODELS)
         | set(COGNITION_MODELS)
         | set(EDUCATION_MODELS)
+        | set(PRODUCTION_MODELS)
         | set(CIVIC_MODELS)
         | set(CONSTRUCTION_MODELS)
         | set(HOUSEHOLD_MODELS)
@@ -169,6 +176,8 @@ def default_registry(known_types: Iterable[str]) -> CommandRegistry:
         ))
     for command_type, model in EDUCATION_MODELS.items():
         registry.register(CommandDefinition(command_type, model, f"_do_{command_type}", 22))
+    for command_type, model in PRODUCTION_MODELS.items():
+        registry.register(CommandDefinition(command_type, model, f"_do_{command_type}", 23))
     for command_type, model in CIVIC_MODELS.items():
         registry.register(CommandDefinition(
             command_type=command_type,

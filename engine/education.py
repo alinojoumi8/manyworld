@@ -45,7 +45,7 @@ class Education:
         self.e = economy
         self.store = economy.store
         self.ledger = economy.ledger
-        self.enabled = economy.engine_semantics_version == EDUCATION_SEMANTICS_VERSION
+        self.enabled = economy.engine_semantics_version >= EDUCATION_SEMANTICS_VERSION
         if not self.enabled:
             self.schools = []
             return

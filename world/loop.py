@@ -178,6 +178,7 @@ class World:
     def initialize(self) -> None:
         """Genesis for a fresh run (no-op if already initialised)."""
         if self.store.scalar("SELECT COUNT(*) FROM agents", default=0):
+            self.economy.production_network.validate_existing()
             if 12 <= self.engine_semantics_version < 20:
                 # Preserve legacy replay. New semantics resume the committed
                 # city; recalculating it here can apply later ownership to the
@@ -210,6 +211,7 @@ class World:
             assign_personal_names(self.store, self.config, 0)
             self.economy.cognition.seed_world(0)
             self.economy.education.initialize()
+            self.economy.production_network.initialize()
             self.shocks.load_from_config()
             self.economy.packs.run_phase_hook("on_initialize", self.economy)
             ok, diag = self.economy.ledger.reconcile()
@@ -1122,7 +1124,11 @@ class World:
             except EducationError as error:
                 raise ReconciliationError(f"tick {tick} NIGHT_CLOSE: {error}") from error
             e.firms.process_payroll(tick)
-            e.firms.produce(tick)
+            from engine.production_network import ProductionError
+            try:
+                e.firms.produce(tick)
+            except ProductionError as error:
+                raise ReconciliationError(f"tick {tick} NIGHT_CLOSE: {error}") from error
             self._bank_liquidity_sweep(tick)
         if self.engine_semantics_version < 2:
             # Markerless historical databases retain their original tick contract.
@@ -1365,11 +1371,13 @@ class World:
             from engine.daily_time import TimeBudgetError
             from engine.earned_wages import WageClaimError
             from engine.education import EducationError
+            from engine.production_network import ProductionError
             try:
                 self.economy.daily_time.check_invariants()
                 self.economy.earned_wages.check_invariants()
                 self.economy.education.check_invariants(tick=tick)
-            except (TimeBudgetError, WageClaimError, EducationError) as error:
+                self.economy.production_network.check_invariants(tick=tick)
+            except (TimeBudgetError, WageClaimError, EducationError, ProductionError) as error:
                 raise ReconciliationError(f"tick {tick} {phase}: {error}") from error
         if self.engine_semantics_version >= 15:
             from engine.households import HouseholdError

@@ -1502,7 +1502,7 @@ class ExternalAgentService:
                     raise RuntimeError('recorded negative external input binding is invalid')
                 existing = self.store.query_one('SELECT status FROM external_action_submissions WHERE id=?', (row['id'],))
                 if existing:
-                    if self.economy.engine_semantics_version != 22 or existing['status'] == row['status']:
+                    if self.economy.engine_semantics_version < 22 or existing['status'] == row['status']:
                         continue
                     if existing['status'] != 'queued':
                         raise RuntimeError('recorded negative external input conflicts with prior receipt')
@@ -1553,7 +1553,7 @@ class ExternalAgentService:
             passport_select = (
                 ",c.passport_id" if "passport_id" in source_columns
                 else ",NULL AS passport_id")
-            ordered_control = before_night and self.economy.engine_semantics_version == 22
+            ordered_control = before_night and self.economy.engine_semantics_version >= 22
             queued_events = {}
             if ordered_control:
                 queued_events = {event["submission_id"]: event["id"] for event in conn.execute(

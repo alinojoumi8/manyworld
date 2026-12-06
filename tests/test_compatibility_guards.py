@@ -270,7 +270,7 @@ def test_resume_and_replay_reject_unsupported_stored_semantics(tmp_path):
     source_path = tmp_path / f"{run_id}.db"
     _stored_run(source_path, run_id, CURRENT_ENGINE_SEMANTICS_VERSION + 1)
 
-    supported = rf"supports 1-20 and {CURRENT_ENGINE_SEMANTICS_VERSION}"
+    supported = rf"supports 1-20 and 22-{CURRENT_ENGINE_SEMANTICS_VERSION}"
     with pytest.raises(UnsupportedEngineSemantics, match=supported):
         open_run({}, run_id, None, data_dir=tmp_path)
     with pytest.raises(UnsupportedEngineSemantics, match=supported):

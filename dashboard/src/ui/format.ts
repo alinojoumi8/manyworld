@@ -260,6 +260,9 @@ const KIND_CODES: Record<string, string> = {
   education_enrollment_ended: "EDEN",
   education_attendance: "EDAT",
   education_credential_awarded: "EDCR",
+  supplier_order: "SUPL",
+  production_capital_installed: "CAPX",
+  production_network_batch: "PRNW",
   workforce_recovery_job_floor_enforced: "WFJF",
 
   /* -- firms, goods, production -- */

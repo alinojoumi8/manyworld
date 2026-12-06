@@ -148,7 +148,7 @@ def _living_state(
     skill_rows = _dicts(store.query(
         "SELECT id,tick,agent_id,skill_key,old_level,new_level,xp_delta,new_xp,source "
         "FROM agent_skill_history WHERE tick<=? ORDER BY tick,id", (tick,)))
-    if semantics_version(store) == 22:
+    if semantics_version(store) >= 22:
         # All minor skill histories are consistently private. Withhold an adult
         # cumulative skill when delivered child-origin enrollment contributes.
         from engine.education_privacy import minors_at, private_attended_skills_at
@@ -805,7 +805,7 @@ def build_living_agents_workspace(
             "private_bodies_omitted": True,
             "peripheral_locations": "region_only_or_aggregated",
             "civic_cases": "aggregate_only",
-            **({"childhood_education_skill_history": "withheld"} if semantics_version(store) == 22 else {}),
+            **({"childhood_education_skill_history": "withheld"} if semantics_version(store) >= 22 else {}),
         },
     }
 
@@ -854,7 +854,7 @@ def build_agent_journey(
         },
         "skills": agent["skills"],
         **({"education": public_adult_education(store, agent_id, as_of_tick)}
-           if semantics_version(store) == 22 else {}),
+           if semantics_version(store) >= 22 else {}),
         "projects": projects,
         "milestones": workspace["activity"],
         "public_outputs": outputs,

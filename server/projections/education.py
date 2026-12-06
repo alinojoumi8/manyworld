@@ -23,7 +23,7 @@ def private_action_receipt(action_type, result):
 
 def public_adult_education(store, agent_id, tick):
     """Only self-funded adult-origin enrollments, without payer or household terms."""
-    if semantics_version(store) != 22:
+    if semantics_version(store) < 22:
         return []
     rows = store.query(
         "SELECT e.id,e.started_tick,e.ended_tick,e.status,s.place_id,s.school_key,p.id program_id,"

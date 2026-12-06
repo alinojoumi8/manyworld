@@ -63,9 +63,9 @@ def legacy_replay_metadata(config: Mapping[str, Any]) -> dict[str, Any]:
     """Return diagnostic metadata identifying the replay compatibility boundary."""
     v2 = is_kernel_v2(config)
     raw = config.get("engine_semantics_version")
-    education = raw is not None and validate_engine_semantics_version(raw) == EDUCATION_SEMANTICS_VERSION
+    prospective = raw is not None and validate_engine_semantics_version(raw) >= EDUCATION_SEMANTICS_VERSION
     return {
-        "boundary": "kernel-v2" if v2 else "prospective/semantics-22" if education else LEGACY_SEMANTICS_BOUNDARY,
+        "boundary": "kernel-v2" if v2 else f"prospective/semantics-{validate_engine_semantics_version(raw)}" if prospective else LEGACY_SEMANTICS_BOUNDARY,
         "kernel_version": 2 if v2 else 1,
         "engine_semantics_version": (
             validate_engine_semantics_version(config["engine_semantics_version"])

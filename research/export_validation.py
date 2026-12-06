@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 
 from .export_storage import ExportBundleError, ExportResources
-from .hashing import classified_tables, schema_inventory
+from .hashing import contract_row_filter, classified_tables, schema_inventory
 
 
 def _quote(value: str) -> str:
@@ -108,7 +108,7 @@ def validate_parquet_tables(
                             or set(pseudonyms) != expected_pseudonyms):
                         raise ExportBundleError(f"research bundle source schema/privacy mismatch: {table}")
                     expected_rows = source.execute(
-                        f"SELECT {','.join(map(_quote, names))} FROM {_quote(table)} "
+                        f"SELECT {','.join(map(_quote, names))} FROM {_quote(table)}{contract_row_filter(table, contract)} "
                         f"ORDER BY {','.join(map(_quote, order))}")
                 redaction_counts = dict.fromkeys(redactions, 0)
                 pseudonym_counts = dict.fromkeys(pseudonyms, 0)

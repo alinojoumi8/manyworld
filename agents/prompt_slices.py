@@ -328,11 +328,16 @@ def assemble_domain_system_prompt(
             "Work, care, study, construction and journeys share the supplied daily budget. "
             "An unpaid wage claim is not spendable cash. Appointment reservations are not attendance."
         )
+    if context.get("production_network"):
+        system += ("\nSemantics 23 physical production: buy only recorded local supplier stock at its quoted price "
+                   "using purchase_production_input{buyer_firm_id,supplier_firm_id,quantity,unit_price_cents,request_key}; "
+                   "install_production_capital{firm_id,request_key} consumes one previously purchased machine. "
+                   "Both actions spend or consume real stock; production next day requires delivered labor and all recipe inputs.")
     if context.get("education"):
         system += ("\nSemantics 22 education: copy supplied eligible_actions for enrollment, withdrawal, school closure or study plans. "
                    "Tuition is prepaid from the acting payer; only supported attendance earns XP and fees. "
                    "Adults must plan study time. Credentials affect eligibility, not guaranteed hiring.")
-    if semantics_version == 22 and context.get("my_firm"):
+    if semantics_version >= 22 and context.get("my_firm"):
         system += ("\nAn authorized employer may post_qualified_job{firm_id,title,wage,skill_key,min_level,curriculum_id?}. "
                    "Choose a known skill and level 0–5; a credential must be a known curriculum ID.")
     if (context.get("estate_unlisted_market") or {}).get("policy"):

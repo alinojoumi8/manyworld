@@ -2541,10 +2541,14 @@ class City:
             "occupancy": occupancy,
         }
         detail.pop("metadata_json", None)
-        if self.engine_semantics_version == 22:
+        if self.engine_semantics_version >= 22:
             school = self.e.education.school_at(place_id, tick)
             if school is not None:
                 detail["education"] = school
+        if self.engine_semantics_version >= 23 and row["kind"] == "firm_workplace" and row["owner_type"] == "firm":
+            production = self.e.production_network.site_at(row["owner_id"], tick)
+            if production is not None:
+                detail["production_network"] = production
         if row["kind"] == "licensing_office":
             case_snapshot = self._service_case_snapshot(
                 int(tick), int(row["owner_id"]))
@@ -2599,10 +2603,14 @@ class City:
                 item["queue_depth"] = case_snapshot["queue_depth"]
                 item["case_status_resolution"] = case_snapshot[
                     "case_status_resolution"]
-            if self.engine_semantics_version == 22:
+            if self.engine_semantics_version >= 22:
                 school = self.e.education.school_at(row["id"], tick)
                 if school is not None:
                     item["education"] = school
+            if self.engine_semantics_version >= 23 and row["kind"] == "firm_workplace" and row["owner_type"] == "firm":
+                production = self.e.production_network.site_at(row["owner_id"], tick)
+                if production is not None:
+                    item["production_network"] = production
             items.append(item)
         return items
 

@@ -74,6 +74,19 @@ class SetTimePlan(HouseholdRequest):
     care_child_ids: list[Annotated[StrictInt, Field(gt=0)]] | None = Field(default=None, max_length=32)
 
 
+class PurchaseProductionInput(HouseholdRequest):
+    type: Literal["purchase_production_input"]
+    buyer_firm_id: Annotated[StrictInt, Field(gt=0)]
+    supplier_firm_id: Annotated[StrictInt, Field(gt=0)]
+    quantity: Annotated[StrictInt, Field(gt=0, le=100_000)]
+    unit_price_cents: Annotated[StrictInt, Field(gt=0, le=1_000_000_000)]
+
+
+class InstallProductionCapital(HouseholdRequest):
+    type: Literal["install_production_capital"]
+    firm_id: Annotated[StrictInt, Field(gt=0)]
+
+
 class SetEducationTimePlan(HouseholdRequest):
     type: Literal["set_education_time_plan"]
     work_minutes: Annotated[StrictInt, Field(ge=0, le=1440)]

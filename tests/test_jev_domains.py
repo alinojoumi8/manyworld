@@ -24,7 +24,7 @@ def domain_config(*domains):
 
 def test_every_registered_command_and_commons_operation_is_classified():
     validate_coverage(VALID_TYPES)
-    assert len(ACTION_DOMAIN) == 108
+    assert len(ACTION_DOMAIN) == 110
     source = Path(__file__).resolve().parents[1] / "world/commons.py"
     method = next(n for n in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
                   if isinstance(n, ast.FunctionDef) and n.name == "act")
