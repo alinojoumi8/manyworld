@@ -9,7 +9,8 @@ import pytest
 from engine.ledger import SYS_COMMODITY
 from engine.lifecycle import Lifecycle
 from engine.project_rights import interests_at, steward_at
-from research.export_bundle import export_bundle, validate_bundle
+from research.cohort_report import cohort_report
+from research.export_bundle import ExportBundleError, export_bundle, validate_bundle
 from research.hashing import canonical_hashes
 from research.household_positions import household_positions
 from run_config import load_config
@@ -174,6 +175,23 @@ def test_simultaneous_owners_and_later_guardian_loss_preserve_original_assets_an
         try:
             if committed is not None:
                 assert canonical_hashes(store)["authoritative_sha256"] == committed
+            if day == 3 and with_property:
+                # Interrupt after the actual second estate and custody loss,
+                # before the day's census is finalized. A partial bundle is
+                # not eligible for a committed cohort report. Resume the same
+                # database, not a regenerated genesis or a new death event.
+                paused = asyncio.run(world.step(pause_after_phase="NIGHT_CLOSE"))
+                assert paused["paused"] == "phase_boundary"
+                assert store.tick == 2 and store.get_meta()["active_tick"] == 3
+                assert store.scalar("SELECT opened_tick FROM estate_cases WHERE deceased_agent_id=?",
+                                    (ids["b"],)) == 3
+                pending = export_bundle(store, tmp_path / "interrupted-export")
+                with pytest.raises(ExportBundleError, match="committed"):
+                    cohort_report(pending, 2)
+                world.close()
+                world = seeded(path, config)
+                e, store = world.economy, world.store
+                assert store.get_meta()["active_tick"] == 3
             asyncio.run(world.step())
             assert store.tick == day and store.get_meta()["active_tick"] is None
             children = [store.scalar("SELECT child_agent_id FROM parent_child_relations WHERE parent_agent_id=? "
@@ -274,8 +292,16 @@ def test_simultaneous_owners_and_later_guardian_loss_preserve_original_assets_an
                     assert store.scalar("SELECT status FROM loans WHERE id=?", (ids["foreign_loan"],)) == "default"
                     equity = e.bank.get(ids["foreign_bank"])["equity_account_id"]
                     assert e.ledger.balance(equity) == -foreign_principal
-                exported = validate_bundle(export_bundle(store, tmp_path / "cohort-export"))
+                bundle = export_bundle(store, tmp_path / "cohort-export")
+                exported = validate_bundle(bundle, database=store)
                 assert exported["tables"]["estate_cases"]["row_count"] == 3
+                for boundary, deaths, gaps in ((1, 0, 0), (2, 2, 0), (3, 1, 2), (4, 0, 2)):
+                    cohorts = cohort_report(bundle, boundary)
+                    assert cohorts["census"]["deaths"] == deaths
+                    assert cohorts["census"]["unassigned_minors"] == gaps
+                    born = [row for row in cohorts["cohorts"] if row["origin"] == "birth"]
+                    assert born == [{"origin": "birth", "birth_year": 0, "age_band": "under_6",
+                                     "people": 2, "unassigned_minors": gaps}]
             for tick, earlier in history.items():
                 assert household_positions(store, tick=tick) == earlier
             history[day] = report

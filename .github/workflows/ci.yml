@@ -354,6 +354,7 @@ jobs:
           -p scripts.pytest_shard
           --ci-shard-index ${{ matrix.shard }}
           --ci-shard-count 4
+          tests/test_cohort_report.py
           tests/test_semantics20_age_boundaries.py
           tests/test_semantics20_cash_offsets.py
           tests/test_semantics20_civic_succession.py
