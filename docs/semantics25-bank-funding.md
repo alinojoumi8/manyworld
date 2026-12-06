@@ -15,6 +15,8 @@ in which **existing** bank cash balances may finance a new loan.
   the supplemented bank can also mobilize spare cash capital against the exact
   reserve shortfall, without crossing that same capital buffer. Uncovered
   shortfalls proceed to the existing liquidity-support and failure path.
+  Outstanding central-bank requests are retired when the floor is met; an
+  approved partial request cannot exceed the remaining live shortfall.
 - Reserve floor: ceiling of the bank's configured reserve requirement times
   projected deposit balances including the proposed loan, plus unpaid clearing
   obligations. Lending is restricted to deposits at the same open bank, in its
@@ -25,6 +27,9 @@ in which **existing** bank cash balances may finance a new loan.
   actual remaining cash can be seized. At firm bankruptcy the existing senior
   bank waterfall may recover additional available cash. Charge-offs use the
   remaining capital cash; report any portion not absorbed by that wallet.
+  Estate settlement retains the pre-existing estate claim and accounting loss
+  treatment (including possible capital deficit), to preserve its recovery
+  contract. A deficit blocks further capital-funded lending or support.
 - Firm repayment capacity: signed settled operating cash flows over the declared
   trailing window (excluding same-day and later entries), scaled to a 30-tick
   payment period. Compare with existing and proposed scheduled debt service.

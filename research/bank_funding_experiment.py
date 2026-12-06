@@ -103,6 +103,7 @@ def run(output):
             world.close()
         world = _open(path, config)
         try:
+            world.restore_prng_state()
             _script(world, baseline)
             while world.store.tick < DAYS:
                 _advance(world)
@@ -113,6 +114,7 @@ def run(output):
             bundle = export_bundle(world.store, root / "exports")
             report["export_contract"] = validate_bundle(bundle, database=world.store)["contract_id"]
             report["interrupted_and_resumed"] = True
+            prng_state = tuple(world.store.get_meta()[field] for field in ("prng_state", "lifecycle_prng_state"))
         finally:
             world.close()
         before = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -131,7 +133,10 @@ def run(output):
             proof = verify_replay(path, replay.store.path)
             if not proof["exact"]:
                 raise RuntimeError(f"recorded funding replay differs: {proof['differences']}")
+            if tuple(replay.store.get_meta()[field] for field in ("prng_state", "lifecycle_prng_state")) != prng_state:
+                raise RuntimeError("recorded funding replay PRNG checkpoint states differ")
             report["replay_exact"] = True
+            report["replay_prng_exact"] = True
         finally:
             replay.close()
         if hashlib.sha256(path.read_bytes()).hexdigest() != before:

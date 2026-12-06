@@ -458,7 +458,7 @@ jobs:
       - name: Install locked dependencies
         run: python -m pip install --require-hashes -r requirements.lock
       - name: Verify funding constraints, repayment, and default accounting
-        run: python -m pytest -q tests/test_semantics25_bank_funding.py
+        run: python -m pytest -q tests/test_semantics25_bank_funding.py tests/test_semantics22_education.py
       - name: Verify paired credit funding, interruption, and exact replay
         run: python -m research.bank_funding_experiment --output "${{ runner.temp }}/mw30-banking"
 

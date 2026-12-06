@@ -318,6 +318,7 @@ const KIND_CODES: Record<string, string> = {
   lolr_granted: "LLRG",
   lolr_denied: "LLRD",
   liquidity_support_requested: "LQSR",
+  liquidity_support_satisfied: "LQSF",
   bank_failure: "BKFL",
   bank_underwriting: "BKUR",
   bank_capital_liquidity_support: "BKLS",

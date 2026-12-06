@@ -143,6 +143,28 @@ class Bank:
                 "capital_cash_cents": self.ledger.balance(bank["equity_account_id"]),
                 "clearing_payable_cents": self.clearing_overdraft_cents(bank_id)}
 
+    def funding_shortfall(self, bank_id: int) -> int:
+        """Current signed reserve-floor shortfall for opt-in funding rules."""
+        bank = self.get(bank_id)
+        return (ceiling_ratio(self.deposits(bank_id), bank["reserve_requirement_bps"])
+                + self.clearing_overdraft_cents(bank_id) - self.reserves(bank_id))
+
+    def resolve_satisfied_liquidity_request(self, tick: int, bank_id: int, *, phase: str) -> bool:
+        """Retire stale distress requests once the live reserve floor is met."""
+        if self.funding_policy is None or self.funding_shortfall(bank_id) > 0:
+            return False
+        with self.store.savepoint("satisfied_liquidity_request"):
+            requests = self.pending_liquidity_requests(bank_id=bank_id, limit=1)
+            if not requests:
+                return False
+            event_id = requests[0]["request_event_id"]
+            self.store.execute("UPDATE liquidity_support_requests SET status='satisfied',decided_tick=? "
+                               "WHERE request_event_id=? AND status='pending'", (tick, event_id))
+            self.store.log_event(tick, "liquidity_support_satisfied", {"bank_id":bank_id,
+                "request_event_id":event_id, "current_shortfall_cents":0}, phase=phase,
+                subject_type="bank", subject_id=bank_id)
+            return True
+
     def capital_liquidity_support(self, tick: int, bank_id: int, shortfall: int) -> int:
         """Use only spare capital cash for the nightly reserve-floor shortfall."""
         policy = self.funding_policy
@@ -159,10 +181,11 @@ class Bank:
             if amount:
                 transaction = self.ledger.transfer(tick, bank["equity_account_id"], bank["reserve_account_id"],
                                                    amount, kind="bank_capital_liquidity_support")
+                settled = self.settle_clearing_overdraft(tick, bank_id)
                 self.store.log_event(tick, "bank_capital_liquidity_support", {
                     "bank_id":bank_id, "requested_shortfall_cents":shortfall, "amount_cents":amount,
                     "capital_floor_cents":floor, "transaction_id":transaction,
-                    "before":before, "after":self.funding_snapshot(bank_id)}, phase="NIGHT_CLOSE",
+                    "settled_clearing_cents":settled, "before":before, "after":self.funding_snapshot(bank_id)}, phase="NIGHT_CLOSE",
                     subject_type="bank", subject_id=bank_id)
             return amount
 
@@ -283,7 +306,11 @@ class Bank:
         due = self.store.query(
             "SELECT * FROM loans WHERE status='active' AND next_due_tick <= ?", (tick,))
         for loan in due:
-            self._process_one_payment(tick, loan)
+            if self.funding_policy is not None:
+                with self.store.savepoint("underwritten_loan_payment"):
+                    self._process_one_payment(tick, loan)
+            else:
+                self._process_one_payment(tick, loan)
 
     def _process_one_payment(self, tick: int, loan) -> None:
         loan_id = int(loan["id"])
@@ -682,6 +709,11 @@ class Bank:
             return {"ok": False, "reason": "liquidity request is missing or already resolved"}
         bank_id = int(request["bank_id"])
         amount = int(request["shortfall_cents"])
+        if self.funding_policy is not None:
+            if self.resolve_satisfied_liquidity_request(tick, bank_id, phase=phase):
+                return {"ok": False, "reason": "liquidity request already satisfied"}
+            # A partial self-funded recovery cannot justify the old larger loan.
+            amount = min(amount, max(0, self.funding_shortfall(bank_id)))
         if amount <= 0:
             return {"ok": False, "reason": "liquidity request has an invalid amount"}
         normalized = str(decision).strip().lower()

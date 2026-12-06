@@ -1461,10 +1461,10 @@ class World:
             )
             shortfall = required - net_reserves
             if self.economy.bank.funding_policy is not None:
-                from engine.bank_funding import ceiling_ratio
-                required = ceiling_ratio(self.economy.bank.deposits(bid), int(b["reserve_requirement_bps"]))
-                shortfall = required - net_reserves
+                shortfall = self.economy.bank.funding_shortfall(bid)
                 shortfall -= self.economy.bank.capital_liquidity_support(tick, bid, shortfall)
+                if shortfall <= 0:
+                    self.economy.bank.resolve_satisfied_liquidity_request(tick, bid, phase="NIGHT_CLOSE")
             if shortfall > 0:
                 supported = False
                 if cb is not None:

@@ -236,3 +236,91 @@ def test_private_underwriting_evidence_stays_in_recorded_artifact(open_world):
     assert _receipt(w) == raw
     assert observer_event_payload("action_rejected", {"action":{"type":"apply_loan", "cash_collateral_cents":1000}}) == {
         "visibility":"private_bank_funding"}
+
+
+def test_firm_exit_does_not_remove_credit_officer_bank_affiliation(open_world):
+    w = open_world(min_firm_debt_service_coverage_bps=0)
+    b = w.economy.bank
+    assert w.store.scalar("SELECT employer_id FROM agents WHERE id=2") == 1
+    w.economy.firms.bankrupt_firm(1, 1)
+    assert w.store.scalar("SELECT employer_id FROM agents WHERE id=2") == 1
+    _, bank, founder = _firm(w, 2)
+    assert bank == 1
+    executor = w.runtime.executor
+    app = executor.execute_action(2, founder, {"type":"apply_loan", "bank_id":bank, "amount":10_000,
+        "as_firm":True, "firm_id":2, "cash_collateral_cents":1000})
+    assert app["ok"], app
+    approved = executor.execute_action(3, 2, {"type":"approve_loan", "application_id":app["application_id"],
+                                               "rate_bps":300, "term_ticks":30})
+    assert approved["ok"], approved
+    assert b.outstanding_loans(bank) == 10_000
+
+
+def test_repayment_releases_capital_and_retires_stale_distress_request(open_world):
+    from .test_lolr_decisions import _model_call
+
+    w = open_world()
+    _operating_sale(w)
+    _, bank, _ = _firm(w)
+    b, l = w.economy.bank, w.economy.ledger
+    assert _loan(w) is not None
+    row = b.get(bank)
+    external = l.system_account(SYS_EXTERNAL)
+    l.transfer(3, row["equity_account_id"], external, l.balance(row["equity_account_id"]) - 1000)
+    l.transfer(3, row["reserve_account_id"], external, 12_000)
+    request = b.request_liquidity_support(3, bank, b.funding_shortfall(bank), phase="NIGHT_CLOSE", source="test")
+    assert b.capital_liquidity_support(3, bank, b.funding_shortfall(bank)) == 0
+    b.process_due_loans(32)
+    assert b.funding_shortfall(bank) == 1000
+    w._bank_liquidity_sweep(32)
+    assert b.funding_shortfall(bank) == 0
+    assert b.pending_liquidity_request(request) is None
+    assert w.store.scalar("SELECT status FROM liquidity_support_requests WHERE request_event_id=?", (request,)) == "satisfied"
+    call = _model_call(w, 33, 1)
+    result = b.decide_liquidity_support(33, 1, request, "deny", call,
+                                       w.economy.central_bank_reserve_acct("USD"), phase="EXECUTION")
+    assert not result["ok"] and b.get(bank)["status"] == "open"
+    assert l.reconcile()[0]
+
+
+def test_stale_partial_distress_approval_is_bounded_by_live_shortfall(open_world):
+    from .test_lolr_decisions import _model_call
+
+    w = open_world("reserves_only")
+    _, bank, _ = _firm(w)
+    b, l = w.economy.bank, w.economy.ledger
+    reserve = b.get(bank)["reserve_account_id"]
+    external = l.system_account(SYS_EXTERNAL)
+    l.transfer(1, reserve, external, 5000)
+    shortfall = b.funding_shortfall(bank)
+    request = b.request_liquidity_support(1, bank, shortfall, phase="NIGHT_CLOSE", source="test")
+    l.transfer(2, external, reserve, shortfall - 100)
+    call = _model_call(w, 2, 1)
+    result = b.decide_liquidity_support(2, 1, request, "approve", call,
+                                       w.economy.central_bank_reserve_acct("USD"), phase="EXECUTION")
+    assert result["ok"] and result["amount_cents"] == 100
+    assert b.funding_shortfall(bank) == 0
+    assert l.reconcile()[0]
+
+
+def test_estate_accounting_preserves_claim_recovery_contract_and_blocks_deficit_lending(open_world):
+    w = open_world()
+    b, l, s = w.economy.bank, w.economy.ledger, w.store
+    agent = 17
+    other = 18
+    account = l.agent_checking_id(agent)
+    bank = s.scalar("SELECT bank_id FROM accounts WHERE id=?", (account,))
+    loan = b.disburse_loan(1, bank, "agent", agent, LoanTerms(10_000, 0, 30), collateral={"cash":1000})
+    assert loan is not None
+    external = l.system_account(SYS_EXTERNAL)
+    equity = b.get(bank)["equity_account_id"]
+    l.transfer(2, equity, external, l.balance(equity)-1000)
+    for wallet in s.query("SELECT id,balance_cents FROM accounts WHERE owner_type='agent' AND owner_id=? AND kind IN ('checking','savings','fx') AND balance_cents>0", (agent,)):
+        l.transfer(2, wallet["id"], external, wallet["balance_cents"])
+    w.economy.lifecycle.settle_death(3, agent)
+    assert tuple(s.query_one("SELECT status,outstanding_cents FROM loans WHERE id=?", (loan,))) == ("default", 0)
+    assert l.balance(equity) == -9000
+    assert b.disburse_loan(4, bank, "agent", other, LoanTerms(1000, 0, 30), collateral={"cash":100}) is None
+    assert _receipt(w)["reason"] == "insufficient_capital_buffer"
+    w.economy.estate_cases.check_invariants()
+    assert l.reconcile()[0]

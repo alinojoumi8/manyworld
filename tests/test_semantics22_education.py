@@ -16,8 +16,11 @@ from .conftest import make_agent, make_bank
 def school_world(store, request):
     overrides = dict(getattr(request, "param", {}))
     semantics = overrides.pop("semantics", 22)
+    teacher_wage = overrides.pop("teacher_wage_cents", 30_000)
     config = {"engine_semantics_version": semantics, "seed": 1,
               "lifecycle": {"birth_annual_prob": 0, "population_mode": "drift"}}
+    if "bank_funding" in overrides:
+        config["bank_funding"] = overrides.pop("bank_funding")
     store.execute("UPDATE run_meta SET config_json=?", (json.dumps(config),))
     e = Economy(store, config, random.Random(1), random.Random(2))
     e.ensure_system_accounts()
@@ -39,7 +42,7 @@ def school_world(store, request):
         "seats": 2, "fee_per_session_cents": 100, "first_tick": 1, "last_tick": 10,
         **overrides})
     e.cognition.award_xp(0, teacher, "labor", 10, "declared-teacher-qualification")
-    job = e.labor.post_job(0, firm, "teacher", 30_000)
+    job = e.labor.post_job(0, firm, "teacher", teacher_wage)
     assert e.labor.hire(0, e.labor.apply_job(0, teacher, job))
     return e, owner, teacher, students, firm, int(program)
 
@@ -634,3 +637,31 @@ def test_school_and_credential_contract_is_cumulative_in_semantics23(school_worl
             "wage":100,"skill_key":"labor","min_level":1,"curriculum_id":curriculum})
     assert job["ok"] and e.labor._education_eligible(actor,job["job_id"])
     assert not e.labor._education_eligible(students[1][0],job["job_id"])
+
+
+@pytest.mark.parametrize("school_world", [{"semantics":25, "fee_per_session_cents":400, "teacher_wage_cents":15_000,
+    "bank_funding":{"regime":"reserves_only", "min_capital_buffer_bps":0,
+                    "min_cash_collateral_bps":0, "firm_cash_flow_window_ticks":30,
+                    "min_firm_debt_service_coverage_bps":10000}}], indirect=True)
+def test_earned_tuition_and_settled_teacher_wages_support_firm_underwriting(school_world):
+    from engine.credit import LoanTerms
+
+    e, _, teacher, students, school, program = school_world
+    execute = ActionExecutor(e)
+    for student, _ in students[:2]:
+        assert _plan(execute, student, f"study-{student}")["ok"]
+        assert _apply(execute, student, program, f"app-{student}")["ok"]
+    _day(e, 1)
+    claim_id = e.store.scalar("SELECT id FROM wage_claims WHERE employee_id=?", (teacher,))
+    gross_paid = e.earned_wages.settle(1, claim_id)
+    assert gross_paid > 0
+    cash_flow = 800 - gross_paid
+    assert cash_flow > 0
+    account = e.store.scalar("SELECT account_id FROM firms WHERE id=?", (school,))
+    bank = e.store.scalar("SELECT bank_id FROM accounts WHERE id=?", (account,))
+    loan = e.bank.disburse_loan(2, bank, "firm", school, LoanTerms(cash_flow, 0, 30))
+    assert loan is not None
+    evidence = json.loads(e.store.scalar("SELECT payload_json FROM events WHERE kind='bank_underwriting' ORDER BY id DESC LIMIT 1"))
+    assert evidence["operating_cash_flow_cents"] == cash_flow
+    assert evidence["scheduled_debt_service_cents"] == cash_flow
+    assert e.ledger.reconcile()[0]
