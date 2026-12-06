@@ -17,6 +17,15 @@ def is_private_education_event(kind, payload):
 def housing_private_action_type(kind, payload):
     if not isinstance(payload, dict):
         return None
+    if kind == "typed_decision":
+        selected = payload.get("selected_candidate")
+        for candidate in payload.get("candidates", []):
+            if isinstance(candidate, dict) and selected is not None and candidate.get("id") == selected:
+                for action in candidate.get("actions", []):
+                    action_type = action.get("type") if isinstance(action, dict) else None
+                    if isinstance(action_type, str) and action_type in HOUSING_PRIVATE_ACTION_TYPES:
+                        return action_type
+        return None
     if kind not in {"action_rejected", "participant_action_queued", "participant_action_replaced",
                     "participant_action_executed", "participant_action_rejected",
                     "external_action_queued", "external_action_executed", "external_action_rejected",

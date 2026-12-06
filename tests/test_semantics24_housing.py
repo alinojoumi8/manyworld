@@ -455,6 +455,12 @@ def test_shared_work_skips_stockout_hall_for_feasible_local_workplace(world):
     e.construction.config["agent_initiation"]=True
     context=e.construction.decision_context(17,5)
     assert context["eligible_actions"][0]["project_id"] == project
+    # An unfundable/material-starved owned home must not hide the feasible shared workplace.
+    home = _propose(world, owner=17, name="stock-starved-owned", funding=50000)["project_id"]
+    assert _terms(world, home, owner=17, units=24, rent=None, key="stock-starved-terms")["ok"]
+    _fund(world, home, owner=17, funding=50000)
+    assert e.construction._work_action(17,5,e.construction._project(home)) is None
+    assert e.construction.decision_context(17,5)["eligible_actions"][0]["project_id"] == project
 
 
 def test_semantics24_city_can_initialize_with_construction_disabled(tmp_path):
@@ -631,3 +637,71 @@ def test_housing_settlement_failure_uses_reconciliation_halt(world, monkeypatch)
     with pytest.raises(ReconciliationError, match="FINALIZE: invalid housing settlement"):
         asyncio.run(world.step())
     assert world.status == "halted"
+
+
+def test_full_audit_rejects_omitted_historical_members_after_migration(world):
+    e, s = world.economy, world.store
+    project = _propose(world)["project_id"]
+    assert _terms(world, project)["ok"]
+    _fund(world, project)
+    assert _work(world, project)["ok"]
+    e.city.establish_effective_presence(5)
+    assert _rent(world, project)["ok"]
+    e.city.finalize_housing(5)
+    s.set_meta(tick=5)
+    e.housing.check_invariants()
+    # A synthetic later migration records origin and destination; historical
+    # eligibility must resolve at day 5 rather than use the current region.
+    s.insert("migrations", agent_id=17, origin_region_id=1, destination_region_id=2,
+             requested_tick=5, completed_tick=6, status="completed", reason="test migration")
+    s.update("agents",17,region_id=None)
+    s.set_meta(tick=6)
+    e.housing.check_invariants()
+    with pytest.raises(ProductionError, match="omits an eligible local household member"):
+        with s.savepoint("corrupt_test_receipt"):
+            s.execute("DROP TRIGGER housing_rent_settlements_immutable")
+            s.execute("UPDATE housing_rent_settlements SET members_json='[]'")
+            e.housing.check_invariants()
+    e.housing.check_invariants()
+
+
+def test_selected_private_typed_decision_anonymizes_public_telemetry(world):
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from server.projections.decisions import build_decision_workspace
+    from server.projections.events import build_events
+    from server.v2_api import install_v2_routes
+
+    s = world.store
+    event = s.log_event(1,"typed_decision",{"status":"selected", "selected_candidate":"rent",
+        "candidates":[{"id":"rent","actions":[{"type":"rent_construction_home","project_id":93,"quoted_rent_cents":311}]}]},
+        phase="EXECUTION",subject_type="agent",subject_id=17)
+    s.set_meta(tick=1)
+    app=FastAPI()
+    install_v2_routes(app,world,SimpleNamespace(hosted_safe=False))
+    with TestClient(app) as client:
+        response=client.get(f"/api/v2/causal/{event}").json()
+        assert response["source_event"]["subject_id"] is None
+        assert response["actions"] == response["outcomes"] == []
+    item=build_events(s,as_of_tick=1,kinds=("typed_decision",))["items"][0]
+    assert item["subject_id"] is None and item["payload"]["action_types"] == []
+    assert build_decision_workspace(s,as_of_tick=1)["items"][0]["agent_id"] is None
+
+
+def test_remote_firm_controller_can_specify_terms_but_cannot_perform_work(world):
+    e,s = world.economy,world.store
+    owner = e.business_control.operator_at(3)
+    project = _action(world,1,owner,"propose_construction","remote-workplace",
+        owner_type="firm",owner_id=3,region_id=1,site_key="remote-workplace",target_place_type="workplace",
+        name="Remote workplace",required_funding_cents=5000,required_work_units=2)["project_id"]
+    other = s.insert("regions", region_key="remote-test",name="Remote",currency_code="USD",population_target=0,
+        specialization_json="[]",x=0.8,y=0.8,legal_ruleset="test")
+    s.update("agents",owner,region_id=other)
+    e.construction.config["agent_initiation"]=True
+    context=e.construction.decision_context(owner,2)
+    action=context["eligible_actions"][0]
+    assert action["type"]=="specify_construction_materials" and action["project_id"]==project
+    assert world.runtime.executor.execute_action(2,owner,action)["ok"]
+    assert e.construction.decision_context(owner,3)["eligible_actions"][0]["type"]=="apply_construction_permit"
+    assert e.construction._work_action(owner,5,e.construction._project(project)) is None

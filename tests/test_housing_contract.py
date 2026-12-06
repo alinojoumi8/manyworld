@@ -86,3 +86,17 @@ def test_v14_cannot_remove_maintained_housing_redactions(tmp_path):
         store.init_run_meta("housing", 1, {"engine_semantics_version": 24})
         with pytest.raises(HashContractError, match="requires hash-contract-v14"):
             export_bundle(store, tmp_path / "exports", contract_path=path)
+
+
+def test_older_contract_cannot_exclude_populated_housing_extension(tmp_path):
+    with closing(Store(str(tmp_path / "legacy-with-new-journal.db"))) as store:
+        store.init_run_meta("legacy", 1, {"engine_semantics_version": 8})
+        store.commit()
+        # Simulate internally inconsistent metadata and storage in a disposable
+        # fixture; a caller-supplied legacy classification must still refuse.
+        store.conn.execute("PRAGMA foreign_keys=OFF")
+        store.conn.execute("INSERT INTO construction_material_terms(project_id,tick,product_key,units_per_work) VALUES (1,0,'stone',1)")
+        contract = load_hash_contract("research/hash-contract-v1.json")
+        contract["excluded_tables"].append("construction_material_terms")
+        with pytest.raises(HashContractError, match="populated housing history requires hash-contract-v14"):
+            verify_hash_contract(store, contract)

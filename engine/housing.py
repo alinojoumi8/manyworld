@@ -431,10 +431,19 @@ class HousingConstruction:
                 if (not membership or not presence or dict(presence) != member or
                         (member["source_type"] == "routine_home" and member["place_id"] != rent["place_id"])):
                     raise ProductionError("paid evening settlement does not match recorded household presence")
-            if tick is not None and tick == boundary:
-                local_members = [r["id"] for r in self.store.query(
-                    "SELECT a.id FROM household_memberships m JOIN agents a ON a.id=m.agent_id "
-                    "WHERE m.household_id=? AND m.left_tick IS NULL AND a.alive=1 AND a.region_id=? ORDER BY a.id",
-                    (rent["household_id"],rent["region_id"]))]
-                if local_members != ids:
-                    raise ProductionError("paid evening settlement omits an eligible local household member")
+            # Membership, life and completed migrations describe the settled
+            # day, even after a later move or death. Never compare old receipts
+            # against today's household or wallet geography.
+            day = rent["tick"]
+            local_members = [r["id"] for r in self.store.query(
+                "SELECT a.id FROM household_memberships m JOIN agents a ON a.id=m.agent_id "
+                "JOIN person_lifecycle l ON l.agent_id=a.id "
+                "WHERE m.household_id=? AND m.joined_tick<=? AND (m.left_tick IS NULL OR m.left_tick>?) "
+                "AND l.origin_tick<=? AND (l.death_tick IS NULL OR l.death_tick>?) "
+                "AND COALESCE((SELECT destination_region_id FROM migrations g WHERE g.agent_id=a.id "
+                "AND g.status='completed' AND g.completed_tick<=? ORDER BY g.completed_tick DESC,g.id DESC LIMIT 1), "
+                "(SELECT origin_region_id FROM migrations g WHERE g.agent_id=a.id AND g.status='completed' "
+                "AND g.completed_tick>? ORDER BY g.completed_tick,g.id LIMIT 1),a.region_id)=? ORDER BY a.id",
+                (rent["household_id"],day,day,day,day,day,day,rent["region_id"]))]
+            if local_members != ids:
+                raise ProductionError("paid evening settlement omits an eligible local household member")

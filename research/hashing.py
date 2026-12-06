@@ -312,9 +312,10 @@ def verify_hash_contract(database: Any, contract: dict | None = None) -> dict:
     for table in sorted((discovered - declared) & PRODUCTION_TABLES):
         if connection.execute(f"SELECT 1 FROM {_quote(table)} LIMIT 1").fetchone() is not None:
             raise HashContractError("populated physical production history requires hash-contract-v13")
-    for table in sorted((discovered - declared) & HOUSING_TABLES):
-        if connection.execute(f"SELECT 1 FROM {_quote(table)} LIMIT 1").fetchone() is not None:
-            raise HashContractError("populated housing history requires hash-contract-v14")
+    if contract.get("id") != "hash-contract-v14":
+        for table in sorted(discovered & HOUSING_TABLES):
+            if connection.execute(f"SELECT 1 FROM {_quote(table)} LIMIT 1").fetchone() is not None:
+                raise HashContractError("populated housing history requires hash-contract-v14")
     missing = sorted(discovered - declared - allowed_extensions)
     stale = sorted(declared - discovered)
     if missing:

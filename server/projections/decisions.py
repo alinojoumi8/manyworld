@@ -1,7 +1,7 @@
 """Read-only decision telemetry; never expose observations or private menus."""
 import json
 
-from .education import PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES, HOUSING_PRIVATE_ACTION_TYPES, housing_private_action_type, private_action_receipt
+from .education import PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES, HOUSING_PRIVATE_ACTION_TYPES, housing_private_action_type, is_private_housing_event, private_action_receipt
 
 
 def decision_summary(payload):
@@ -27,6 +27,8 @@ def decision_summary(payload):
 def observer_event_payload(kind, payload):
     if kind in PRIVATE_EVENT_TYPES:
         return {"visibility": "aggregate_only"}
+    if kind == "typed_decision":
+        return decision_summary(payload)
     housing_action = housing_private_action_type(kind, payload)
     if housing_action:
         return {"action": {"type": housing_action}, "visibility": "private_housing"}
@@ -41,7 +43,7 @@ def observer_event_payload(kind, payload):
                 "cost_usd": sum(c.get("cost_usd", 0) for c in payload.get("calls", []))}
     if kind == "lobbying_activity" and isinstance(payload, dict) and "message_id" in payload:
         return {k: v for k, v in payload.items() if k != "message_id"}
-    return decision_summary(payload) if kind == "typed_decision" else payload
+    return payload
 
 
 def build_decision_workspace(store, *, as_of_tick):
@@ -67,7 +69,11 @@ def build_decision_workspace(store, *, as_of_tick):
         FROM events WHERE kind='bounded_selection' AND tick<=?
         GROUP BY json_extract(payload_json,'$.service') ORDER BY service
         """, (as_of_tick,))]
+    items = []
+    for row in rows:
+        payload = json.loads(row["payload_json"])
+        items.append({"id": row["id"], "tick": row["tick"],
+            "agent_id": None if is_private_housing_event("typed_decision", payload) else row["subject_id"],
+            **decision_summary(payload)})
     return {"total": total, "window": 200, "totals": totals, "totals_scope": "all_decisions_through_as_of_tick",
-        "services": services, "items": [
-        {"id": row["id"], "tick": row["tick"], "agent_id": row["subject_id"],
-         **decision_summary(json.loads(row["payload_json"]))} for row in rows]}
+        "services": services, "items": items}

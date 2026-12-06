@@ -994,6 +994,11 @@ class ConstructionEconomy:
             - int(project["contributed_funding_cents"])
         )
         checking = self.ledger.agent_checking_id(int(agent_id))
+        if self.engine_semantics_version >= 24 and checking is not None:
+            source_currency = self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (checking,))
+            escrow_currency = self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (project["escrow_account_id"],))
+            if source_currency != escrow_currency:
+                return None
         available = self.ledger.balance(checking) if checking is not None else 0
         amount = min(
             remaining,
@@ -1099,7 +1104,8 @@ class ConstructionEconomy:
                     f"construction-permit-{int(permit['id'])}-approve"),
             }
 
-        local_owned = "AND p.region_id=? " if self.engine_semantics_version >= 24 else ""
+        local_owned = ("AND (p.region_id=? OR (p.owner_type='firm' AND p.status IN ('proposed','permitting','funding'))) "
+                       if self.engine_semantics_version >= 24 else "")
         owned_params = (int(agent_id), int(agent_id), int(agent_id))
         if local_owned:
             owned_params += (int(agent["region_id"]),)
@@ -1196,7 +1202,7 @@ class ConstructionEconomy:
                         f"construction-agency-{int(staff['agency_id'])}-hall"),
                 }
 
-        if action is None and owned is None:
+        if action is None and (owned is None or self.engine_semantics_version >= 24):
             local_shared = "AND region_id=? " if self.engine_semantics_version >= 24 else ""
             shared_projects = self.store.conn.execute(
                 "SELECT * FROM construction_projects "
