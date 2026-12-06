@@ -13,7 +13,8 @@ behavior. There is no new schema or change to the hash-contract-v14 table set.
   zero or a synthetic first price. Same-day publication, trades and listing
   changes become visible in the following morning information set.
 - The controller may use the existing `publish_disclosure` action to publish
-  measured facts. The normal scripted founder reviews publication when there
+  measured facts only at the current execution boundary (not a future date).
+  The normal scripted founder reviews publication when there
   is no previous disclosure or it is at least 30 days old; typed and participant
   paths offer the same authorized choice. There is no automatic omniscient
   release. Published cash-per-share is explicitly a stale-able cash heuristic,
@@ -40,7 +41,9 @@ loan and corporate-action journals. It checks primary equity and credit cash
 legs, links each secondary trade directly to its settlement transaction and compares cash journals without treating a secondary sale
 as issuer funding, and reconstructs per-holder quantities. At the terminal
 committed day it compares with the actual cap table, outstanding shares,
-issuer cash and active principal. A missing or contradictory receipt is an
+issuer cash and active principal. It rejects duplicate cash references,
+unrecognized share movements and settlement accounts belonging to other
+holders. A missing or contradictory receipt is an
 error rather than a made-up historical balance. Historical debt reconciliation
 requires the explicit Semantics 25 bank funding contract inherited by the
 rehearsal profile. The private receipt is not a public API or model input. Read a recorded database
@@ -51,8 +54,11 @@ IPO allocation reconciles issued quantity times clearing price to the issuer's
 ledger proceeds. Bankruptcy extinguishes shares and cancels open orders;
 historical snapshots still include the earlier security. The existing cash
 merger closes the target listing, cancels resting orders, verifies the target
-cap table and records exact holder-level consideration/rounding with the
-balanced cash transaction. The underlying target cap table is retained by the
+cap table and records exact holder-level consideration/rounding and ownership
+journal frontiers with the balanced cash transaction. The private receipt
+reconstructs the payout owners at closing, even when a later same-day
+succession changes the retained holdings. Missing settlement accounts fail
+closed rather than silently paying a different owner. The underlying target cap table is retained by the
 existing merger mechanism (it is **not** a continuing publicly tradable asset).
 The receipt does not claim a comprehensive legal acquisition of every target
 asset/liability or that share-price change constitutes real production.

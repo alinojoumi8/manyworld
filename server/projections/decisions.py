@@ -44,7 +44,7 @@ _FIRM_FINANCE_PROVENANCE = {
     "firm_disclosure_published": {"ledger_entry_frontier"},
     "trade": {"trade_id", "transaction_id", "buyer_account_id", "seller_account_id"},
     "vc_funded": {"transaction_id"},
-    "merger_closed": {"settlement_payouts", "closing_shares"},
+    "merger_closed": {"settlement_payouts", "closing_shares", "ownership_frontiers"},
 }
 
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 
-from engine.firm_finance import CASH_FLOW_FIELDS, firm_cash_flow, public_listings
+from engine.firm_finance import CASH_FLOW_FIELDS, DEBT_KINDS, EQUITY_FUNDING_KINDS, firm_cash_flow, public_listings
 from engine.store import Store, load_json
 from engine.semantics import FIRM_FINANCE_SEMANTICS_VERSION
 
@@ -17,9 +17,51 @@ def _assert_firm_leg(store, transaction_id, account_id, tick, kind, amount):
     row = store.query_one("SELECT tick,kind FROM transactions WHERE id=?", (transaction_id,))
     if row is None or (row["tick"], row["kind"]) != (tick, kind):
         raise ValueError(f"missing {kind} transaction {transaction_id}")
-    legs = store.query("SELECT account_id,delta_cents FROM ledger_entries WHERE txn_id=?", (transaction_id,))
-    if sum(r["delta_cents"] for r in legs) or sum(r["delta_cents"] for r in legs if r["account_id"] == account_id) != amount:
+    legs = store.query("SELECT l.account_id,l.delta_cents,a.owner_type,a.owner_id,a.currency_code "
+                       "FROM ledger_entries l JOIN accounts a ON a.id=l.account_id WHERE l.txn_id=?", (transaction_id,))
+    currency_totals = defaultdict(int)
+    for leg in legs:
+        currency_totals[leg["currency_code"]] += leg["delta_cents"]
+    if not legs or any(currency_totals.values()) or sum(r["delta_cents"] for r in legs if r["account_id"] == account_id) != amount:
         raise ValueError(f"{kind} cash mismatch: transaction {transaction_id}")
+    return legs
+
+
+def _owner_matches(store, account, holder_type, holder_id):
+    return bool(store.scalar("SELECT 1 FROM accounts WHERE id=? AND owner_type=? AND owner_id=?", (account, holder_type, holder_id)))
+
+
+def _movement_updates(store, r, firm):
+    """Validate only the recorded ownership contracts implemented by this engine."""
+    qty, kind = r["qty"], r["movement_type"]
+    source = (r["from_holder_type"], r["from_holder_id"])
+    target = (r["to_holder_type"], r["to_holder_id"])
+    if qty <= 0 or target[0] not in {"agent", "system"} or (target[0] == "system" and target[1] != 0):
+        raise ValueError("invalid share movement quantity or holder")
+    if kind in {"founder_issuance", "ipo_primary_issuance"}:
+        if source != (None, None) or target[0] != "agent":
+            raise ValueError("invalid primary share issuance")
+        if kind == "founder_issuance":
+            if (r["reference_type"], r["reference_id"], r["tick"], target[1]) != ("firm", firm["id"], firm["founded_tick"], firm["founder_agent_id"]):
+                raise ValueError("invalid founder issuance reference")
+            if r["amount_cents"] < 0 or (not r["amount_cents"] and r["transaction_id"] is not None):
+                raise ValueError("invalid founder capital receipt")
+        elif r["reference_type"] != "ipo_bid" or r["price_cents"] is None or r["price_cents"] <= 0:
+            raise ValueError("invalid IPO issuance reference")
+        return [(target, qty)]
+    if kind not in {"bootstrap_distribution", "estate_inheritance", "estate_unlisted_sale"}:
+        raise ValueError(f"unsupported share movement type: {kind}")
+    if source[0] != "agent" or source[1] is None:
+        raise ValueError("invalid share transfer source")
+    if kind == "bootstrap_distribution" and (target[0] != "agent" or (r["reference_type"], r["reference_id"], r["tick"], source[1]) != ("genesis", firm["id"], 0, firm["founder_agent_id"])):
+        raise ValueError("invalid genesis distribution reference")
+    if kind == "estate_inheritance" and ((r["reference_type"], r["reference_id"]) != ("deceased_agent", source[1]) or not store.scalar("SELECT 1 FROM estate_share_transfers WHERE movement_id=? AND qty=?", (r["id"], qty))):
+        raise ValueError("invalid estate inheritance reference")
+    if kind == "estate_unlisted_sale" and (target[0] != "agent" or r["reference_type"] != "estate_unlisted_bid" or r["amount_cents"] <= 0 or not store.scalar("SELECT 1 FROM estate_unlisted_sales WHERE movement_id=? AND bid_id=? AND transaction_id=? AND qty=?", (r["id"], r["reference_id"], r["transaction_id"], qty))):
+        raise ValueError("invalid estate sale reference")
+    if kind != "estate_unlisted_sale" and (r["transaction_id"] is not None or r["amount_cents"] != 0):
+        raise ValueError("noncash share transfer has cash consideration")
+    return [(source, -qty), (target, qty)]
 
 
 def firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
@@ -40,40 +82,78 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         raise ValueError("firm does not exist at requested tick")
     account = firm["account_id"]
     positions = defaultdict(int)
+    closing_positions = defaultdict(int)
+    merger = store.query_one("SELECT id,closed_tick,price_cents,acquirer_firm_id FROM mergers WHERE target_firm_id=? AND closed_tick<=? ORDER BY closed_tick,id LIMIT 1", (firm_id, tick))
+    merger_payload = None
+    frontiers = {}
+    if merger:
+        receipt = store.query_one("SELECT id,payload_json FROM events WHERE kind='merger_closed' AND tick=? AND json_extract(payload_json,'$.merger_id')=?", (merger["closed_tick"], merger["id"]))
+        if receipt is None:
+            raise ValueError("merger lacks a closing receipt")
+        merger_payload = load_json(receipt["payload_json"], {})
+        frontiers = merger_payload.get("ownership_frontiers", {})
+        if not isinstance(frontiers, dict) or set(frontiers) != {"share_movements", "funding_rounds", "trades", "events"} or any(type(x) is not int or x < 0 for x in frontiers.values()) or frontiers["events"] >= receipt["id"]:
+            raise ValueError("merger lacks valid ownership frontiers")
+        for table, frontier in frontiers.items():
+            frontier_tick = store.scalar(f"SELECT tick FROM {table} WHERE id=?", (frontier,)) if frontier else 0
+            if frontier_tick is None or frontier_tick > merger["closed_tick"]:
+                raise ValueError("invalid merger ownership frontier")
+
+    def accumulate(table, row, updates):
+        for key, delta in updates:
+            positions[key] += delta
+            if merger and row["tick"] <= merger["closed_tick"] and row["id"] <= frontiers[table]:
+                closing_positions[key] += delta
+
+    primary_transactions = set()
+
+    def claim_primary(tx, at, kind, amount, investor):
+        if tx in primary_transactions or amount <= 0:
+            raise ValueError("duplicate or invalid primary funding transaction")
+        legs = _assert_firm_leg(store, tx, account, at, kind, amount)
+        if len(legs) != 2 or not any(r["account_id"] == account and r["delta_cents"] == amount for r in legs) or not any(r["owner_type"] == "agent" and r["owner_id"] == investor and r["delta_cents"] == -amount for r in legs):
+            raise ValueError("primary funding investor cash mismatch")
+        primary_transactions.add(tx)
+
     actions = []
     founder_issuance = 0
     ipo_shares = 0
     ipo_cash = 0
     for r in store.query("SELECT * FROM share_movements WHERE firm_id=? AND tick<=? ORDER BY id", (firm_id, tick)):
         qty = r["qty"]
-        if qty <= 0:
-            raise ValueError("invalid share movement quantity")
-        if r["from_holder_type"] is not None:
-            positions[(r["from_holder_type"], r["from_holder_id"])] -= qty
-        positions[(r["to_holder_type"], r["to_holder_id"])] += qty
+        accumulate("share_movements", r, _movement_updates(store, r, firm))
         if r["movement_type"] == "founder_issuance":
             founder_issuance += 1
             if r["amount_cents"]:
-                _assert_firm_leg(store, r["transaction_id"], account, r["tick"], "equity_investment", r["amount_cents"])
+                claim_primary(r["transaction_id"], r["tick"], "equity_investment", r["amount_cents"], r["to_holder_id"])
         if r["movement_type"] == "ipo_primary_issuance":
             if r["price_cents"] * qty != r["amount_cents"]:
                 raise ValueError("IPO quantity and consideration mismatch")
-            _assert_firm_leg(store, r["transaction_id"], account, r["tick"], "ipo_subscription", r["amount_cents"])
+            claim_primary(r["transaction_id"], r["tick"], "ipo_subscription", r["amount_cents"], r["to_holder_id"])
+            if not store.scalar("SELECT 1 FROM ipo_bids b JOIN ipo_offerings i ON i.id=b.offering_id WHERE b.id=? AND i.firm_id=? AND b.bidder_agent_id=? AND b.qty_allocated=? AND i.closed_tick=?", (r["reference_id"], firm_id, r["to_holder_id"], qty, r["tick"])):
+                raise ValueError("IPO allocation reference mismatch")
             ipo_shares += qty
             ipo_cash += r["amount_cents"]
         actions.append({"source": f"share_movements:{r['id']}", "tick": r["tick"], "kind": r["movement_type"], "quantity": qty})
     if founder_issuance != 1:
         raise ValueError("exactly one recorded founder issuance is required")
     for r in store.query("SELECT * FROM funding_rounds WHERE firm_id=? AND tick<=? ORDER BY id", (firm_id, tick)):
-        _assert_firm_leg(store, r["transaction_id"], account, r["tick"], "startup_funding", r["amount_cents"])
-        positions[("agent", r["investor_agent_id"])] += r["shares_issued"]
+        claim_primary(r["transaction_id"], r["tick"], "startup_funding", r["amount_cents"], r["investor_agent_id"])
+        if r["shares_issued"] <= 0:
+            raise ValueError("funding round must issue positive shares")
+        accumulate("funding_rounds", r, [(("agent", r["investor_agent_id"]), r["shares_issued"])])
         actions.append({"source": f"funding_rounds:{r['id']}", "tick": r["tick"], "kind": "primary_funding", "quantity": r["shares_issued"], "amount_cents": r["amount_cents"]})
     for r in store.query("SELECT id,tick,payload_json FROM events WHERE kind='vc_funded' AND tick<=? "
                          "AND json_extract(payload_json,'$.firm_id')=? ORDER BY id", (tick, firm_id)):
         p = load_json(r["payload_json"], {})
-        _assert_firm_leg(store, p.get("transaction_id"), account, r["tick"], "vc_investment", p["amount_cents"])
-        positions[("agent", p["vc_agent_id"])] += p["shares_issued"]
+        claim_primary(p.get("transaction_id"), r["tick"], "vc_investment", p["amount_cents"], p["vc_agent_id"])
+        if p["shares_issued"] <= 0:
+            raise ValueError("VC round must issue positive shares")
+        accumulate("events", r, [(("agent", p["vc_agent_id"]), p["shares_issued"])])
         actions.append({"source": f"events:{r['id']}", "tick": r["tick"], "kind": "vc_issuance", "quantity": p["shares_issued"], "amount_cents": p["amount_cents"]})
+    actual_primary = {r["txn_id"] for r in store.query("SELECT DISTINCT l.txn_id,t.kind FROM ledger_entries l JOIN transactions t ON t.id=l.txn_id WHERE l.account_id=? AND l.tick<=?", (account, tick)) if r["kind"] in EQUITY_FUNDING_KINDS}
+    if actual_primary != primary_transactions:
+        raise ValueError("primary funding cash has no matching share issuance")
     # New-semantics fills link directly to their immutable balanced transaction.
     trade_receipts = {}
     for event in store.query("SELECT id,tick,payload_json FROM events WHERE kind='trade' AND tick<=? "
@@ -85,8 +165,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         trade_receipts[trade_id] = (event["tick"], payload)
     transaction_ids = set()
     for r in store.query("SELECT * FROM trades WHERE firm_id=? AND tick<=? ORDER BY id", (firm_id, tick)):
-        positions[("agent", r["buyer_id"])] += r["qty"]
-        positions[("agent", r["seller_id"])] -= r["qty"]
+        accumulate("trades", r, [(("agent", r["buyer_id"]), r["qty"]), (("agent", r["seller_id"]), -r["qty"])])
         observed = trade_receipts.pop(r["id"], None)
         if observed is None:
             raise ValueError("missing share-trade cash receipt")
@@ -99,6 +178,16 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         if tx in transaction_ids or account in (buyer, seller):
             raise ValueError("duplicate settlement or issuer cash in secondary trade")
         transaction_ids.add(tx)
+        if not _owner_matches(store, buyer, "agent", r["buyer_id"]):
+            raise ValueError("trade buyer settlement account ownership mismatch")
+        estate_sale = store.query_one("SELECT o.account_id,o.estate_id,s.transaction_id,s.buyer_account_id,c.deceased_agent_id "
+                                      "FROM estate_security_sales s JOIN estate_security_orders o ON o.id=s.authorization_id "
+                                      "JOIN estate_cases c ON c.id=o.estate_id WHERE s.trade_id=?", (r["id"],))
+        if estate_sale:
+            if (estate_sale["account_id"], estate_sale["deceased_agent_id"], estate_sale["transaction_id"], estate_sale["buyer_account_id"]) != (seller, r["seller_id"], tx, buyer):
+                raise ValueError("trade estate settlement authority mismatch")
+        elif not _owner_matches(store, seller, "agent", r["seller_id"]):
+            raise ValueError("trade seller settlement account ownership mismatch")
         _assert_firm_leg(store, tx, account, r["tick"], "equity_trade", 0)
         expected = Counter([(buyer, -amount), (seller, amount)])
         actual = Counter((leg["account_id"], leg["delta_cents"]) for leg in store.query("SELECT account_id,delta_cents FROM ledger_entries WHERE txn_id=?", (tx,)))
@@ -112,16 +201,19 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         raise ValueError("IPO book does not reconcile to issued shares and proceeds")
     if any(qty < 0 for qty in positions.values()):
         raise ValueError("share journal reconstructed negative ownership")
-    merger = store.query_one("SELECT id,closed_tick,price_cents,acquirer_firm_id FROM mergers WHERE target_firm_id=? AND closed_tick<=? ORDER BY closed_tick,id LIMIT 1", (firm_id, tick))
     if merger:
-        receipt = store.query_one("SELECT id,payload_json FROM events WHERE kind='merger_closed' AND tick=? AND json_extract(payload_json,'$.merger_id')=?", (merger["closed_tick"], merger["id"]))
-        if receipt is None:
-            raise ValueError("merger lacks a closing receipt")
-        payload = load_json(receipt["payload_json"], {})
+        payload = merger_payload
         payouts = payload.get("settlement_payouts")
         if not isinstance(payouts, list) or not payouts or sum(p["quantity"] for p in payouts) != payload.get("closing_shares"):
             raise ValueError("missing reconciled merger ownership receipt")
         closing_shares = payload["closing_shares"]
+        recorded = Counter()
+        for payout in payouts:
+            recorded[(payout["holder_type"], payout["holder_id"])] += payout["quantity"]
+            if not _owner_matches(store, payout["account_id"], payout["holder_type"], payout["holder_id"]):
+                raise ValueError("merger holder settlement account ownership mismatch")
+        if dict(recorded) != {key: qty for key, qty in closing_positions.items() if qty}:
+            raise ValueError("merger payouts do not match ownership at closing frontier")
         allocated = 0
         for index, payout in enumerate(payouts):
             expected = merger["price_cents"] - allocated if index == len(payouts) - 1 else merger["price_cents"] * payout["quantity"] // closing_shares
@@ -174,40 +266,89 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         disclosures.append({"id": row["id"], "event_id": event["id"], "published_tick": row["tick"],
                             "ledger_entry_frontier": frontier, "cash_flow": measured})
     # Credit journal: principal is distinct from cash payments plus interest.
-    principal = {}
-    for r in store.query("SELECT id,principal_cents FROM loans WHERE borrower_type='firm' AND borrower_id=? AND origin_tick<=? ORDER BY id", (firm_id, tick)):
-        principal[r["id"]] = r["principal_cents"]
+    loans = {r["id"]: r for r in store.query(
+        "SELECT l.id,l.principal_cents,l.origin_tick,l.bank_id,b.reserve_account_id,b.equity_account_id "
+        "FROM loans l JOIN banks b ON b.id=l.bank_id WHERE l.borrower_type='firm' "
+        "AND l.borrower_id=? AND l.origin_tick<=? ORDER BY l.id", (firm_id, tick))}
+    principal = {loan: row["principal_cents"] for loan, row in loans.items()}
     if principal and not config.get("bank_funding"):
         raise ValueError("historical credit reconciliation requires the recorded bank funding contract")
+    loan_transactions = set()
+
+    def claim_credit(tx, at, kind, expected):
+        if tx in loan_transactions:
+            raise ValueError("duplicate credit cash transaction")
+        legs = _assert_firm_leg(store, tx, account, at, kind, sum(delta for aid, delta in expected if aid == account))
+        if Counter(expected) != Counter((r["account_id"], r["delta_cents"]) for r in legs):
+            raise ValueError("credit settlement counterparties do not reconcile")
+        loan_transactions.add(tx)
+
     origin_receipts = set()
     for r in store.query("SELECT tick,payload_json FROM events WHERE kind='bank_underwriting' AND tick<=? ORDER BY id", (tick,)):
         p = load_json(r["payload_json"], {})
         loan_id = p.get("loan_id")
         if loan_id not in principal:
             continue
-        if loan_id in origin_receipts or p["amount_cents"] != principal[loan_id]:
+        loan = loans[loan_id]
+        amount = principal[loan_id]
+        if loan_id in origin_receipts or (p["amount_cents"], p["bank_id"], r["tick"]) != (amount, loan["bank_id"], loan["origin_tick"]):
             raise ValueError("loan origination receipt mismatch")
-        _assert_firm_leg(store, p["disbursement_transaction_id"], account, r["tick"], "loan_disburse", principal[loan_id])
+        claim_credit(p["disbursement_transaction_id"], r["tick"], "loan_disburse",
+                     [(account, amount), (loan["reserve_account_id"], -amount)])
         origin_receipts.add(loan_id)
     if origin_receipts != set(principal):
         raise ValueError("missing loan origination receipt")
+    loss_transactions = set()
+    closed_loans = set()
     for r in store.query("SELECT tick,kind,payload_json FROM events WHERE kind IN ('bank_loan_payment','loan_default') AND tick<=? ORDER BY tick,id", (tick,)):
         p = load_json(r["payload_json"], {})
         loan_id = p.get("loan_id")
         if loan_id not in principal:
             continue
+        loan = loans[loan_id]
+        if p["bank_id"] != loan["bank_id"] or r["tick"] < loan["origin_tick"] or loan_id in closed_loans:
+            raise ValueError("credit event has wrong bank, time or closed loan")
         if r["kind"] == "bank_loan_payment":
-            principal[loan_id] -= p["principal_cents"]
-            _assert_firm_leg(store, p["transaction_id"], account, r["tick"], "loan_payment", -p["principal_cents"] - p["interest_cents"])
-            if principal[loan_id] != p["remaining_principal_cents"]:
+            part, interest = p["principal_cents"], p["interest_cents"]
+            if part < 0 or interest < 0 or p["borrower_account_id"] != account:
+                raise ValueError("invalid loan payment components")
+            principal[loan_id] -= part
+            legs = [(account, -part-interest)]
+            if part:
+                legs.append((loan["reserve_account_id"], part))
+            if interest:
+                legs.append((loan["equity_account_id"], interest))
+            claim_credit(p["transaction_id"], r["tick"], "loan_payment", legs)
+            if principal[loan_id] != p["remaining_principal_cents"] or principal[loan_id] < 0:
                 raise ValueError("loan principal after payment does not reconcile")
+            if not principal[loan_id]:
+                closed_loans.add(loan_id)
         else:
-            if principal[loan_id] != p["recovered_cents"] + p["charged_off_cents"]:
+            recovered, charged = p["recovered_cents"], p["charged_off_cents"]
+            absorbed, unabsorbed = p["ledger_charged_off_cents"], p["unabsorbed_loss_cents"]
+            if min(recovered, charged, absorbed, unabsorbed) < 0 or principal[loan_id] != p["outstanding_before_cents"] or principal[loan_id] != recovered + charged or charged != absorbed + unabsorbed:
                 raise ValueError("default principal does not reconcile")
-            if p["recovered_cents"]:
-                _assert_firm_leg(store, p["recovery_transaction_id"], account, r["tick"],
-                                 "bankruptcy_recovery" if p["bankruptcy"] else "collateral_seizure", -p["recovered_cents"])
+            if recovered:
+                claim_credit(p["recovery_transaction_id"], r["tick"],
+                             "bankruptcy_recovery" if p["bankruptcy"] else "collateral_seizure",
+                             [(account, -recovered), (loan["reserve_account_id"], recovered)])
+            elif p["recovery_transaction_id"] is not None:
+                raise ValueError("zero recovery must not claim a cash transaction")
+            if absorbed:
+                tx = p["chargeoff_transaction_id"]
+                if tx in loss_transactions:
+                    raise ValueError("duplicate credit charge-off transaction")
+                legs = _assert_firm_leg(store, tx, loan["equity_account_id"], r["tick"], "loan_loss_chargeoff", -absorbed)
+                if len(legs) != 2 or not any(leg["owner_type"] == "system" and leg["delta_cents"] == absorbed for leg in legs):
+                    raise ValueError("bank charge-off does not reconcile")
+                loss_transactions.add(tx)
+            elif p["chargeoff_transaction_id"] is not None:
+                raise ValueError("zero absorbed loss must not claim a cash transaction")
             principal[loan_id] = 0
+            closed_loans.add(loan_id)
+    actual_credit = {r["txn_id"] for r in store.query("SELECT DISTINCT l.txn_id,t.kind FROM ledger_entries l JOIN transactions t ON t.id=l.txn_id WHERE l.account_id=? AND l.tick<=?", (account, tick)) if r["kind"] in DEBT_KINDS}
+    if actual_credit != loan_transactions:
+        raise ValueError("credit cash has no matching loan receipt")
     terminal = tick == meta["tick"] and meta["active_tick"] is None
     if terminal:
         current = {(r["holder_type"], r["holder_id"]): r["qty"] for r in store.query("SELECT * FROM shares WHERE firm_id=? AND qty<>0", (firm_id,))}

@@ -267,7 +267,8 @@ class StartupLifecycle:
         if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
             if firm["status"] not in {"private", "listed"}:
                 return {"ok": False, "reason": "firm is no longer operating"}
-            if tick < self.store.tick or (self.store.active_tick is not None and tick != self.store.active_tick):
+            active = self.store.active_tick
+            if tick != (active if active is not None else self.store.tick):
                 return {"ok": False, "reason": "disclosure requires the current execution tick"}
         start = max(0, tick - max(1, lookback_ticks) + 1)
         sales = self.store.query(
@@ -478,6 +479,8 @@ class StartupLifecycle:
             allocated += amount
         if not holders:
             legs.append(Leg(target_account, price, "target consideration"))
+        frontiers = ({table: int(self.store.scalar(f"SELECT COALESCE(MAX(id),0) FROM {table}"))
+                      for table in ("share_movements", "funding_rounds", "trades", "events")} if modern else {})
         txn_id = self.ledger.post(tick, "merger_close", legs, memo=f"merger {merger_id}")
         self.store.update("firms", target_id, status="acquired", bankrupt_tick=None)
         if modern:
@@ -487,7 +490,8 @@ class StartupLifecycle:
         self.store.log_event(tick, "merger_closed", {"merger_id": merger_id,
             "acquirer_firm_id": acquirer_id, "target_firm_id": target_id,
             "price_cents": price, "transaction_id": txn_id,
-            **({"settlement_payouts": payouts, "closing_shares": total_shares} if modern else {})}, phase="EXECUTION",
+            **({"settlement_payouts": payouts, "closing_shares": total_shares,
+                "ownership_frontiers": frontiers} if modern else {})}, phase="EXECUTION",
             subject_type="merger", subject_id=merger_id, importance=4.5)
         return {"ok": True, "merger_id": merger_id, "transaction_id": txn_id, "status": "closed"}
 

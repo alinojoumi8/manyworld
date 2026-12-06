@@ -82,6 +82,8 @@ class WorldState:
         self._goods_offers_cache: dict[tuple[int, Optional[str]], list[dict[str, Any]]] = {}
         self._open_jobs_base_cache: dict[Optional[str], list[dict[str, Any]]] = {}
         self._listed_firms_cache: dict[tuple[int, Optional[str]], list[dict[str, Any]]] = {}
+        self._public_listings_snapshot: list[dict[str, Any]] | None = None
+        self._public_firm_finance = int(self.config.get("engine_semantics_version") or 2) >= FIRM_FINANCE_SEMANTICS_VERSION
         self._bank_views_cache: dict[tuple[str, Optional[int], Optional[str]], list[dict[str, Any]]] = {}
         self._metrics_snapshot_cache: dict[int, dict[str, Any]] = {}
         self._insurance_offer_cache: dict[Optional[str], Optional[dict[str, Any]]] = {}
@@ -127,6 +129,7 @@ class WorldState:
         self._goods_offers_cache.clear()
         self._open_jobs_base_cache.clear()
         self._listed_firms_cache.clear()
+        self._public_listings_snapshot = None
         self._bank_views_cache.clear()
         self._metrics_snapshot_cache.clear()
         self._insurance_offer_cache.clear()
@@ -169,6 +172,10 @@ class WorldState:
         narrow_cohort = cohort_list is not None and 0 < len(cohort_list) <= 400
         self.cohort_agent_ids = set(cohort_list) if narrow_cohort else None
         with s.transaction_lock():
+            self._public_firm_finance = (semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION
+                    or int(self.config.get("engine_semantics_version") or 2) >= FIRM_FINANCE_SEMANTICS_VERSION)
+            if self._public_firm_finance:
+                self._public_listings_snapshot = public_listings(s, tick)
             # 1. Latest metric per name (SQLite bare-column MAX() avoids sorting all rows)
             self.latest_metrics = {
                 str(name): float(value)
@@ -992,8 +999,10 @@ class WorldState:
         cached = self._listed_firms_cache.get(key)
         if cached is not None:
             return cached
-        if int(self.config.get("engine_semantics_version", 2)) >= FIRM_FINANCE_SEMANTICS_VERSION:
-            out = public_listings(self.store, tick, currency_code)
+        if self._public_firm_finance:
+            snapshots = (self._public_listings_snapshot if self.tick == int(tick) and self._public_listings_snapshot is not None
+                         else public_listings(self.store, tick))
+            out = [row for row in snapshots if currency_code is None or row["currency_code"] == currency_code]
             self._listed_firms_cache[key] = self.pin_shared_section(out)
             return out
         out = []
