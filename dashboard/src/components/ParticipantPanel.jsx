@@ -148,7 +148,7 @@ export function ParticipantPanel({ participant, act }) {
                   {(field.options || []).map(option => <option key={String(option.value)} value={String(option.value)}>{option.label}</option>)}
                 </select> : <input className="field mt-1" type={field.kind === "number" ? "number" : "text"}
                   aria-labelledby={`participant-label-${field.name}`}
-                  min={field.min} maxLength={field.max_length} value={values[field.name] ?? ""}
+                  min={field.min} max={field.max} maxLength={field.max_length} value={values[field.name] ?? ""}
                   onChange={event => setValues(current => ({ ...current, [field.name]: event.target.value }))} />}
               </div>)}
           </div>

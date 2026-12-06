@@ -22,3 +22,10 @@
   .city-object-list button, .city-object-list input { min-height: 44px; }
   .city-object-list ul { grid-template-columns: 1fr; }
 }
+.city-object-list__housing { padding: 8px; border: 1px solid var(--ops-rule, #647887); }
+.city-object-list__housing h3 { margin: 0; font-size: .95rem; }
+.city-object-list__housing p { font-size: .75rem; margin: 4px 0 8px; }
+.city-object-list__housing-scroll { max-width: 100%; overflow: auto; }
+.city-object-list__housing table { width: 100%; border-collapse: collapse; font-size: .75rem; text-align: left; }
+.city-object-list__housing caption { text-align: left; margin-bottom: 5px; }
+.city-object-list__housing th, .city-object-list__housing td { padding: 6px; border-bottom: 1px solid var(--ops-rule, #647887); }

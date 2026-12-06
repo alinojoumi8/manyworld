@@ -1,0 +1,6 @@
+# Provider-free material-backed construction and explicit rental day contracts.
+extends: production-network-rehearsal.yaml
+engine_semantics_version: 24
+construction:
+  enabled: true
+  agent_initiation: false

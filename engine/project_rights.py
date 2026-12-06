@@ -220,6 +220,10 @@ class ProjectRights:
             "WHERE l.project_id=p.id AND NOT EXISTS (SELECT 1 FROM estate_project_releases r WHERE r.custody_id=c.id))) "
             "ORDER BY p.completed_tick DESC,p.id DESC", (region_id, *people, *people))
         for project in candidates:
+            if self.e.engine_semantics_version >= 24:
+                terms = self.e.housing.terms(project["id"])
+                if terms and terms["daily_rent_cents"] is not None:
+                    continue
             for share in interests_at(self.store, project["id"], enabled=True):
                 if share.get("estate_custody"):
                     if self.e.estate_property.beneficial_people(share["estate_id"]).intersection(people):

@@ -429,18 +429,26 @@ class ProductionNetwork:
             sold = self.store.scalar("SELECT COALESCE(SUM(quantity),0) FROM supplier_orders WHERE supplier_firm_id=? "
                                      "AND status='fulfilled'", (firm_id,))
             retail = self.store.scalar("SELECT COALESCE(SUM(quantity),0) FROM production_retail_sales WHERE firm_id=?", (firm_id,))
-            if site["opening_inventory"] + made - sold - retail != firm["inventory"] or firm["inventory"] < 0:
+            construction_sales = 0
+            if self.e.engine_semantics_version >= 24:
+                construction_sales = self.store.scalar(
+                    "SELECT COALESCE(SUM(quantity),0) FROM construction_material_deliveries WHERE supplier_firm_id=?",
+                    (firm_id,))
+            if site["opening_inventory"] + made - sold - retail - construction_sales != firm["inventory"] or firm["inventory"] < 0:
                 raise ProductionError("finished inventory does not reconcile")
             if site["resource_units"] is not None and made > site["resource_units"]:
                 raise ProductionError("finite resource reserve exhausted")
             if tick is None:
                 stock = site["opening_inventory"]
+                additional_sales = (" UNION ALL SELECT tick,-quantity FROM construction_material_deliveries "
+                                    "WHERE supplier_firm_id=?" if self.e.engine_semantics_version >= 24 else "")
+                stock_parameters = (firm_id, firm_id, firm_id) + ((firm_id,) if additional_sales else ())
                 for day in self.store.query(
                     "SELECT tick,SUM(delta) AS delta FROM ("
                     "SELECT tick,produced_units AS delta FROM production_batches WHERE firm_id=? UNION ALL "
                     "SELECT tick,-quantity FROM supplier_orders WHERE supplier_firm_id=? AND status='fulfilled' UNION ALL "
-                    "SELECT tick,-quantity FROM production_retail_sales WHERE firm_id=?) "
-                    "GROUP BY tick ORDER BY tick",(firm_id,firm_id,firm_id)):
+                    "SELECT tick,-quantity FROM production_retail_sales WHERE firm_id=?" + additional_sales +
+                    ") GROUP BY tick ORDER BY tick", stock_parameters):
                     stock += day["delta"]
                     if stock < 0:
                         raise ProductionError("historical finished stock is negative")
@@ -592,6 +600,10 @@ class ProductionNetwork:
         made = total("SELECT COALESCE(SUM(produced_units),0) FROM production_batches WHERE firm_id=? AND tick<=?", (firm_id,tick))
         sold = total("SELECT COALESCE(SUM(quantity),0) FROM supplier_orders WHERE supplier_firm_id=? AND status='fulfilled' AND tick<=?", (firm_id,tick))
         retail = total("SELECT COALESCE(SUM(quantity),0) FROM production_retail_sales WHERE firm_id=? AND tick<=?", (firm_id,tick))
+        construction_sales = 0
+        if self.e.engine_semantics_version >= 24:
+            construction_sales = total("SELECT COALESCE(SUM(quantity),0) FROM construction_material_deliveries "
+                                       "WHERE supplier_firm_id=? AND tick<=?", (firm_id,tick))
         keys = self.recipe(firm_id)
         stocks = {key: sum(lot["remaining"] for lot in self._lots(firm_id,key,tick)) for key in keys}
         capital = None
@@ -610,10 +622,11 @@ class ProductionNetwork:
             "ORDER BY product_key,supplier_firm_id,currency_code", (firm_id,tick))]
         return {"firm_id":firm_id,"as_of_tick":tick,"product_key":site["product_key"],
                 "currency_code":self.e.firms.get(firm_id)["currency_code"],
-                "recipe":keys,"material_stock":stocks,"finished_stock_units":site["opening_inventory"]+made-sold-retail,
+                "recipe":keys,"material_stock":stocks,"finished_stock_units":site["opening_inventory"]+made-sold-retail-construction_sales,
                 "resource_remaining_units":None if site["resource_units"] is None else site["resource_units"]-made,
                 "capital":capital,"batch":dict(batch) if batch else None,"suppliers":suppliers,
-                "produced_to_date":made,"supplier_sales_to_date":sold,"retail_sales_to_date":retail}
+                "produced_to_date":made,"supplier_sales_to_date":sold,"retail_sales_to_date":retail,
+                **({"construction_sales_to_date":construction_sales} if self.e.engine_semantics_version >= 24 else {})}
 
     def decision_context(self, actor_id, tick):
         if not self.enabled:

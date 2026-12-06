@@ -85,6 +85,8 @@ _WORLD_ACTIONS: tuple[tuple[str, str, int], ...] = (
     ("post_qualified_job", "employment", 22),
     ("purchase_production_input", "production", 23),
     ("install_production_capital", "production", 23),
+    ("specify_construction_materials", "construction", 24),
+    ("rent_construction_home", "construction", 24),
 )
 
 _COMMONS_ACTIONS: tuple[tuple[str, str, bool], ...] = (

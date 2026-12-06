@@ -44,6 +44,7 @@ export function buildParticipantAction(descriptor, values) {
   if ((descriptor.variant || "default") !== "default") action.variant = descriptor.variant;
   for (const field of descriptor.fields || []) {
     const raw = field.kind === "hidden" ? field.default : values[field.name];
+    if (field.kind === "number" && field.required === false && (raw === "" || raw == null)) continue;
     assignNested(action, actionPath(field), field.kind === "number" ? Number(raw) : raw);
   }
   return action;

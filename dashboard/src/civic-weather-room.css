@@ -3128,11 +3128,13 @@ body::before {
 }
 
 .civic-city--world-os .civic-city__lens-empty h3,
-.civic-city__facts > .civic-city__ownership-fact {
+.civic-city__facts > .civic-city__ownership-fact,
+.civic-city__facts > .civic-city__wide-fact {
   grid-column: 1 / -1;
 }
 
-.civic-city__facts > .civic-city__ownership-fact dd {
+.civic-city__facts > .civic-city__ownership-fact dd,
+.civic-city__facts > .civic-city__wide-fact dd {
   white-space: normal;
   overflow: visible;
   text-overflow: clip;

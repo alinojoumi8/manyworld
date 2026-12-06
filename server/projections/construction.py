@@ -200,6 +200,8 @@ def _raw_projects(store, tick: int) -> list[dict[str, Any]]:
         )
     }
     output: list[dict[str, Any]] = []
+    housing_semantics = int(json.loads(store.scalar("SELECT config_json FROM run_meta WHERE id=1", default="{}") or "{}")
+                            .get("engine_semantics_version", 1)) >= 24
     for row in rows:
         aggregate = totals.get(int(row["id"]), {})
         funding = int(aggregate.get("funding_cents") or 0)
@@ -275,8 +277,25 @@ def _raw_projects(store, tick: int) -> list[dict[str, Any]]:
             if row.get("place_id") is not None and status == "completed"
             else None
         )
+        material_contract = None
+        if exact and housing_semantics:
+            terms = store.query_one(
+                "SELECT t.*,a.currency_code FROM construction_material_terms t "
+                "JOIN construction_projects p ON p.id=t.project_id JOIN accounts a ON a.id=p.escrow_account_id "
+                "WHERE t.project_id=? AND t.tick<=?", (row["id"],tick))
+            if terms:
+                updated_tick = max(updated_tick, int(terms["tick"]))
+                delivery = store.query_one(
+                    "SELECT COALESCE(SUM(d.quantity),0) AS units,COALESCE(SUM(d.quantity*d.unit_price_cents),0) AS paid "
+                    "FROM construction_material_deliveries d JOIN construction_contributions c ON c.id=d.contribution_id "
+                    "WHERE c.project_id=? AND d.tick<=?", (row["id"],tick))
+                material_contract = {"product_key":terms["product_key"],"currency_code":terms["currency_code"],
+                    "required_units":terms["units_per_work"]*row["required_work_units"],
+                    "consumed_units":delivery["units"],"supplier_paid_cents":delivery["paid"],
+                    "daily_rent_cents":terms["daily_rent_cents"]}
         output.append({
             "project_id": int(row["id"]),
+            **({"material_contract": material_contract} if material_contract is not None else {}),
             "project_key": str(row["project_key"]),
             "name": str(row["name"]),
             "target_place_type": str(row["target_place_type"]),
@@ -417,10 +436,34 @@ def construction_projects_as_of(
     )
 
 
+def housing_supply_as_of(store, tick: int) -> list[dict[str, Any]] | None:
+    """Only regional historic totals; never publish a renter or rental-account link."""
+    config = json.loads(store.scalar("SELECT config_json FROM run_meta WHERE id=1", default="{}") or "{}")
+    if int(config.get("engine_semantics_version", 1)) < 24 or not config.get("construction", {}).get("enabled"):
+        return None
+    return [dict(row) for row in store.query(
+        "SELECT p.region_id,a.currency_code,COUNT(*) AS completed_rental_homes,"
+        "COUNT(r.id) AS paid_household_days,"
+        "COALESCE(SUM(r.amount_cents),0) AS settled_rent_cents,"
+        "COUNT(*)-COUNT(r.id) AS unbooked_homes,"
+        "SUM(CASE WHEN EXISTS (SELECT 1 FROM effective_presence ep WHERE ep.tick=? "
+        "AND ep.place_id=p.place_id AND ep.slot='evening' AND EXISTS "
+        "(SELECT 1 FROM household_memberships m WHERE m.household_id=r.household_id "
+        "AND m.agent_id=ep.agent_id AND m.joined_tick<=ep.tick AND (m.left_tick IS NULL OR m.left_tick>ep.tick))) "
+        "THEN 1 ELSE 0 END) AS occupied_homes "
+        "FROM construction_material_terms t JOIN construction_projects p ON p.id=t.project_id "
+        "JOIN accounts a ON a.id=p.escrow_account_id "
+        "LEFT JOIN housing_rent_days r ON r.project_id=p.id AND r.tick=? "
+        "WHERE t.daily_rent_cents IS NOT NULL AND p.completed_tick<=? "
+        "GROUP BY p.region_id,a.currency_code ORDER BY p.region_id,a.currency_code",
+        (tick,tick,tick))]
+
+
 def build_construction_projects(
     store, *, as_of_tick: int, project_kind: str = "all",
     status: str = "all", after: int = 0, limit: int = 100,
 ) -> dict[str, Any]:
+    housing_supply = housing_supply_as_of(store, int(as_of_tick))
     projects = construction_projects_as_of(store, as_of_tick=int(as_of_tick))
     filtered = [
         item for item in projects
@@ -457,6 +500,7 @@ def build_construction_projects(
             "measurement": "stored_work_units",
             "percentages_invented": False,
         },
+        **({"housing_supply": housing_supply} if housing_supply is not None else {}),
         "privacy": {
             "peripheral_private_homes": "aggregated_by_region_status_and_stage",
             "reversible_private_links_omitted": True,

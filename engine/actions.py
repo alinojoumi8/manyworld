@@ -84,6 +84,8 @@ EDUCATION_ACTION_TYPES = {"set_education_time_plan", "enroll_education", "withdr
 VALID_TYPES |= EDUCATION_ACTION_TYPES
 PRODUCTION_ACTION_TYPES = {"purchase_production_input", "install_production_capital"}
 VALID_TYPES |= PRODUCTION_ACTION_TYPES
+HOUSING_ACTION_TYPES = {"specify_construction_materials", "rent_construction_home"}
+VALID_TYPES |= HOUSING_ACTION_TYPES
 
 COMMUNICATION_TYPES = {"send_message", "reply_message", "forward_message"}
 _ACTION_PROVENANCE_FIELDS = {
@@ -296,6 +298,7 @@ class ActionExecutor:
         elif (self.engine_semantics_version >= 8 and atype in VALID_TYPES
                 and not (atype in EDUCATION_ACTION_TYPES and self.engine_semantics_version < 22)
                 and not (atype in PRODUCTION_ACTION_TYPES and self.engine_semantics_version < 23)
+                and not (atype in HOUSING_ACTION_TYPES and self.engine_semantics_version < 24)
                 and not (atype in ESTATE_BID_TYPES
                          and (self.engine_semantics_version < 20
                               or not self.e.packs.is_enabled("estates")))):
@@ -354,6 +357,7 @@ class ActionExecutor:
                 or (atype == "set_time_plan" and self.engine_semantics_version < 18)
                 or (atype in EDUCATION_ACTION_TYPES and self.engine_semantics_version < 22)
                 or (atype in PRODUCTION_ACTION_TYPES and self.engine_semantics_version < 23)
+                or (atype in HOUSING_ACTION_TYPES and self.engine_semantics_version < 24)
                 or (atype in ESTATE_BID_TYPES
                     and (self.engine_semantics_version < 20
                          or not self.e.packs.is_enabled("estates")))
@@ -460,12 +464,15 @@ class ActionExecutor:
                     result = handler(tick, actor_id, action, phase)
                 if purchase_audit is not None:
                     purchase_audit.complete_purchase(proposal_id, result)
-                # Only the new construction contract has durable accepted receipts.
                 # A receipt retry is auditable, but is not a second economic action.
                 idempotent_retry = (
                     self.engine_semantics_version >= 13
                     and atype in ({"construct_building", "cancel_urban_construction", "demolish_building"} | EDUCATION_ACTION_TYPES | PRODUCTION_ACTION_TYPES)
                     and result.get("idempotent_retry") is True
+                ) or (
+                    self.engine_semantics_version >= 24
+                    and atype in HOUSING_ACTION_TYPES
+                    and result.get("idempotent") is True
                 )
                 if (self.engine_semantics_version >= 11 and result.get("ok")
                         and not idempotent_retry and atype not in (EDUCATION_ACTION_TYPES | PRODUCTION_ACTION_TYPES)):
@@ -1019,6 +1026,16 @@ class ActionExecutor:
             str(action["decision"]),
             str(action["reason_code"]),
         )
+
+    def _do_specify_construction_materials(self, tick, actor_id, action, phase) -> dict:
+        if phase != "EXECUTION":
+            return {"ok": False, "reason": "construction contracts require EXECUTION"}
+        return self.e.housing.specify(tick, actor_id, action)
+
+    def _do_rent_construction_home(self, tick, actor_id, action, phase) -> dict:
+        if phase != "EXECUTION":
+            return {"ok": False, "reason": "rent contracts require EXECUTION"}
+        return self.e.housing.rent(tick, actor_id, action)
 
     def _do_propose_construction(self, tick, actor_id, action, phase) -> dict:
         return self.e.construction.propose(tick, actor_id, action)
