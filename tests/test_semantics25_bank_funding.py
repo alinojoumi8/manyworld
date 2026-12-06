@@ -160,7 +160,7 @@ def test_application_keeps_pledge_and_requires_requested_bank_officer(open_world
     def action(actor, tick, kind, **kwargs):
         return executor.execute_action(tick, actor, {"type":kind, **kwargs})
     app = action(founder, 2, "apply_loan", bank_id=bank, amount=10_000,
-                 as_firm=True, firm_id=1, cash_collateral_cents=1000, purpose="working capital")
+                 as_firm=True, firm_id=1, cash_collateral_cents=2500, purpose="working capital")
     assert app["ok"], app
     app_id = app["application_id"]
     assert not action(3, 2, "deny_loan", application_id=app_id)["ok"]
@@ -169,7 +169,7 @@ def test_application_keeps_pledge_and_requires_requested_bank_officer(open_world
     result = action(2, 3, "approve_loan", application_id=app_id, rate_bps=300, term_ticks=30)
     assert result["ok"], result
     assert _receipt(w)["application_id"] == app_id
-    assert _receipt(w)["requested_cash_collateral_cents"] == 1000
+    assert _receipt(w)["requested_cash_collateral_cents"] == 2500
     assert w.economy.ledger.reconcile()[0]
 
 
@@ -425,6 +425,8 @@ def test_bank_snapshots_redacted_from_event_and_causal_routes(open_world):
             assert "payload_json" not in source
             assert source["payload"] == projected[row["id"]]["payload"]
             assert not ({"before", "after", "bank_after", "capital_cash_cents"} & source["payload"].keys())
+            if row["kind"] == "bank_capital_liquidity_support":
+                assert source["payload"] == {"bank_id":bank, "visibility":"private_bank_funding"}
             assert json.loads(s.scalar("SELECT payload_json FROM events WHERE id=?", (row["id"],))) == raw
         assert client.get(f"/api/v2/causal/{legacy_id}").json()["source_event"]["payload"] == legacy
 
@@ -450,3 +452,54 @@ def test_opt_in_native_options_and_scripted_founder_use_own_bank_and_pledge(open
     scripted = [action for action in founder_decision(context)["actions"] if action["type"] == "apply_loan"]
     assert len(scripted) == 1 and scripted[0]["bank_id"] == bank
     assert scripted[0]["cash_collateral_cents"] == (scripted[0]["amount"]+9)//10
+    context["my_firm"].update(cash=1000, payroll=30_000, is_private=True,
+                              has_pending_loan=False, has_recent_loan_application=False, has_pending_pitch=False)
+    fallback = founder_decision(context)["actions"]
+    assert not any(action["type"] == "apply_loan" for action in fallback)
+    assert any(action["type"] == "pitch_vc" for action in fallback)
+
+
+def test_deposit_transfer_support_is_not_mistaken_for_nightly_floor_request(open_world):
+    from .conftest import make_agent
+    from .test_lolr_decisions import _model_call
+
+    w = open_world()
+    b, l, s = w.economy.bank, w.economy.ledger, w.store
+    actor, _ = make_agent(w.economy, 2, "Transfer customer", cash=1000)
+    reserve = b.get(2)["reserve_account_id"]
+    l.transfer(1, l.system_account(SYS_EXTERNAL), reserve, 200)
+    assert b.funding_shortfall(2) == -100
+    action = {"type":"move_deposits", "to_bank_id":1, "amount":500}
+    rejected = w.runtime.executor.execute_action(1, actor, action)
+    assert rejected["reason"] == "liquidity_support_pending", rejected
+    request = rejected["request_event_id"]
+    pending = b.pending_liquidity_request(request)
+    assert pending["required_outflow_cents"] == 500
+    assert pending["shortfall_cents"] == 300
+    w._bank_liquidity_sweep(1)
+    assert b.pending_liquidity_request(request) is not None
+    call = _model_call(w, 2, 1)
+    approved = b.decide_liquidity_support(2, 1, request, "approve", call,
+                                         w.economy.central_bank_reserve_acct("USD"), phase="EXECUTION")
+    assert approved["ok"] and approved["amount_cents"] == 300
+    assert b.can_settle_outflow(2, 500)
+    assert w.runtime.executor.execute_action(2, actor, action)["ok"]
+    assert s.scalar("SELECT COUNT(*) FROM transactions WHERE kind='deposit_move'") == 1
+    assert l.reconcile()[0]
+
+
+def test_opt_in_interbank_donor_retains_its_actual_configured_floor(open_world):
+    from .conftest import make_agent
+
+    w = open_world("reserves_only")
+    b, l, s = w.economy.bank, w.economy.ledger, w.store
+    make_agent(w.economy, 2, "Bank 2 customer", cash=1000)
+    s.update("banks", 2, reserve_requirement_bps=2000)
+    reserve = b.get(2)["reserve_account_id"]
+    l.transfer(1, l.system_account(SYS_EXTERNAL), reserve, 200)
+    assert b.funding_shortfall(2) == 0
+    assert b.attempt_liquidity_support(1, 1, 500, w.economy.central_bank_reserve_acct("USD"),
+                                       require_authorized_decision=True) is None
+    assert l.balance(reserve) == 200
+    assert s.scalar("SELECT COUNT(*) FROM transactions WHERE kind='interbank_loan'") == 0
+    assert l.reconcile()[0]

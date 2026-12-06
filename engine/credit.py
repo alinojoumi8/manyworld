@@ -149,13 +149,21 @@ class Bank:
         return (ceiling_ratio(self.deposits(bank_id), bank["reserve_requirement_bps"])
                 + self.clearing_overdraft_cents(bank_id) - self.reserves(bank_id))
 
+    def live_liquidity_shortfall(self, request: dict) -> int:
+        bank_id = request["bank_id"]
+        if request["source"] == "deposit_transfer":
+            # The outflow, not the overnight reserve floor, is the obligation.
+            required = request.get("required_outflow_cents", request["reserves_cents"] + request["shortfall_cents"])
+            return required - (self.reserves(bank_id) - self.clearing_overdraft_cents(bank_id))
+        return self.funding_shortfall(bank_id)
+
     def resolve_satisfied_liquidity_request(self, tick: int, bank_id: int, *, phase: str) -> bool:
-        """Retire stale distress requests once the live reserve floor is met."""
-        if self.funding_policy is None or self.funding_shortfall(bank_id) > 0:
+        """Retire a distress request only when its specific live need is met."""
+        if self.funding_policy is None:
             return False
         with self.store.savepoint("satisfied_liquidity_request"):
             requests = self.pending_liquidity_requests(bank_id=bank_id, limit=1)
-            if not requests:
+            if not requests or self.live_liquidity_shortfall(requests[0]) > 0:
                 return False
             event_id = requests[0]["request_event_id"]
             self.store.execute("UPDATE liquidity_support_requests SET status='satisfied',decided_tick=? "
@@ -479,7 +487,8 @@ class Bank:
             self, tick: int, bank_id: int, shortfall_cents: int,
             central_bank_reserve_acct: int, lolr_decider=None, *,
             require_authorized_decision: bool = False,
-            phase: str = "NIGHT_CLOSE", source: str = "night_close") -> Optional[bool]:
+            phase: str = "NIGHT_CLOSE", source: str = "night_close",
+            required_outflow_cents: int | None = None) -> Optional[bool]:
         """Try interbank support, then resolve or queue a central-bank request.
 
         Legacy callers still receive a boolean and retain the historical
@@ -516,7 +525,9 @@ class Bank:
             "WHERE ob.id<>? AND ob.status='open' AND reserve.currency_code=? "
             "ORDER BY ob.id", (bank_id, currency_code))
         for ob in others:
-            surplus = self.reserves(int(ob["id"])) - self.deposits(int(ob["id"])) // 10
+            donor = int(ob["id"])
+            surplus = (-self.funding_shortfall(donor) if self.funding_policy is not None else
+                       self.reserves(donor) - self.deposits(donor) // 10)
             lend = min(shortfall_cents, max(0, surplus))
             if lend > 0:
                 self.ledger.transfer(tick, int(ob["reserve_account_id"]), reserve_acct, lend,
@@ -534,7 +545,8 @@ class Bank:
         solvent = (net_reserves + self.outstanding_loans(bank_id)) >= self.deposits(bank_id)
         if require_authorized_decision:
             request_event_id = self.request_liquidity_support(
-                tick, bank_id, shortfall_cents, phase=phase, source=source)
+                tick, bank_id, shortfall_cents, phase=phase, source=source,
+                required_outflow_cents=required_outflow_cents)
             if not staffed:
                 request = self.pending_liquidity_request(request_event_id)
                 if request is not None:
@@ -562,7 +574,7 @@ class Bank:
 
     def request_liquidity_support(
             self, tick: int, bank_id: int, shortfall_cents: int, *,
-            phase: str, source: str) -> int:
+            phase: str, source: str, required_outflow_cents: int | None = None) -> int:
         """Persist one immutable, bounded distress request per open bank."""
         existing = self.store.scalar(
             "SELECT request_event_id FROM liquidity_support_requests "
@@ -587,6 +599,8 @@ class Bank:
                     "loan_assets_cents": loan_assets,
                     "solvent": (net_reserves + loan_assets) >= deposits,
                     "source": str(source)[:40],
+                    **({"required_outflow_cents":required_outflow_cents} if self.funding_policy is not None
+                       and source == "deposit_transfer" and required_outflow_cents is not None else {}),
                 }, phase=phase, subject_type="bank", subject_id=int(bank_id),
                 importance=4.0)
             self.store.insert(
@@ -635,6 +649,8 @@ class Bank:
                 "loan_assets_cents": int(payload.get("loan_assets_cents", 0)),
                 "solvent": bool(payload.get("solvent", False)),
                 "source": str(payload.get("source", "")),
+                **({"required_outflow_cents":int(payload["required_outflow_cents"])}
+                   if "required_outflow_cents" in payload else {}),
             })
         return pending
 
@@ -713,7 +729,7 @@ class Bank:
             if self.resolve_satisfied_liquidity_request(tick, bank_id, phase=phase):
                 return {"ok": False, "reason": "liquidity request already satisfied"}
             # A partial self-funded recovery cannot justify the old larger loan.
-            amount = min(amount, max(0, self.funding_shortfall(bank_id)))
+            amount = min(amount, max(0, self.live_liquidity_shortfall(request)))
         if amount <= 0:
             return {"ok": False, "reason": "liquidity request has an invalid amount"}
         normalized = str(decision).strip().lower()

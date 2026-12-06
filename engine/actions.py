@@ -768,13 +768,16 @@ class ActionExecutor:
         # Liquidity check on the source bank — this is where a run bites.
         if from_bank and not self.e.bank.can_settle_outflow(from_bank, amount):
             shortfall = amount - self.e.bank.reserves(from_bank)
+            if self.e.bank.funding_policy is not None:
+                shortfall += self.e.bank.clearing_overdraft_cents(from_bank)
             cb = self.e.central_bank_reserve_acct(source_currency)
             supported = False
             if cb is not None:
                 supported = self.e.bank.attempt_liquidity_support(
                     tick, from_bank, shortfall, cb,
                     require_authorized_decision=self.engine_semantics_version >= 6,
-                    phase=phase, source="deposit_transfer")
+                    phase=phase, source="deposit_transfer",
+                    required_outflow_cents=amount if self.e.bank.funding_policy is not None else None)
             if supported is None:
                 pending = self.e.bank.pending_liquidity_requests(
                     bank_id=from_bank, limit=1)

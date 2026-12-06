@@ -15,8 +15,10 @@ in which **existing** bank cash balances may finance a new loan.
   the supplemented bank can also mobilize spare cash capital against the exact
   reserve shortfall, without crossing that same capital buffer. Uncovered
   shortfalls proceed to the existing liquidity-support and failure path.
-  Outstanding central-bank requests are retired when the floor is met; an
-  approved partial request cannot exceed the remaining live shortfall.
+  Outstanding nightly central-bank requests are retired only when the floor
+  is met; deposit-transfer requests retain their separately recorded outflow.
+  Approved partial support cannot exceed the specific remaining shortfall,
+  and interbank donors retain their own declared reserve floor.
 - Reserve floor: ceiling of the bank's configured reserve requirement times
   projected deposit balances including the proposed loan, plus unpaid clearing
   obligations. Lending is restricted to deposits at the same open bank, in its
@@ -40,7 +42,8 @@ in which **existing** bank cash balances may finance a new loan.
 - Record the underwriting inputs, decision and reason; approval records the
   loan and funding/disbursement transaction references. Borrower cash and
   account evidence remains in the local recorded research artifact, not the
-  observer event payload; private bank snapshots are similarly redacted.
+  observer event payload; private bank snapshots and capital-support cash
+  amounts are similarly redacted.
   Existing transaction and
   event tables are already part of canonical replay/hash contract v14, so there
   is no new schema or reinterpretation of historical history.
