@@ -40,16 +40,17 @@ def cohort_report(bundle: str | Path, tick: int, *, database=None,
             WHERE p.agent_id IS NULL OR a.id IS NULL OR p.origin_tick IS DISTINCT FROM a.arrived_tick
             OR p.death_tick IS DISTINCT FROM a.died_tick OR (p.death_tick IS NULL) IS DISTINCT FROM (a.alive=1)
             OR p.origin NOT IN ('genesis','birth','arrival','engine_created') OR p.origin IS NULL
-            OR p.birth_tick>p.origin_tick OR p.origin_tick>?
+            OR p.birth_tick>p.origin_tick OR p.origin_tick>? OR p.death_tick>?
             OR (p.origin='genesis' AND p.origin_tick<>0)
             OR (p.origin='birth' AND (p.birth_tick<>p.origin_tick OR p.birth_key IS NULL OR p.legacy_dependents<>0))
             OR (p.origin<>'birth' AND p.birth_key IS NOT NULL)
             OR (a.alive=1 AND a.age IS DISTINCT FROM ((? - p.birth_tick) // 365)) LIMIT 1""",
-                                 [meta[0][0], meta[0][0]]).fetchone()
+                                 [meta[0][0]]*3).fetchone()
         missing_parent = reader.execute("""SELECT 1 FROM person_lifecycle p WHERE p.origin='birth'
             AND NOT EXISTS (SELECT 1 FROM parent_child_relations r JOIN person_lifecycle a
             ON a.agent_id=r.parent_agent_id WHERE r.child_agent_id=p.agent_id
             AND r.formed_tick=p.birth_tick AND a.origin_tick<=r.formed_tick
+            AND p.birth_key=concat('birth:', r.formed_tick, ':', r.parent_agent_id)
             AND (r.formed_tick-a.birth_tick)//365>=18
             AND (a.death_tick IS NULL OR a.death_tick>=r.formed_tick)) LIMIT 1""").fetchone()
         if invalid or missing_parent:

@@ -67,18 +67,22 @@ def test_legacy_export_cannot_invent_persistent_people(tmp_path):
 
 
 @pytest.mark.parametrize("corruption,match", [
-    ("UPDATE population_census SET unassigned_minors=unassigned_minors+1 WHERE tick=1", "census"),
+    (("UPDATE population_census SET unassigned_minors=unassigned_minors+1 WHERE tick=1",), "census"),
     # A valid person, but not the child's household member.
-    ("UPDATE guardianships SET guardian_agent_id=12", "guardianship"),
-    ("DELETE FROM parent_child_relations", "identity"),
-])
+    (("UPDATE guardianships SET guardian_agent_id=12",), "guardianship"),
+    (("DELETE FROM parent_child_relations",), "identity"),
+    (("UPDATE parent_child_relations SET parent_agent_id=12",), "identity"),
+    (("UPDATE person_lifecycle SET death_tick=2,life_stage='dead' WHERE agent_id=12",
+      "UPDATE agents SET alive=0,died_tick=2 WHERE id=12"), "identity"),
+], ids=["census", "custody", "missing-parent", "substituted-parent", "future-death"])
 def test_source_consistent_but_invalid_cohort_is_refused(tmp_path, corruption, match):
     config = load_config("runs/household-rehearsal.yaml")
     config["checkpoint_dir"] = str(tmp_path / "checkpoints")
     world = _world(tmp_path / "fixture.db", config)
     try:
         asyncio.run(world.step())
-        world.store.execute(corruption)
+        for statement in corruption:
+            world.store.execute(statement)
         bundle = export_bundle(world.store, tmp_path / "exports")
         with pytest.raises(ExportBundleError, match=match):
             cohort_report(bundle, 1, database=world.store)
