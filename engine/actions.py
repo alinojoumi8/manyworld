@@ -766,9 +766,11 @@ class ActionExecutor:
             return {"ok": False, "reason": "cross-currency deposit moves require the FX market"}
 
         # Liquidity check on the source bank — this is where a run bites.
+        funding_enabled = self.e.bank.funding_policy is not None
+        transfer_identity = (actor_id, int(src["id"]), to_bank)
         if from_bank and not self.e.bank.can_settle_outflow(from_bank, amount):
             shortfall = amount - self.e.bank.reserves(from_bank)
-            if self.e.bank.funding_policy is not None:
+            if funding_enabled:
                 shortfall += self.e.bank.clearing_overdraft_cents(from_bank)
             cb = self.e.central_bank_reserve_acct(source_currency)
             supported = False
@@ -777,7 +779,8 @@ class ActionExecutor:
                     tick, from_bank, shortfall, cb,
                     require_authorized_decision=self.engine_semantics_version >= 6,
                     phase=phase, source="deposit_transfer",
-                    required_outflow_cents=amount if self.e.bank.funding_policy is not None else None)
+                    required_outflow_cents=amount if funding_enabled else None,
+                    deposit_transfer_identity=transfer_identity if funding_enabled else None)
             if supported is None:
                 pending = self.e.bank.pending_liquidity_requests(
                     bank_id=from_bank, limit=1)
@@ -791,8 +794,15 @@ class ActionExecutor:
                 return {"ok": False, "reason": "bank_failed_during_run"}
 
         dest_acct = self._ensure_checking(actor_id, to_bank)
-        self.e.ledger.transfer(tick, int(src["id"]), dest_acct, amount, kind="deposit_move",
-                               memo=f"move to bank {to_bank}")
+        if funding_enabled and from_bank:
+            with self.store.savepoint("settled_deposit_transfer"):
+                self.e.ledger.transfer(tick, int(src["id"]), dest_acct, amount, kind="deposit_move",
+                                       memo=f"move to bank {to_bank}")
+                self.e.bank.complete_deposit_transfer_request(tick, from_bank, amount,
+                                                              transfer_identity, phase=phase)
+        else:
+            self.e.ledger.transfer(tick, int(src["id"]), dest_acct, amount, kind="deposit_move",
+                                   memo=f"move to bank {to_bank}")
         # Point the agent's primary checking at the destination if the source is emptied.
         if self.e.ledger.balance(int(src["id"])) == 0:
             self.store.execute("UPDATE agents SET checking_account_id=? WHERE id=?", (dest_acct, actor_id))

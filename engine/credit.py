@@ -165,13 +165,35 @@ class Bank:
             requests = self.pending_liquidity_requests(bank_id=bank_id, limit=1)
             if not requests or self.live_liquidity_shortfall(requests[0]) > 0:
                 return False
-            event_id = requests[0]["request_event_id"]
-            self.store.execute("UPDATE liquidity_support_requests SET status='satisfied',decided_tick=? "
-                               "WHERE request_event_id=? AND status='pending'", (tick, event_id))
-            self.store.log_event(tick, "liquidity_support_satisfied", {"bank_id":bank_id,
-                "request_event_id":event_id, "current_shortfall_cents":0}, phase=phase,
-                subject_type="bank", subject_id=bank_id)
+            self._retire_liquidity_request(tick, bank_id, requests[0]["request_event_id"], phase=phase)
             return True
+
+    def _retire_liquidity_request(self, tick: int, bank_id: int, event_id: int, *, phase: str) -> None:
+        self.store.execute("UPDATE liquidity_support_requests SET status='satisfied',decided_tick=? "
+                           "WHERE request_event_id=? AND status='pending'", (tick, event_id))
+        self.store.log_event(tick, "liquidity_support_satisfied", {"bank_id":bank_id,
+            "request_event_id":event_id, "current_shortfall_cents":0}, phase=phase,
+            subject_type="bank", subject_id=bank_id)
+
+    def complete_deposit_transfer_request(self, tick: int, bank_id: int, amount: int,
+                                          transfer_identity: tuple[int, int, int], *, phase: str) -> None:
+        """A successful settlement discharges its specific outflow request.
+
+        Do not retire another customer's same-sized request and do not treat
+        post-settlement reserves as the remaining need of the completed action.
+        Called within the same savepoint as the actual ledger transfer.
+        """
+        if self.funding_policy is None:
+            return
+        requests = self.pending_liquidity_requests(bank_id=bank_id, limit=1)
+        if not requests or requests[0]["source"] != "deposit_transfer":
+            return
+        request = requests[0]
+        event_id = request["request_event_id"]
+        payload = load_json(self.store.scalar("SELECT payload_json FROM events WHERE id=?", (event_id,)), {})
+        if (payload.get("deposit_transfer_identity") == list(transfer_identity)
+                and request.get("required_outflow_cents") == amount):
+            self._retire_liquidity_request(tick, bank_id, event_id, phase=phase)
 
     def capital_liquidity_support(self, tick: int, bank_id: int, shortfall: int) -> int:
         """Use only spare capital cash for the nightly reserve-floor shortfall."""
@@ -488,7 +510,8 @@ class Bank:
             central_bank_reserve_acct: int, lolr_decider=None, *,
             require_authorized_decision: bool = False,
             phase: str = "NIGHT_CLOSE", source: str = "night_close",
-            required_outflow_cents: int | None = None) -> Optional[bool]:
+            required_outflow_cents: int | None = None,
+            deposit_transfer_identity: tuple[int, int, int] | None = None) -> Optional[bool]:
         """Try interbank support, then resolve or queue a central-bank request.
 
         Legacy callers still receive a boolean and retain the historical
@@ -546,7 +569,8 @@ class Bank:
         if require_authorized_decision:
             request_event_id = self.request_liquidity_support(
                 tick, bank_id, shortfall_cents, phase=phase, source=source,
-                required_outflow_cents=required_outflow_cents)
+                required_outflow_cents=required_outflow_cents,
+                deposit_transfer_identity=deposit_transfer_identity)
             if not staffed:
                 request = self.pending_liquidity_request(request_event_id)
                 if request is not None:
@@ -574,7 +598,8 @@ class Bank:
 
     def request_liquidity_support(
             self, tick: int, bank_id: int, shortfall_cents: int, *,
-            phase: str, source: str, required_outflow_cents: int | None = None) -> int:
+            phase: str, source: str, required_outflow_cents: int | None = None,
+            deposit_transfer_identity: tuple[int, int, int] | None = None) -> int:
         """Persist one immutable, bounded distress request per open bank."""
         existing = self.store.scalar(
             "SELECT request_event_id FROM liquidity_support_requests "
@@ -601,6 +626,9 @@ class Bank:
                     "source": str(source)[:40],
                     **({"required_outflow_cents":required_outflow_cents} if self.funding_policy is not None
                        and source == "deposit_transfer" and required_outflow_cents is not None else {}),
+                    **({"deposit_transfer_identity":deposit_transfer_identity}
+                       if self.funding_policy is not None and source == "deposit_transfer"
+                       and required_outflow_cents is not None and deposit_transfer_identity is not None else {}),
                 }, phase=phase, subject_type="bank", subject_id=int(bank_id),
                 importance=4.0)
             self.store.insert(

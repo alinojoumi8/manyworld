@@ -17,6 +17,8 @@ in which **existing** bank cash balances may finance a new loan.
   shortfalls proceed to the existing liquidity-support and failure path.
   Outstanding nightly central-bank requests are retired only when the floor
   is met; deposit-transfer requests retain their separately recorded outflow.
+  Settlement retires only the matching customer's request atomically, so an
+  already completed transfer cannot later attract central-bank support.
   Approved partial support cannot exceed the specific remaining shortfall,
   and interbank donors retain their own declared reserve floor.
 - Reserve floor: ceiling of the bank's configured reserve requirement times

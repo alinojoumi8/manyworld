@@ -160,7 +160,7 @@ def test_application_keeps_pledge_and_requires_requested_bank_officer(open_world
     def action(actor, tick, kind, **kwargs):
         return executor.execute_action(tick, actor, {"type":kind, **kwargs})
     app = action(founder, 2, "apply_loan", bank_id=bank, amount=10_000,
-                 as_firm=True, firm_id=1, cash_collateral_cents=2500, purpose="working capital")
+                 as_firm=True, firm_id=1, cash_collateral_cents=5000, purpose="working capital")
     assert app["ok"], app
     app_id = app["application_id"]
     assert not action(3, 2, "deny_loan", application_id=app_id)["ok"]
@@ -169,7 +169,7 @@ def test_application_keeps_pledge_and_requires_requested_bank_officer(open_world
     result = action(2, 3, "approve_loan", application_id=app_id, rate_bps=300, term_ticks=30)
     assert result["ok"], result
     assert _receipt(w)["application_id"] == app_id
-    assert _receipt(w)["requested_cash_collateral_cents"] == 2500
+    assert _receipt(w)["requested_cash_collateral_cents"] == 5000
     assert w.economy.ledger.reconcile()[0]
 
 
@@ -234,6 +234,11 @@ def test_private_underwriting_evidence_stays_in_recorded_artifact(open_world):
     assert items[0]["payload"] == {"bank_id":raw["bank_id"], "regime":"capital_supplemented",
                                    "reason":"approved", "visibility":"private_bank_funding"}
     assert _receipt(w) == raw
+    w.economy.bank.process_due_loans(32)
+    payment = json.loads(w.store.scalar("SELECT payload_json FROM events WHERE kind='bank_loan_payment'"))
+    assert payment["borrower_account_id"] == raw["borrower_account_id"] and payment["after"]
+    items = build_events(w.store, as_of_tick=32, kinds=("bank_loan_payment",))["items"]
+    assert items[0]["payload"] == {"bank_id":raw["bank_id"], "visibility":"private_bank_funding"}
     assert observer_event_payload("action_rejected", {"action":{"type":"apply_loan", "cash_collateral_cents":1000}}) == {
         "visibility":"private_bank_funding"}
 
@@ -502,4 +507,42 @@ def test_opt_in_interbank_donor_retains_its_actual_configured_floor(open_world):
                                        require_authorized_decision=True) is None
     assert l.balance(reserve) == 200
     assert s.scalar("SELECT COUNT(*) FROM transactions WHERE kind='interbank_loan'") == 0
+    assert l.reconcile()[0]
+
+
+def test_settled_transfer_retry_retires_only_its_own_pending_request(open_world):
+    from .conftest import make_agent
+    from .test_lolr_decisions import _model_call
+
+    w = open_world()
+    b, l, s = w.economy.bank, w.economy.ledger, w.store
+    actor, _ = make_agent(w.economy, 2, "Original customer", cash=1000)
+    other, _ = make_agent(w.economy, 2, "Other customer", cash=1000)
+    reserve = b.get(2)["reserve_account_id"]
+    external = l.system_account(SYS_EXTERNAL)
+    l.transfer(1, external, reserve, 200)
+    action = {"type":"move_deposits", "to_bank_id":1, "amount":500}
+    queued = w.runtime.executor.execute_action(1, actor, action)
+    assert queued["reason"] == "liquidity_support_pending"
+    request = queued["request_event_id"]
+    from server.projections.decisions import observer_event_payload
+    raw = json.loads(s.scalar("SELECT payload_json FROM events WHERE id=?", (request,)))
+    assert raw["deposit_transfer_identity"][0] == actor
+    assert observer_event_payload("liquidity_support_requested", raw) == {
+        "bank_id":2, "source":"deposit_transfer", "visibility":"private_bank_funding"}
+    l.transfer(2, external, reserve, 300)
+    # The same-sized transfer of a different customer must not cancel the
+    # original customer's specific support request.
+    assert w.runtime.executor.execute_action(2, other, action)["ok"]
+    assert b.pending_liquidity_request(request) is not None
+    l.transfer(3, external, reserve, 500)
+    assert w.runtime.executor.execute_action(3, actor, action)["ok"]
+    assert b.reserves(2) == 0
+    assert b.pending_liquidity_request(request) is None
+    assert s.scalar("SELECT status FROM liquidity_support_requests WHERE request_event_id=?", (request,)) == "satisfied"
+    call = _model_call(w, 4, 1)
+    decision = b.decide_liquidity_support(4, 1, request, "approve", call,
+                                          w.economy.central_bank_reserve_acct("USD"), phase="EXECUTION")
+    assert not decision["ok"]
+    assert s.scalar("SELECT COUNT(*) FROM transactions WHERE kind='lolr'") == 0
     assert l.reconcile()[0]
