@@ -1572,6 +1572,7 @@ test("authorized entity search preserves fork and historical tick", async ({ pag
   });
   await page.goto("/runs/run-demo/overview?fork=fork-a&tick=4");
   await expect(page.getByRole("heading", { name: "City", exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/\/runs\/run-demo\/world\?.*agent=1/);
   await page.keyboard.press("Control+K");
   const command = page.getByRole("dialog", { name: "Navigate and inspect" });
   const input = command.getByPlaceholder("Search routes, people, firms, events…");
@@ -1958,6 +1959,7 @@ test("entity-search failure leaves matching routes operable", async ({ page }) =
   }));
   await page.goto("/runs/run-demo/overview");
   await expect(page.getByRole("heading", { name: "City", exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/\/runs\/run-demo\/world\?.*agent=1/);
   await page.keyboard.press("Control+K");
   const command = page.getByRole("dialog", { name: "Navigate and inspect" });
   const input = command.getByPlaceholder("Search routes, people, firms, events…");
