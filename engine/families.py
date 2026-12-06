@@ -318,7 +318,7 @@ class HouseholdDecisions:
 
     def invalidate_for_population_movement(self, tick, adult_ids, movement_id):
         """End stale local agreements without ending the underlying kinship."""
-        if self.e.engine_semantics_version < 21:
+        if self.e.engine_semantics_version != 21:
             raise HouseholdError("population movement requires semantics 21")
         pending = {}
         for adult in adult_ids:

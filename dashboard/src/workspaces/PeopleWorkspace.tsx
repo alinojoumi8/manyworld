@@ -181,6 +181,8 @@ type AgentJourney = {
     workplace: VisiblePlace | null;
   };
   skills: Skill[];
+  education?: { id: number; place_id: number; school_key: string; curriculum_key: string; version: number;
+    status: string; delivered_minutes: number; required_minutes: number; xp: number; awarded_tick: number|null }[];
   projects: LivingProject[];
   milestones: ActivityPage;
   public_outputs: LivingProject[];
@@ -610,6 +612,14 @@ export function PeopleWorkspace() {
           <HouseholdFinances runId={runId} fork={observerState.fork} agentId={journey.profile.id}
             asOfTick={journeyQuery.data!.tick} />
 
+          {!!journey.education?.length && <article className="world-os-panel world-os-journey-milestones" aria-label="Adult education evidence">
+            <header><div><p className="world-os-kicker">Recorded adult-origin study</p><h3>Education</h3></div></header>
+            <ol>{journey.education.map(item => <li key={item.id}>
+              <div><strong>{item.curriculum_key} v{item.version}</strong><small>{label(item.status)} · {item.delivered_minutes}/{item.required_minutes} min · {item.xp} XP{item.awarded_tick != null ? ` · credential at tick ${item.awarded_tick}` : ""}</small>
+                <Link to={cityUrl({ place: item.place_id })}>Inspect {item.school_key} ↗</Link>
+              </div>
+            </li>)}</ol>
+          </article>}
           <article className="world-os-panel world-os-journey-milestones">
             <header>
               <div><p className="world-os-kicker">Committed progress</p><h3>Journey milestones</h3></div>

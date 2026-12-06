@@ -370,6 +370,8 @@ class ContextBuilder:
             ctx["daily_time"] = self.e.daily_time.decision_context(int(agent_row["id"]), tick)
             if ctx.get("household"):
                 ctx["household"]["care_time_allocation"] = "recorded_daily_minutes"
+        if self.engine_semantics_version == 22:
+            ctx["education"] = self.e.education.decision_context(int(agent_row["id"]), tick)
         entrepreneurship = self.config.get("entrepreneurship", {})
         if (
             bool(entrepreneurship.get("enabled", False))
@@ -682,6 +684,8 @@ class ContextBuilder:
             "portfolio_day": portfolio_day,
             "career_day": career_day,
         }
+        if self.engine_semantics_version == 22:
+            context["jobs"] = [job for job in context["jobs"] if self.e.education.job_eligible(agent_id, job["job_id"])]
         policy = self.config.get("llm", {}).get("decision_policy") or {}
         if policy.get("version") in {POLICY_VERSION_V3, POLICY_VERSION_V4}:
             # Own active applications only, bounded to the already visible jobs.
@@ -2364,6 +2368,8 @@ class ContextBuilder:
         if context.get("daily_time"):
             lines.append("[DAILY TIME - COMMITTED AND DELIVERED MINUTES] "
                          + json.dumps(context["daily_time"], separators=(",", ":")))
+        if context.get("education"):
+            lines.append("[PRIVATE EDUCATION - OWN AND CURRENT WARDS] " + json.dumps(context["education"], separators=(",", ":")))
         lines.extend(render_cognition_and_civic_user_slices(context))
         beliefs = context.get("beliefs", {})
         if beliefs:

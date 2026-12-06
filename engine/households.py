@@ -272,7 +272,7 @@ class Households:
         The caller owns the outer savepoint, residence transitions and assents.
         No custody is inferred from proximity and no owned property is moved.
         """
-        if self.e.engine_semantics_version < 21:
+        if self.e.engine_semantics_version != 21:
             raise HouseholdError("population movement requires semantics 21")
         reason = "population_" + terms["cause"]
         region = terms["destination_region_id"] if terms["cause"] == "return" else snapshot["region_id"]

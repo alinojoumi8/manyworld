@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-export async function installCityFixture(page:Page,{agents=300,places=100,recordedDay=false}:{agents?:number;places?:number;recordedDay?:boolean}={}){
+export async function installCityFixture(page:Page,{agents=300,places=100,recordedDay=false,education=false}:{agents?:number;places?:number;recordedDay?:boolean;education?:boolean}={}){
   await page.addInitScript(()=>{
     class Socket extends EventTarget{
       readyState=1;static OPEN=1;
@@ -20,7 +20,13 @@ export async function installCityFixture(page:Page,{agents=300,places=100,record
     if(path==='/api/v2/world-map')return route.fulfill({json:{...base,projection:'world.map',data:{
       regions:[{id:1,name:'Test district',x:.5,y:.5}],
       agents:Array.from({length:agents},(_,n)=>({id:n+1,name:`Citizen ${n+1}`,region_id:1,place_id:(n%places)+1})),
-      places:Array.from({length:places},(_,n)=>({id:n+1,name:`Place ${n+1}`,kind:['residential_district','firm_workplace','licensing_office','public_commons'][n%4],region_id:1,x:.3+(n%10)*.04,y:.3+Math.floor(n/10)*.04,capacity:12})),
+      places:Array.from({length:places},(_,n)=>({id:n+1,name:`Place ${n+1}`,kind:['residential_district','firm_workplace','licensing_office','public_commons'][n%4],region_id:1,x:.3+(n%10)*.04,y:.3+Math.floor(n/10)*.04,capacity:12,
+        ...(education&&n===1?{education:{status:'open',as_of_tick:tick,curriculum_key:'labor-foundations',version:1,
+          active_enrollments:tick===1?0:2,seats:2,accepted_count:tick===1?0:2,refused_count:tick===1?0:1,
+          teaching_minutes_today:60,supported_seats_today:2,attendance_count:tick===1?0:2,missed_count:0,
+          learner_minutes:tick===1?0:120,xp_awarded:tick===1?0:20,credentials_awarded:0,
+          fee_per_session_cents:100,currency_code:'USD',prepaid_cents:tick===1?0:400,
+          earned_cents:tick===1?0:200,refunded_cents:0,escrow_cents:tick===1?0:200}}:{})})),
       presence:recordedDay&&places?Array.from({length:agents},(_,n)=>['morning','business','evening'].map(slot=>{
         const p=(n+(slot==='business'&&n%4!==1?1:0))%places;
         return {agent_id:n+1,name:`Citizen ${n+1}`,slot,place_id:p+1,tick,x:.3+(p%10)*.04,y:.3+Math.floor(p/10)*.04};

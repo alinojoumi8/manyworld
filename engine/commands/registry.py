@@ -21,6 +21,7 @@ from .models import (CancelHouseholdProposal, ProposeHouseholdMove,
 from .models import AcceptEstatePropertyBid, PlaceEstatePropertyBid, WithdrawEstatePropertyBid
 from .models import AcceptEstateUnlistedBid, PlaceEstateUnlistedBid, WithdrawEstateUnlistedBid
 from .models import CastElectionVote
+from .models import CloseEducationSchool, EnrollEducation, PostQualifiedJob, SetEducationTimePlan, WithdrawEducation
 
 
 class CommandValidationError(ValueError):
@@ -82,6 +83,14 @@ COGNITION_MODELS = {
     "study_skill": StudySkill,
 }
 
+EDUCATION_MODELS = {
+    "set_education_time_plan": SetEducationTimePlan,
+    "enroll_education": EnrollEducation,
+    "withdraw_education": WithdrawEducation,
+    "close_education_school": CloseEducationSchool,
+    "post_qualified_job": PostQualifiedJob,
+}
+
 URBAN_MODELS = {
     "construct_building": ConstructBuilding,
     "cancel_urban_construction": CancelUrbanConstruction,
@@ -127,6 +136,7 @@ def default_registry(known_types: Iterable[str]) -> CommandRegistry:
     strict_types = (
         set(COMMUNICATION_MODELS)
         | set(COGNITION_MODELS)
+        | set(EDUCATION_MODELS)
         | set(CIVIC_MODELS)
         | set(CONSTRUCTION_MODELS)
         | set(HOUSEHOLD_MODELS)
@@ -157,6 +167,8 @@ def default_registry(known_types: Iterable[str]) -> CommandRegistry:
             handler_name=f"_do_{command_type}",
             introduced_in_semantics=11,
         ))
+    for command_type, model in EDUCATION_MODELS.items():
+        registry.register(CommandDefinition(command_type, model, f"_do_{command_type}", 22))
     for command_type, model in CIVIC_MODELS.items():
         registry.register(CommandDefinition(
             command_type=command_type,

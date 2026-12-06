@@ -209,6 +209,7 @@ class World:
             from engine.personal_names import assign_personal_names
             assign_personal_names(self.store, self.config, 0)
             self.economy.cognition.seed_world(0)
+            self.economy.education.initialize()
             self.shocks.load_from_config()
             self.economy.packs.run_phase_hook("on_initialize", self.economy)
             ok, diag = self.economy.ledger.reconcile()
@@ -1112,6 +1113,7 @@ class World:
             # Resolve population and location before allocating this day's time.
             e.city.run_nightly(tick)
             e.daily_time.prepare_day(tick)
+            e.education.settle_day(tick)
             e.firms.process_payroll(tick)
             e.firms.produce(tick)
             self._bank_liquidity_sweep(tick)
@@ -1303,6 +1305,7 @@ class World:
             except HouseholdError as error:
                 raise ReconciliationError(f"tick {tick} FINALIZE: {error}") from error
         self.economy.urban.finalize(tick)
+        self.economy.education.reconcile(tick, end_of_day=True)
         self.economy.packs.run_phase_hook("on_finalize", self.economy, tick)
         # Tick-T metrics describe the completed day, including its settled actions.
         self.metrics.snapshot(tick)
@@ -1349,10 +1352,12 @@ class World:
         if self.engine_semantics_version >= 18:
             from engine.daily_time import TimeBudgetError
             from engine.earned_wages import WageClaimError
+            from engine.education import EducationError
             try:
                 self.economy.daily_time.check_invariants()
                 self.economy.earned_wages.check_invariants()
-            except (TimeBudgetError, WageClaimError) as error:
+                self.economy.education.check_invariants()
+            except (TimeBudgetError, WageClaimError, EducationError) as error:
                 raise ReconciliationError(f"tick {tick} {phase}: {error}") from error
         if self.engine_semantics_version >= 15:
             from engine.households import HouseholdError

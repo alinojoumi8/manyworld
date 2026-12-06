@@ -1,0 +1,30 @@
+"""Historical education inspection: public adult study, aggregate child access."""
+from .envelope import semantics_version
+
+
+def public_adult_education(store, agent_id, tick):
+    """Only self-funded adult-origin enrollments, without payer or household terms."""
+    if semantics_version(store) != 22:
+        return []
+    rows = store.query(
+        "SELECT e.id,e.started_tick,e.ended_tick,e.status,s.place_id,s.school_key,p.id program_id,"
+        "c.curriculum_key,c.version,c.skill_key,c.required_minutes,"
+        "COALESCE((SELECT SUM(a.delivered_minutes) FROM education_attendance a JOIN education_sessions d "
+        "ON d.id=a.session_id WHERE a.enrollment_id=e.id AND d.tick<=?),0) delivered_minutes,"
+        "COALESCE((SELECT SUM(a.xp_delta) FROM education_attendance a JOIN education_sessions d "
+        "ON d.id=a.session_id WHERE a.enrollment_id=e.id AND d.tick<=?),0) xp,"
+        "(SELECT awarded_tick FROM education_credentials WHERE enrollment_id=e.id AND awarded_tick<=?) awarded_tick "
+        "FROM education_enrollments e JOIN education_applications a ON a.id=e.application_id "
+        "JOIN person_lifecycle l ON l.agent_id=e.student_id "
+        "JOIN education_programs p ON p.id=e.program_id JOIN education_schools s ON s.id=p.school_id "
+        "JOIN education_curricula c ON c.id=p.curriculum_id WHERE e.student_id=? AND a.tick<=? "
+        "AND a.actor_id=e.student_id AND a.tick-l.birth_tick>=6570 ORDER BY e.id DESC LIMIT 64",
+        (tick, tick, tick, agent_id, tick))
+    items = []
+    for row in rows:
+        item = dict(row)
+        # Future terminal state is not evidence at an earlier selected day.
+        if item["ended_tick"] is not None and item["ended_tick"] > tick:
+            item.update(ended_tick=None, status="active")
+        items.append(item)
+    return items

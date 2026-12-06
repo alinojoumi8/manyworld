@@ -78,6 +78,11 @@ _WORLD_ACTIONS: tuple[tuple[str, str, int], ...] = (
     ("place_estate_unlisted_bid", "finance", 20),
     ("accept_estate_unlisted_bid", "finance", 20),
     ("withdraw_estate_unlisted_bid", "finance", 20),
+    ("set_education_time_plan", "daily_time", 22),
+    ("enroll_education", "education", 22),
+    ("withdraw_education", "education", 22),
+    ("close_education_school", "education", 22),
+    ("post_qualified_job", "employment", 22),
 )
 
 _COMMONS_ACTIONS: tuple[tuple[str, str, bool], ...] = (

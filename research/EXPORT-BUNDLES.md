@@ -15,10 +15,11 @@ operational columns retain their existing treatment.
 | 19 | v6 | v6 |
 | 20 | v7 | v7 |
 | 21, unregistered draft fixtures only | v8 | v8 |
+| 22, prospective funded education | v12 | v12 |
 
 An explicit `contract_path` can select the compatible v2 contract for an earlier
 world. Semantics 15 and later require their own contract; downgrades are rejected.
-Unknown tables/columns and populated household, time, estate or population journals
+Unknown tables/columns and populated household, time, estate or population or education journals
 hidden behind an older contract
 also cause rejection. The v1-v7 contract files remain unchanged.
 
@@ -35,6 +36,14 @@ and pseudonymizes the specific communication columns listed in the contract.
 
 Exporting v8 does not register schema 26 or enable Semantics 21 in normal runs.
 See the [population evidence and admission boundary](../docs/plans/2026-09-09-open-population-boundary.md#population-research-exports).
+
+Semantics 22 requires the exact maintained v12 classifications. It covers the
+eleven school, curriculum, enrollment, time, teaching, attendance, credential and
+job-requirement journals, including the existing position, urban and constitutional
+extensions. Earlier contract files and their historical hashes are unchanged.
+Education research bundles contain simulated person/payer and account references
+for reconciliation. Handle these as private research artifacts; public city
+projections instead expose aggregate school statistics and adult-origin study.
 
 The exporter bounds row batches, record size, DuckDB memory, disk work and elapsed
 time through `ExportLimits`. It reads Parquet back against a single source

@@ -323,7 +323,7 @@ class Lifecycle:
                                      phase="NIGHT_CLOSE", subject_type="agent", subject_id=agent_id)
 
     def _is_local(self, tick: int, agent_id: int) -> bool:
-        return self.engine_semantics_version < 21 or self.households.e.population.is_local(agent_id, tick)
+        return self.engine_semantics_version != 21 or self.households.e.population.is_local(agent_id, tick)
 
     def _charge_medical(self, tick: int, agent_id: int, multiplier: int = 1) -> None:
         if not self._is_local(tick, agent_id):

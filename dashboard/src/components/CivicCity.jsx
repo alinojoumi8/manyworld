@@ -989,6 +989,20 @@ export function CivicCity(props) {
             <div><dt>Queue depth</dt><dd>{selectedPlace.queueDepth}</dd></div>
             <div><dt>Queue history</dt><dd>{humanize(selectedPlace.case_status_resolution, "Not applicable")}</dd></div>
           </dl>
+          {selectedPlace.education && <section className="civic-city__record" aria-label="School evidence">
+            <header><span>Funded school</span><b>{humanize(selectedPlace.education.status)} · tick {selectedPlace.education.as_of_tick}</b></header>
+            <dl>
+              <div><dt>Curriculum</dt><dd>{selectedPlace.education.curriculum_key} v{selectedPlace.education.version}</dd></div>
+              <div><dt>Reserved seats</dt><dd>{selectedPlace.education.active_enrollments} / {selectedPlace.education.seats}</dd></div>
+              <div><dt>Applications</dt><dd>{selectedPlace.education.accepted_count} accepted · {selectedPlace.education.refused_count} refused</dd></div>
+              <div><dt>Teaching today</dt><dd>{selectedPlace.education.teaching_minutes_today} min · {selectedPlace.education.supported_seats_today ?? "not scheduled"} supported seats</dd></div>
+              <div><dt>Attendance to date</dt><dd>{selectedPlace.education.attendance_count} delivered · {selectedPlace.education.missed_count} missed</dd></div>
+              <div><dt>Learning to date</dt><dd>{selectedPlace.education.learner_minutes} min · {selectedPlace.education.xp_awarded} XP · {selectedPlace.education.credentials_awarded} credentials</dd></div>
+              <div><dt>Tuition per session</dt><dd>{selectedPlace.education.fee_per_session_cents} {selectedPlace.education.currency_code} cents</dd></div>
+              <div><dt>Funding to date (cents)</dt><dd>{selectedPlace.education.prepaid_cents} prepaid · {selectedPlace.education.earned_cents} earned · {selectedPlace.education.refunded_cents} refunded · {selectedPlace.education.escrow_cents} in escrow</dd></div>
+            </dl>
+            <p>Aggregate journal evidence. No pupil or payer identities are exposed. Credentials do not guarantee jobs.</p>
+          </section>}
           <section className="civic-city__record">
             <header><span>Presence evidence</span><b>tick {tick}</b></header>
             {selectedPlace.occupants?.length ? <dl>

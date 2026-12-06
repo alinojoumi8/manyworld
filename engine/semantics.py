@@ -11,7 +11,12 @@ from typing import Any, Mapping
 
 
 MIN_ENGINE_SEMANTICS_VERSION = 1
-CURRENT_ENGINE_SEMANTICS_VERSION = 20
+LEGACY_ENGINE_SEMANTICS_VERSION = 20
+# Semantics 21 belongs to the unregistered open-population research draft.
+# Never reinterpret that draft's recordings as a different mechanism.
+EDUCATION_SEMANTICS_VERSION = 22
+CURRENT_ENGINE_SEMANTICS_VERSION = EDUCATION_SEMANTICS_VERSION
+SUPPORTED_ENGINE_SEMANTICS = (*range(1, LEGACY_ENGINE_SEMANTICS_VERSION + 1), EDUCATION_SEMANTICS_VERSION)
 KERNEL_V2_VERSION = 2
 
 
@@ -59,11 +64,11 @@ def validate_engine_semantics_version(value: Any) -> int:
     if isinstance(value, float) and value != version:
         raise UnsupportedEngineSemantics(
             f"invalid engine_semantics_version {value!r}")
-    if not MIN_ENGINE_SEMANTICS_VERSION <= version <= CURRENT_ENGINE_SEMANTICS_VERSION:
+    if version not in SUPPORTED_ENGINE_SEMANTICS:
         raise UnsupportedEngineSemantics(
             "unsupported engine_semantics_version "
             f"{version}; this binary supports "
-            f"{MIN_ENGINE_SEMANTICS_VERSION}-{CURRENT_ENGINE_SEMANTICS_VERSION}")
+            f"{MIN_ENGINE_SEMANTICS_VERSION}-{LEGACY_ENGINE_SEMANTICS_VERSION} and {EDUCATION_SEMANTICS_VERSION}")
     return version
 
 

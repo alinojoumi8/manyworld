@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional
 from .core import Economy
 from .credit import LoanTerms
 from .daily_time import TimeBudgetError
+from .education import EducationError
 from .firms import DEFAULT_PRODUCT, normalize_business_idea
 from .households import HouseholdError
 from .ledger import Leg
@@ -78,6 +79,9 @@ ESTATE_BID_TYPES = {
     "place_estate_unlisted_bid", "accept_estate_unlisted_bid", "withdraw_estate_unlisted_bid",
 }
 VALID_TYPES |= ESTATE_BID_TYPES
+EDUCATION_ACTION_TYPES = {"set_education_time_plan", "enroll_education", "withdraw_education",
+                          "close_education_school", "post_qualified_job"}
+VALID_TYPES |= EDUCATION_ACTION_TYPES
 
 COMMUNICATION_TYPES = {"send_message", "reply_message", "forward_message"}
 _ACTION_PROVENANCE_FIELDS = {
@@ -98,6 +102,30 @@ def _authorization_payload(action: dict) -> str | None:
 
 
 class ActionExecutor:
+    def _do_set_education_time_plan(self, tick, actor_id, action, phase):
+        try:
+            return self.e.daily_time.submit_plan(tick, actor_id, action, education_plan=True)
+        except (TimeBudgetError, HouseholdError) as error:
+            return {"ok": False, "reason": str(error)}
+
+    def _do_enroll_education(self, tick, actor_id, action, phase):
+        return self.e.education.apply(tick, actor_id, action["student_id"], action["program_id"], action["request_key"])
+
+    def _do_withdraw_education(self, tick, actor_id, action, phase):
+        return self.e.education.withdraw(tick, actor_id, action["enrollment_id"])
+
+    def _do_close_education_school(self, tick, actor_id, action, phase):
+        return self.e.education.close_school(tick, actor_id, action["school_id"])
+
+    def _do_post_qualified_job(self, tick, actor_id, action, phase):
+        if not self._controls_firm(actor_id, action["firm_id"]):
+            return {"ok": False, "reason": "actor does not control a firm"}
+        try:
+            job_id = self.e.education.post_qualified_job(tick, action)
+        except EducationError as error:
+            return {"ok": False, "reason": str(error)}
+        return {"ok": True, "job_id": job_id}
+
     def _do_cast_election_vote(self, tick, actor_id, action, phase):
         return self.e.ballots.cast(tick, actor_id, action["ballot_key"], action["choice"])
 
@@ -251,6 +279,7 @@ class ActionExecutor:
             if envelope.rationale_summary:
                 action["rationale_summary"] = envelope.rationale_summary
         elif (self.engine_semantics_version >= 8 and atype in VALID_TYPES
+                and not (atype in EDUCATION_ACTION_TYPES and self.engine_semantics_version < 22)
                 and not (atype in ESTATE_BID_TYPES
                          and (self.engine_semantics_version < 20
                               or not self.e.packs.is_enabled("estates")))):
@@ -307,6 +336,7 @@ class ActionExecutor:
                               "cancel_household_proposal", "separate_household"}
                     and self.engine_semantics_version < 17)
                 or (atype == "set_time_plan" and self.engine_semantics_version < 18)
+                or (atype in EDUCATION_ACTION_TYPES and self.engine_semantics_version < 22)
                 or (atype in ESTATE_BID_TYPES
                     and (self.engine_semantics_version < 20
                          or not self.e.packs.is_enabled("estates")))
@@ -417,11 +447,11 @@ class ActionExecutor:
                 # A receipt retry is auditable, but is not a second economic action.
                 idempotent_retry = (
                     self.engine_semantics_version >= 13
-                    and atype in {"construct_building", "cancel_urban_construction", "demolish_building"}
+                    and atype in ({"construct_building", "cancel_urban_construction", "demolish_building"} | EDUCATION_ACTION_TYPES)
                     and result.get("idempotent_retry") is True
                 )
                 if (self.engine_semantics_version >= 11 and result.get("ok")
-                        and not idempotent_retry):
+                        and not idempotent_retry and atype not in EDUCATION_ACTION_TYPES):
                     self.e.cognition.record_accepted_action(
                         tick, actor_id, atype, proposal_id=proposal_id)
                 if self.engine_semantics_version >= 8 and result.get("ok") and not idempotent_retry:
@@ -671,6 +701,8 @@ class ActionExecutor:
             "SELECT id, owner_type, owner_id FROM accounts WHERE id=?", (to_acct,))
         if not dest:
             return {"ok": False, "reason": "destination account missing"}
+        if self.engine_semantics_version == 22 and dest["owner_type"] == "education_enrollment":
+            return {"ok": False, "reason": "education escrow only accepts recorded tuition"}
         if dest["owner_type"] == "agent" and not self._alive(int(dest["owner_id"] or 0)):
             return {"ok": False, "reason": "destination agent not alive"}
         if self.e.ledger.balance(from_acct) < amount:
@@ -774,6 +806,8 @@ class ActionExecutor:
                        else job["founder_agent_id"])
         if int(operator_id or 0) == int(actor_id):
             return {"ok": False, "reason": "founder cannot apply to own firm"}
+        if not self.e.labor._education_eligible(actor_id, job_id):
+            return {"ok": False, "reason": "education requirement not met"}
         if self.local_currency_action_surfaces:
             actor_currency = self.store.scalar(
                 "SELECT ac.currency_code FROM agents a JOIN accounts ac "

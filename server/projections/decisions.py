@@ -22,6 +22,12 @@ def decision_summary(payload):
 
 
 def observer_event_payload(kind, payload):
+    if kind in {"education_application", "education_attendance", "education_enrollment_ended", "education_credential_awarded"}:
+        return {"visibility": "aggregate_only"}
+    if kind in {"action_rejected", "participant_action_queued", "participant_action_replaced"}:
+        action = payload.get("action")
+        if isinstance(action, dict) and action.get("type") in {"enroll_education", "withdraw_education", "set_education_time_plan"}:
+            return {"action": {"type": action["type"]}, "visibility": "private_education"}
     if kind == "bounded_selection":
         return {"service": payload.get("service"), "controller": payload.get("controller"),
                 "provider_calls": len(payload.get("calls", [])),

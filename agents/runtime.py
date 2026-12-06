@@ -571,7 +571,7 @@ class AgentRuntime:
                 f"WHERE {self.e.business_control.column} IS NOT NULL "
                 f"AND status IN ('private','listed') ORDER BY {self.e.business_control.column}")
             if str(row["sector"] or "").strip().lower() not in excluded_sectors
-            and (self.e.engine_semantics_version < 21
+            and (self.e.engine_semantics_version != 21
                  or self.e.population.is_local(int(row["founder_agent_id"]), tick))
         }
         controlled_types = {
@@ -927,7 +927,7 @@ class AgentRuntime:
                     and offer["job_status"] == "open"
                     and offer["firm_status"] in ("private", "listed")
                     and bool(offer["alive"])
-                    and (self.e.engine_semantics_version < 21
+                    and (self.e.engine_semantics_version != 21
                          or self.e.population.is_local(candidate_id, tick))
                     and not bool(offer["retired"])
                     and not bool(offer["employed"])

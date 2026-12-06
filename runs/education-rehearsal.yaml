@@ -1,0 +1,22 @@
+# Provider-free, uncalibrated funded education mechanics; one day per tick.
+extends: household-decisions-rehearsal.yaml
+engine_semantics_version: 22
+family_decisions:
+  scripted_matching: false
+education:
+  schools:
+    - school_key: northstar-learning
+      firm_id: 1
+      curriculum_key: labor-foundations
+      version: 1
+      skill_key: labor
+      session_minutes: 60
+      required_minutes: 120
+      xp_numerator: 1
+      xp_denominator: 6
+      min_teacher_level: 0
+      learners_per_teacher: 2
+      seats: 2
+      fee_per_session_cents: 100
+      first_tick: 1
+      last_tick: 14

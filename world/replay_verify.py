@@ -17,6 +17,7 @@ from world.replay_storage import (
 )
 
 from engine.payloads import configure_payload_reads, unpack_payload
+from engine.migrations.v031_education import TABLES as EDUCATION_TABLES
 
 
 # Metadata and checkpoint paths are operational, not simulated world state.
@@ -204,7 +205,7 @@ POPULATION_TABLES = {"person_residence_events", "population_resident_census",
                      "population_scenario_receipts"}
 SEMANTIC_EXTENSIONS = ((17, 22, HOUSEHOLD_DECISION_TABLES), (18, 23, DAILY_TIME_TABLES),
                        (19, 24, ESTATE_CASH_TABLES), (20, 25, ASSET_SUCCESSION_TABLES),
-                       (21, 26, POPULATION_TABLES))
+                       (21, 26, POPULATION_TABLES), (22, 31, EDUCATION_TABLES))
 URBAN_TABLES = {"urban_parcels", "urban_construction_projects", "urban_construction_receipts", "urban_projection_history"}
 FRONTIER_TABLES = {"frontier_sites", "frontier_settlements", "frontier_residences",
                    "frontier_tasks", "frontier_votes", "frontier_history"}

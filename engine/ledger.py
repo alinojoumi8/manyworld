@@ -243,6 +243,11 @@ class Ledger:
             if currency is None:
                 raise LedgerError(f"account {aid} does not exist (txn '{kind}')")
             delta = int(leg.delta_cents)
+            if balances[aid][3] == "education_enrollment":
+                allowed_kind = (kind == "education_prepaid_tuition" if delta > 0
+                                else kind in ("education_earned_tuition", "education_tuition_refund"))
+                if not allowed_kind:
+                    raise LedgerError("education escrow may settle recorded tuition only")
             totals[currency] = totals.get(currency, 0) + delta
             net_deltas[aid] = net_deltas.get(aid, 0) + delta
         unbalanced = {currency: total for currency, total in totals.items() if total != 0}

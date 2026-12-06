@@ -18,7 +18,7 @@ LEGACY_REGISTRY_VERSION = "research-metrics-v2"
 def _registry_version(semantics_version: int | None) -> str:
     # The tag is part of saved study observations. Extending the catalog must
     # not invalidate unchanged, independently measured legacy results.
-    return REGISTRY_VERSION if semantics_version is None or semantics_version >= 21 else LEGACY_REGISTRY_VERSION
+    return REGISTRY_VERSION if semantics_version is None or semantics_version == 21 else LEGACY_REGISTRY_VERSION
 
 
 @dataclass(frozen=True)
@@ -227,6 +227,9 @@ DEFINITIONS += POPULATION_DEFINITIONS
 
 def metric_definition(name: str, *, semantics_version: int | None = None) -> MetricDefinition | None:
     """Select the newest applicable contract, or the legacy contract without a run."""
+    # W6 is a closed-world contract; do not apply the reserved population draft.
+    if semantics_version == 22:
+        semantics_version = 20
     selected = None
     for definition in DEFINITIONS:
         pattern = re.escape(definition.key)
@@ -243,6 +246,8 @@ def metric_definition(name: str, *, semantics_version: int | None = None) -> Met
 
 def metric_catalog(*, semantics_version: int | None = None) -> dict:
     """List all versions, or one compatible contract per key for a selected run."""
+    if semantics_version == 22:
+        semantics_version = 20
     definitions = DEFINITIONS
     if semantics_version is not None:
         selected = {}
@@ -288,7 +293,7 @@ def read_metric_observation(store: Store, name: str, tick: int) -> dict:
         return unavailable("unregistered_metric")
     if tick > int(meta["tick"]):
         return unavailable("future_tick")
-    if int(config.get("engine_semantics_version", 1)) < definition.min_semantics:
+    if (20 if semantics == 22 else semantics) < definition.min_semantics:
         return unavailable("incompatible_metric_semantics")
     if meta["active_tick"] is not None and tick >= int(meta["active_tick"]):
         return unavailable("uncommitted_tick")
@@ -316,7 +321,7 @@ def read_metric_observation(store: Store, name: str, tick: int) -> dict:
         "equity_vwap": ("equities", "executed_price"), "equity_volume": ("equities", "quantity"),
     }
     prefix = name.split(":")[0]
-    if semantics >= 21 and name in {'unemployment', 'resident_unemployment', 'sentiment', 'resident_sentiment'}:
+    if semantics == 21 and name in {'unemployment', 'resident_unemployment', 'sentiment', 'resident_sentiment'}:
         denominator = ('resident_labor_force' if 'unemployment' in name else 'resident_sentiment_observations')
         population = store.scalar('SELECT value FROM metrics WHERE tick=? AND name=? ORDER BY id DESC LIMIT 1', (tick, denominator))
         reason = resident_rate_unavailable_reason(name, population)

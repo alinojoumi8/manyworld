@@ -26,6 +26,10 @@ class Labor:
         return bool(actor and actor["alive"] and not actor["retired"]
                     and (self.engine_semantics_version < 15 or int(actor["age"]) >= 18))
 
+    def _education_eligible(self, agent_id: int, job_id: int) -> bool:
+        education = getattr(self, "education", None)
+        return education is None or education.job_eligible(agent_id, job_id)
+
     def post_job(self, tick: int, firm_id: int, title: str, wage_cents: int) -> int:
         job_id = self.store.insert("jobs", tick=tick, firm_id=firm_id, title=title,
                                    wage_cents=max(0, int(wage_cents)), status="open")
@@ -41,6 +45,8 @@ class Labor:
             "SELECT j.*,f.founder_agent_id FROM jobs j "
             "JOIN firms f ON f.id=j.firm_id WHERE j.id=?", (job_id,))
         if not job or job["status"] != "open":
+            return None
+        if not self._education_eligible(agent_id, job_id):
             return None
         control = getattr(self, "business_control", None)
         operator_id = (control.operator_at(job["firm_id"]) if control is not None and control.enabled
@@ -75,6 +81,8 @@ class Labor:
             return None
         job = self.store.query_one("SELECT * FROM jobs WHERE id=?", (app["job_id"],))
         if not job or job["status"] != "open" or int(wage_cents) < 0:
+            return None
+        if not self._education_eligible(int(app["agent_id"]), int(job["id"])):
             return None
         pending = self.store.query_one(
             "SELECT * FROM job_offers WHERE application_id=? AND status='pending'",
@@ -130,6 +138,8 @@ class Labor:
         if not job or job["status"] != "open":
             return None
         agent_id = int(app["agent_id"])
+        if not self._education_eligible(agent_id, int(job["id"])):
+            return None
         # One active job per agent: end any prior employment.
         self.store.execute(
             "UPDATE employments SET status='ended', end_tick=? WHERE agent_id=? AND status='active'",
@@ -191,7 +201,7 @@ class Labor:
 
     def end_for_departure(self, tick: int, agent_id: int, movement_id: int) -> None:
         """End personal work and offers; accrued wage claims remain payable."""
-        if self.engine_semantics_version < 21:
+        if self.engine_semantics_version != 21:
             raise ValueError("population work ending requires semantics 21")
         for employment in self.store.query(
                 "SELECT * FROM employments WHERE agent_id=? AND status='active' ORDER BY id", (agent_id,)):

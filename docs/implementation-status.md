@@ -171,7 +171,8 @@ See [the deployment guide](hostinger-vps.md). Public hosted rollout gates remain
 | Semantics 17 / schema 22 | Mutual household decisions, consent, separation and joint moves implemented | Opt-in contract | Does not complete W5 cohort and estate validation. |
 | Semantics 18 / schema 23 | Daily time, delivered care, proportional production and earned wages implemented | Opt-in contract | Full education and long-horizon validation remain. |
 | Semantics 19 / schema 24 | Same-currency cash estates and bank-principal settlement implemented | Opt-in contract | Broader succession is the separate Semantics 20 development contract. |
-| Semantics 20 / schema 25 | Estate assets, succession and household financial reporting development integrated | Current maintained maximum; unpublished development contract | Full estate acceptance, cohort replay/export and multi-decade validation remain open; see the [estate plan](plans/2026-09-07-estate-assets-and-succession.md). |
+| Semantics 20 / schema 25 | Estate assets, succession and household financial reporting development integrated | Retained compatibility; controlled W5 gate merged in #161 | Controlled estate and cohort replay/export acceptance verified; multi-decade/native validation remains open; see the [estate plan](plans/2026-09-07-estate-assets-and-succession.md). |
+| Semantics 22 / schema 31 | Funded finite-time school, tuition, attendance, credentials and job requirements | Prospective opt-in W6 implementation; review and acceptance gate pending | [Education guide](semantics22-education.md); Semantics 21 remains reserved and unsupported. |
 | Schemas 26–27 | 26 reserved for an unregistered population draft; 27 adds separate urban construction with hash-contract-v9 | Additive development migrations | No new engine semantics; historical runs retain their recorded contracts. |
 
 Adjacent implemented boundaries that do not create another engine semantics
@@ -215,8 +216,7 @@ explicitly authorized long live campaign, and a fresh provenance, license,
 dependency, and secret audit before tagging or public deployment.
 
 The separately authorized [research city roadmap](plans/2026-09-06-research-city-roadmap.md)
-also requires new economic mechanisms and research evidence. W5 household
-foundations have started; W5 completion, W6 education, W7 supply/housing, W8
+also requires new economic mechanisms and research evidence. W5 controlled household/estate acceptance is merged; W6 education is under review, W7 supply/housing, W8
 banking and W9 validation remain active work, alongside the recorded research
 and city follow-ups. Existing PRD-v1 closure does not complete that goal.
 

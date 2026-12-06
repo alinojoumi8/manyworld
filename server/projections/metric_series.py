@@ -11,7 +11,7 @@ RESIDENT_RATES = frozenset({'unemployment', 'resident_unemployment', 'sentiment'
 def metric_series_for_display(connection, names: list[str]) -> dict:
     meta = connection.execute('SELECT * FROM run_meta LIMIT 1').fetchone()
     semantics = int(json.loads(meta['config_json']).get('engine_semantics_version', 1))
-    if semantics < 21:
+    if semantics != 21:
         return {name: [dict(tick=int(row[0]), value=float(row[1])) for row in connection.execute(
             'SELECT tick,value FROM metrics WHERE name=? ORDER BY tick', (name,))] for name in names}
     end_tick = int(meta['tick'])

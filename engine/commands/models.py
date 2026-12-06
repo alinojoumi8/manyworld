@@ -74,6 +74,41 @@ class SetTimePlan(HouseholdRequest):
     care_child_ids: list[Annotated[StrictInt, Field(gt=0)]] | None = Field(default=None, max_length=32)
 
 
+class SetEducationTimePlan(HouseholdRequest):
+    type: Literal["set_education_time_plan"]
+    work_minutes: Annotated[StrictInt, Field(ge=0, le=1440)]
+    care_minutes: Annotated[StrictInt, Field(ge=0, le=1440)]
+    study_minutes: Annotated[StrictInt, Field(ge=0, le=1440)]
+    work_firm_id: Annotated[StrictInt, Field(gt=0)] | None = None
+    care_child_ids: list[Annotated[StrictInt, Field(gt=0)]] | None = Field(default=None, max_length=32)
+
+
+class EnrollEducation(HouseholdRequest):
+    type: Literal["enroll_education"]
+    student_id: Annotated[StrictInt, Field(gt=0)]
+    program_id: Annotated[StrictInt, Field(gt=0)]
+
+
+class WithdrawEducation(CommandBase):
+    type: Literal["withdraw_education"]
+    enrollment_id: Annotated[StrictInt, Field(gt=0)]
+
+
+class CloseEducationSchool(CommandBase):
+    type: Literal["close_education_school"]
+    school_id: Annotated[StrictInt, Field(gt=0)]
+
+
+class PostQualifiedJob(CommandBase):
+    type: Literal["post_qualified_job"]
+    firm_id: Annotated[StrictInt, Field(gt=0)]
+    title: str = Field(min_length=1, max_length=60)
+    wage: Annotated[StrictInt, Field(ge=0, le=1_000_000_000_000)]
+    skill_key: str = Field(min_length=1, max_length=48)
+    min_level: Annotated[StrictInt, Field(ge=0, le=5)]
+    curriculum_id: Annotated[StrictInt, Field(gt=0)] | None = None
+
+
 class ProposePartnership(HouseholdRequest):
     type: Literal["propose_partnership"]
     partner_id: Annotated[StrictInt, Field(gt=0)]

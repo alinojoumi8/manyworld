@@ -328,6 +328,10 @@ def assemble_domain_system_prompt(
             "Work, care, study, construction and journeys share the supplied daily budget. "
             "An unpaid wage claim is not spendable cash. Appointment reservations are not attendance."
         )
+    if context.get("education"):
+        system += ("\nSemantics 22 education: copy supplied eligible_actions for enrollment, withdrawal, school closure or study plans. "
+                   "Tuition is prepaid from the acting payer; only supported attendance earns XP and fees. "
+                   "Adults must plan study time. Credentials affect eligibility, not guaranteed hiring.")
     if (context.get("estate_unlisted_market") or {}).get("policy"):
         system += (
             "\nPrivate estate share actions: place_estate_unlisted_bid{lot_id,qty,buyer_account_id,"

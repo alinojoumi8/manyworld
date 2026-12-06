@@ -10,6 +10,7 @@ import run as run_module
 from engine.schema import SCHEMA_VERSION, SchemaCompatibilityError
 from engine.semantics import (
     CURRENT_ENGINE_SEMANTICS_VERSION,
+    SUPPORTED_ENGINE_SEMANTICS,
     UnsupportedEngineSemantics,
 )
 from engine.store import Store
@@ -24,7 +25,7 @@ def _stored_run(path, run_id: str, semantics: int) -> None:
     store.close()
 
 
-@pytest.mark.parametrize("version", range(1, CURRENT_ENGINE_SEMANTICS_VERSION + 1))
+@pytest.mark.parametrize("version", SUPPORTED_ENGINE_SEMANTICS)
 def test_resume_accepts_every_supported_persisted_semantics(tmp_path, version):
     run_id = f"supported-{version}"
     _stored_run(tmp_path / f"{run_id}.db", run_id, version)
@@ -253,7 +254,7 @@ def test_evolving_live_profile_enables_the_local_passport_pages():
 
 
 @pytest.mark.parametrize(
-    "version", [-1, 0, CURRENT_ENGINE_SEMANTICS_VERSION + 1, 999])
+    "version", [-1, 0, 21, CURRENT_ENGINE_SEMANTICS_VERSION + 1, 999])
 def test_fresh_run_rejects_unsupported_semantics_before_creating_database(
         tmp_path, version):
     with pytest.raises(UnsupportedEngineSemantics, match="engine_semantics_version"):
@@ -269,7 +270,7 @@ def test_resume_and_replay_reject_unsupported_stored_semantics(tmp_path):
     source_path = tmp_path / f"{run_id}.db"
     _stored_run(source_path, run_id, CURRENT_ENGINE_SEMANTICS_VERSION + 1)
 
-    supported = rf"supports 1-{CURRENT_ENGINE_SEMANTICS_VERSION}"
+    supported = rf"supports 1-20 and {CURRENT_ENGINE_SEMANTICS_VERSION}"
     with pytest.raises(UnsupportedEngineSemantics, match=supported):
         open_run({}, run_id, None, data_dir=tmp_path)
     with pytest.raises(UnsupportedEngineSemantics, match=supported):

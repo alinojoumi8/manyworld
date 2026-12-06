@@ -42,7 +42,7 @@ class RecordedBallots:
         return self._events("ballot_opened", tick) if self.active(tick) else []
 
     def _local(self, actor, tick):
-        return self.e.engine_semantics_version < 21 or self.e.population.is_local(actor, tick)
+        return self.e.engine_semantics_version != 21 or self.e.population.is_local(actor, tick)
 
     def _open(self, tick, key, electorate, choices, **details):
         if any(c["key"] == key for c in self.contests(tick)):

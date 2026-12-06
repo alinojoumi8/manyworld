@@ -20,6 +20,7 @@ from .cognition import CognitionEconomy
 from .construction import ConstructionEconomy
 from .credit import Bank
 from .daily_time import DailyTime
+from .education import Education
 from .earned_wages import EarnedWages
 from .exchange import Exchange
 from .families import HouseholdDecisions
@@ -157,6 +158,7 @@ def wire_civic_and_estate_services(economy: Any, config: dict) -> None:
     economy.city = City(economy, config.get("city"))
     economy.construction = ConstructionEconomy(economy, config.get("construction"))
     economy.daily_time = DailyTime(economy, config.get("daily_time"))
+    economy.education = Education(economy, config.get("education"))
     economy.earned_wages = EarnedWages(economy, economy.daily_time.p["normal_workday_minutes"])
     economy.civic_authority = CivicAuthority(economy)
     economy.legal_awards = LegalAwards(economy)
@@ -170,6 +172,7 @@ def wire_civic_and_estate_services(economy: Any, config: dict) -> None:
 def bind_cross_subsystem_hooks(economy: Any) -> None:
     """Attach deterministic cross-subsystem collaborators and ledger hooks."""
     economy.firms.daily_time = economy.daily_time
+    economy.labor.education = economy.education
     economy.firms.earned_wages = economy.earned_wages
     economy.firms.urban = economy.urban
 

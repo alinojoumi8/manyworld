@@ -30,7 +30,7 @@ def _atomic_operation(operation):
     """Keep draft population operations and their nested profile writes together."""
     @wraps(operation)
     def run(self, *args, **kwargs):
-        if self.economy.engine_semantics_version < 21:
+        if self.economy.engine_semantics_version != 21:
             return operation(self, *args, **kwargs)
         name = operation.__name__
         journal = self._operation_depth == 0 and name in commons_journal.OPERATIONS
@@ -65,7 +65,7 @@ class CommonsService:
     def __init__(self, economy: Economy, memory: Memory | None = None):
         self.economy = economy
         self.store = economy.store
-        self.memory = memory if memory is not None or economy.engine_semantics_version < 21 else Memory(self.store, economy.config)
+        self.memory = memory if memory is not None or economy.engine_semantics_version != 21 else Memory(self.store, economy.config)
         self._operation_depth = 0
         self.causal = CausalLinkService(self.store)
 
@@ -722,7 +722,7 @@ class CommonsService:
     def _commit(self) -> None:
         # SQLite RELEASE commits the outermost savepoint. An inner commit would
         # discard the population operation's rollback boundary (including replay).
-        if self.economy.engine_semantics_version < 21:
+        if self.economy.engine_semantics_version != 21:
             self.store.commit()
 
     def _participation_available(self, agent_id: int) -> bool:

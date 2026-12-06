@@ -89,6 +89,13 @@ export function ParticipantPanel({ participant, act }) {
             <dt className="text-slate-500">Health</dt><dd>{participant.controlled_agent?.health}</dd>
             <dt className="text-slate-500">Status</dt><dd>{participant.controlled_agent?.retired ? "retired" : "active"}</dd>
           </dl>
+          {participant.education && <section className="mt-4 text-xs" aria-label="Private education evidence">
+            <h4 className="font-semibold">Own and current wards' education</h4>
+            {participant.education.enrollments.length ? <ul className="mt-2 space-y-2">
+              {participant.education.enrollments.map(item => <li key={item.id}>Person #{item.student_id} · Program #{item.program_id} · {item.status} · {item.delivered_minutes} min · {item.paid_cents} cents earned tuition</li>)}
+            </ul> : <p>No enrollment recorded.</p>}
+            <p className="mt-2">{participant.education.credentials.length} recorded credentials. School funding and attendance are visible as aggregates in the city place inspector.</p>
+          </section>}
           <button className="button mt-4" disabled={busy || participant.running} onClick={release}>Release citizen</button>
         </section>
 

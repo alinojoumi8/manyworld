@@ -13,6 +13,8 @@ from .construction import (
     hidden_home_place_ids,
 )
 from engine.project_rights import interests_at
+from .education import public_adult_education
+from .envelope import semantics_version
 from .population import PopulationProjectionError, population_at, population_counts, cash_by_person_at
 
 
@@ -143,9 +145,17 @@ def _living_state(
         "SELECT e.id,e.agent_id,e.firm_id,e.title,e.wage_cents,e.start_tick,e.end_tick,"
         "f.name AS firm_name FROM employments e JOIN firms f ON f.id=e.firm_id "
         "WHERE e.start_tick<=? ORDER BY e.start_tick,e.id", (tick,)))
-    skill_rows = _dicts(store.query(
-        "SELECT id,tick,agent_id,skill_key,old_level,new_level,xp_delta,new_xp,source "
-        "FROM agent_skill_history WHERE tick<=? ORDER BY tick,id", (tick,)))
+    if semantics_version(store) == 22:
+        # Child attendance is private; a public skill trace must not reconstruct it.
+        skill_rows = _dicts(store.query(
+            "SELECT h.id,h.tick,h.agent_id,h.skill_key,h.old_level,h.new_level,h.xp_delta,h.new_xp,h.source "
+            "FROM agent_skill_history h LEFT JOIN person_lifecycle p ON p.agent_id=h.agent_id "
+            "WHERE h.tick<=? AND NOT (h.source LIKE 'education:%' AND "
+            "(p.birth_tick IS NULL OR h.tick-p.birth_tick<6570)) ORDER BY h.tick,h.id", (tick,)))
+    else:
+        skill_rows = _dicts(store.query(
+            "SELECT id,tick,agent_id,skill_key,old_level,new_level,xp_delta,new_xp,source "
+            "FROM agent_skill_history WHERE tick<=? ORDER BY tick,id", (tick,)))
     subscription_rows = _dicts(store.query(
         "WITH ranked AS (SELECT id,agent_id,tier,payer_type,payer_id,price_cents,"
         "effective_tick,expiry_tick,reason,ROW_NUMBER() OVER (PARTITION BY agent_id "
@@ -842,6 +852,8 @@ def build_agent_journey(
             "workplace": agent["workplace"],
         },
         "skills": agent["skills"],
+        **({"education": public_adult_education(store, agent_id, as_of_tick)}
+           if semantics_version(store) == 22 else {}),
         "projects": projects,
         "milestones": workspace["activity"],
         "public_outputs": outputs,

@@ -103,20 +103,20 @@ class ExternalAgentService:
     """
 
     def _local_actor(self, actor_id: int) -> bool:
-        if self.economy.engine_semantics_version < 21:
+        if self.economy.engine_semantics_version != 21:
             return True
         actor = self.store.query_one("SELECT id,alive,kind,age FROM agents WHERE id=?", (actor_id,))
         return bool(actor and actor["alive"] and actor["kind"] == "citizen" and actor["age"] >= 18
                     and is_local(self.economy, actor_id))
 
     def _turn_actor(self, actor_id: int) -> bool:
-        if self.economy.engine_semantics_version < 21:
+        if self.economy.engine_semantics_version != 21:
             return True
         actor = self.store.query_one('SELECT id,alive,kind,age FROM agents WHERE id=?', (actor_id,))
         return self.participant._controllable(actor)
 
     def _close_obsolete_residence_turns(self, connection_id: str, actor_id: int) -> None:
-        if self.economy.engine_semantics_version < 21:
+        if self.economy.engine_semantics_version != 21:
             return
         for turn in self.store.query(
                 "SELECT target_tick,event_cursor FROM external_agent_turns "
@@ -1628,7 +1628,7 @@ class ExternalAgentService:
                      str(turn_row["envelope_json"]), int(turn_row["event_cursor"]),
                      str(turn_row["deadline_at"]), str(turn_row["status"]),
                      str(turn_row["created_at"]), _iso()))
-            if before_night and self.economy.engine_semantics_version < 21:
+            if before_night and self.economy.engine_semantics_version != 21:
                 self._restore_replay_negative_inputs(conn)
             out = []
             for row in rows:
