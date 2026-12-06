@@ -37,6 +37,8 @@ and pseudonymizes the specific communication columns listed in the contract.
 Exporting v8 does not register schema 26 or enable Semantics 21 in normal runs.
 See the [population evidence and admission boundary](../docs/plans/2026-09-09-open-population-boundary.md#population-research-exports).
 
+Semantics 23 requires the exact maintained v13 classifications, including the eight physical production, supplier and capital journals. Arbitrary purchase and installation request keys are redacted; earlier hash contracts omit the additive schema-32 receipt and require empty production journals.
+
 Semantics 22 requires the exact maintained v12 classifications. It covers the
 eleven school, curriculum, enrollment, time, teaching, attendance, credential and
 job-requirement journals, including the existing position, urban and constitutional

@@ -8,6 +8,7 @@ is the variable the oil shock moves (PRD R9 / TECH-SPEC §9).
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from collections.abc import Mapping
 from typing import Optional
 
@@ -363,7 +364,10 @@ class Firms:
             prod = self.product(firm)
             if cache is not None:
                 cache[int(firm_id)] = (firm, prod)
-        if not firm or firm["status"] == "bankrupt":
+        network = getattr(self, "production_network", None)
+        registered = network is not None and network.site(firm_id) is not None
+        if (not firm or firm["status"] == "bankrupt"
+                or (registered and firm["status"] not in ("private","listed"))):
             return {"ok": False, "reason": "firm unavailable"}
         price = int(prod["unit_price_cents"])
         stock = int(firm["inventory"])
@@ -387,19 +391,22 @@ class Firms:
         if qty <= 0:
             return {"ok": False, "reason": "insufficient funds"}
         total = qty * price
-        self.ledger.transfer(tick, buyer_acct, int(firm["account_id"]), total,
-                             kind="goods_purchase", memo=f"buy {qty} {prod['product']}")
-        new_stock = stock - qty
-        self.store.update("firms", firm_id, inventory=new_stock)
-        if cache is not None and int(firm_id) in cache:
-            cache[int(firm_id)][0]["inventory"] = new_stock
-            self._firm_batch_cache_gen = (
-                int(getattr(self.store, "_rollback_generation", 0)),
-                int(getattr(self.store, "_firms_write_gen", 0)),
-            )
-        self.store.log_event(tick, "goods_sale", {
-            "firm_id": firm_id, "buyer_id": buyer_agent_id, "qty": qty,
-            "unit_price_cents": price, "total_cents": total}, phase="MARKET")
+        with self.store.savepoint("network_retail") if registered else nullcontext():
+            txn_id = self.ledger.transfer(tick, buyer_acct, int(firm["account_id"]), total,
+                                          kind="goods_purchase", memo=f"buy {qty} {prod['product']}")
+            new_stock = stock - qty
+            self.store.update("firms", firm_id, inventory=new_stock)
+            if cache is not None and int(firm_id) in cache:
+                cache[int(firm_id)][0]["inventory"] = new_stock
+                self._firm_batch_cache_gen = (
+                    int(getattr(self.store, "_rollback_generation", 0)),
+                    int(getattr(self.store, "_firms_write_gen", 0)),
+                )
+            self.store.log_event(tick, "goods_sale", {
+                "firm_id": firm_id, "buyer_id": buyer_agent_id, "qty": qty,
+                "unit_price_cents": price, "total_cents": total}, phase="MARKET")
+            if registered:
+                network.retail_receipt(tick, firm, buyer_agent_id, buyer_acct, qty, price, txn_id)
         return {"ok": True, "qty": qty, "total_cents": total, "unit_price_cents": price}
 
     # ── payroll (NIGHT_CLOSE on paydays) ─────────────────────────────────────

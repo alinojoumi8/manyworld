@@ -1003,6 +1003,31 @@ export function CivicCity(props) {
             </dl>
             <p>Aggregate journal evidence. No pupil or payer identities are exposed. Credentials do not guarantee jobs.</p>
           </section>}
+          {selectedPlace.production_network && <section className="civic-city__record civic-city__record--production" aria-label="Production evidence">
+            <header><span>Physical production</span><b>tick {selectedPlace.production_network.as_of_tick}</b></header>
+            <dl>
+              <div><dt>Output product</dt><dd>{selectedPlace.production_network.product_key}</dd></div>
+              <div><dt>Finished stock</dt><dd>{selectedPlace.production_network.finished_stock_units} units</dd></div>
+              {selectedPlace.production_network.resource_remaining_units != null && <div><dt>Finite resource reserve</dt><dd>{selectedPlace.production_network.resource_remaining_units} units remaining</dd></div>}
+              {Object.entries(selectedPlace.production_network.recipe).map(([key, units]) =>
+                <div key={key}><dt>{key} input stock</dt><dd>{selectedPlace.production_network.material_stock[key]} units · {units} per output</dd></div>)}
+              {selectedPlace.production_network.capital && <div><dt>Installed capital</dt><dd>{selectedPlace.production_network.capital.usable_machines} usable / {selectedPlace.production_network.capital.installed_units} installed · {selectedPlace.production_network.capital.remaining_lifetime_units} lifetime output units left · {selectedPlace.production_network.capital.uninstalled_units} uninstalled</dd></div>}
+              {selectedPlace.production_network.batch ? <>
+                <div><dt>Production today</dt><dd>{selectedPlace.production_network.batch.produced_units} produced / {selectedPlace.production_network.batch.desired_units} labor-supported units</dd></div>
+                <div><dt>Input and capital-use cost today</dt><dd>{selectedPlace.production_network.batch.material_cost_cents} + {selectedPlace.production_network.batch.capital_use_cost_cents} {selectedPlace.production_network.currency_code} cents</dd></div>
+                <div><dt>Physical limits today</dt><dd>{[
+                  ["materials", selectedPlace.production_network.batch.material_capacity],
+                  ["reserve", selectedPlace.production_network.batch.resource_capacity],
+                  ["capital", selectedPlace.production_network.batch.capital_capacity],
+                ].filter(([,value]) => value != null).map(([name,value]) => name + ": " + value).join(" · ")}</dd></div>
+              </> : <div><dt>Production today</dt><dd>No recorded production batch</dd></div>}
+              <div><dt>Sales to date</dt><dd>{selectedPlace.production_network.supplier_sales_to_date} supplier · {selectedPlace.production_network.retail_sales_to_date} retail units</dd></div>
+              {selectedPlace.production_network.suppliers.map(supplier => <div key={supplier.supplier_firm_id + ":" + supplier.product_key + ":" + supplier.currency_code}>
+                <dt>Supplier firm #{supplier.supplier_firm_id} · {supplier.product_key}</dt><dd>{supplier.delivered_units} delivered · {supplier.paid_cents} {supplier.currency_code} cents paid</dd>
+              </div>)}
+            </dl>
+            <p>Recorded physical inputs, output and payments. Capital-use cost allocates paid equipment; it is not another cash charge.</p>
+          </section>}
           <section className="civic-city__record">
             <header><span>Presence evidence</span><b>tick {tick}</b></header>
             {selectedPlace.occupants?.length ? <dl>

@@ -12,6 +12,7 @@ from typing import Any, Iterable
 
 from engine.payloads import unpack_payload
 from engine.migrations.v031_education import TABLES as EDUCATION_TABLES
+from engine.migrations.v032_production_network import TABLES as PRODUCTION_TABLES
 
 
 CONTRACT_PATH = Path(__file__).with_name("hash-contract-v1.json")
@@ -29,6 +30,7 @@ URBAN_CONTRACT_PATH = Path(__file__).with_name("hash-contract-v9.json")
 URBAN_TABLES = {"urban_parcels", "urban_construction_projects", "urban_construction_receipts", "urban_projection_history"}
 POPULATION_CONTRACT_PATH = Path(__file__).with_name("hash-contract-v8.json")
 EDUCATION_CONTRACT_PATH = Path(__file__).with_name("hash-contract-v12.json")
+PRODUCTION_CONTRACT_PATH = Path(__file__).with_name("hash-contract-v13.json")
 FTS5_MEMORY_INDEX_TABLES = frozenset({
     "memories_fts",
     "memories_fts_config",
@@ -46,7 +48,7 @@ class HashContractError(RuntimeError):
 def load_hash_contract(path: str | Path | None = None) -> dict:
     contract_path = Path(path) if path is not None else CONTRACT_PATH
     contract = json.loads(contract_path.read_text(encoding="utf-8"))
-    if contract.get("id") not in {f"hash-contract-v{version}" for version in range(1, 13)}:
+    if contract.get("id") not in {f"hash-contract-v{version}" for version in range(1, 14)}:
         raise HashContractError("unsupported hash contract")
     return contract
 
@@ -62,6 +64,8 @@ def _contract_for_database(database: Any) -> dict:
     except (sqlite3.Error, TypeError, ValueError, json.JSONDecodeError):
         semantics = 0
         config = {}
+    if semantics >= 23:
+        return load_hash_contract(PRODUCTION_CONTRACT_PATH)
     if semantics == 22:
         return load_hash_contract(EDUCATION_CONTRACT_PATH)
     has_rule_revisions = False
@@ -159,10 +163,12 @@ def _contract_inventory(connection: sqlite3.Connection, contract: dict) -> list[
 
 
 def _compatible_extensions(contract: dict) -> tuple[set[str], dict[str, set[str]]]:
+    if contract.get("id") == "hash-contract-v13":
+        return set(FTS5_MEMORY_INDEX_TABLES), {}
     if contract.get("id") == "hash-contract-v12":
         # V12 explicitly classifies every maintained authoritative table,
         # including the previously optional urban/frontier/constitutional ones.
-        return set(FTS5_MEMORY_INDEX_TABLES), {}
+        return set(FTS5_MEMORY_INDEX_TABLES) | PRODUCTION_TABLES, {}
     if contract.get("id") == "hash-contract-v11":
         tables, columns = _compatible_extensions(load_hash_contract(CURRENT_CONTRACT_PATH))
         return tables - CONSTITUTIONAL_TABLES, columns
@@ -174,7 +180,7 @@ def _compatible_extensions(contract: dict) -> tuple[set[str], dict[str, set[str]
         )
     tables, columns = _legacy_compatible_extensions(contract)
     columns.setdefault("regions", set()).add("created_tick")
-    return tables | FRONTIER_TABLES | FTS5_MEMORY_INDEX_TABLES | CONSTITUTIONAL_TABLES | EDUCATION_TABLES, columns
+    return tables | FRONTIER_TABLES | FTS5_MEMORY_INDEX_TABLES | CONSTITUTIONAL_TABLES | EDUCATION_TABLES | PRODUCTION_TABLES, columns
 
 
 def _legacy_compatible_extensions(contract: dict) -> tuple[set[str], dict[str, set[str]]]:
@@ -230,6 +236,8 @@ def verify_hash_contract(database: Any, contract: dict | None = None) -> dict:
             "hash contract classifies tables more than once: " + ",".join(sorted(overlaps)))
     connection = _connection(database)
     required = _contract_for_database(connection)["id"]
+    if required == "hash-contract-v13" and contract != load_hash_contract(PRODUCTION_CONTRACT_PATH):
+        raise HashContractError("Semantics 23 requires hash-contract-v13; production history cannot be omitted")
     if required == "hash-contract-v12" and contract != load_hash_contract(EDUCATION_CONTRACT_PATH):
         raise HashContractError("Semantics 22 requires hash-contract-v12; education history cannot be omitted")
     if required == "hash-contract-v11" and contract != load_hash_contract(CONSTITUTIONAL_CONTRACT_PATH):
@@ -263,7 +271,7 @@ def verify_hash_contract(database: Any, contract: dict | None = None) -> dict:
     for table in sorted((discovered - declared) & CONSTITUTIONAL_TABLES):
         if connection.execute(f"SELECT 1 FROM {_quote(table)} LIMIT 1").fetchone() is not None:
             raise HashContractError("populated constitutional rule_revisions requires hash-contract-v11")
-    if contract.get("id") not in {"hash-contract-v10", "hash-contract-v12"} and "created_tick" in {r[1] for r in connection.execute("PRAGMA table_info(regions)")}:
+    if contract.get("id") not in {"hash-contract-v10", "hash-contract-v12", "hash-contract-v13"} and "created_tick" in {r[1] for r in connection.execute("PRAGMA table_info(regions)")}:
         if connection.execute("SELECT 1 FROM regions WHERE created_tick<>0 LIMIT 1").fetchone():
             raise HashContractError("prospective region history requires hash-contract-v10")
     household_tables = set(load_hash_contract(V3_CONTRACT_PATH)["household_tables"])
@@ -293,6 +301,9 @@ def verify_hash_contract(database: Any, contract: dict | None = None) -> dict:
     for table in sorted((discovered - declared) & EDUCATION_TABLES):
         if connection.execute(f"SELECT 1 FROM {_quote(table)} LIMIT 1").fetchone() is not None:
             raise HashContractError("populated education history requires hash-contract-v12")
+    for table in sorted((discovered - declared) & PRODUCTION_TABLES):
+        if connection.execute(f"SELECT 1 FROM {_quote(table)} LIMIT 1").fetchone() is not None:
+            raise HashContractError("populated physical production history requires hash-contract-v13")
     missing = sorted(discovered - declared - allowed_extensions)
     stale = sorted(declared - discovered)
     if missing:
@@ -404,6 +415,13 @@ def _included_columns(
     return columns, primary_key or columns
 
 
+def contract_row_filter(table: str, contract: dict) -> str:
+    """Keep the new additive migration outside older frozen hash contracts."""
+    if table == "schema_migrations" and contract.get("id") != "hash-contract-v13":
+        return " WHERE version<>32"
+    return ""
+
+
 def table_digest(
     database: Any, table: str, *, contract: dict | None = None,
 ) -> dict:
@@ -430,7 +448,7 @@ def table_digest(
     select = ",".join(_quote(column) for column in columns)
     ordering = ",".join(_quote(column) for column in row_order)
     rows = connection.execute(
-        f"SELECT {select} FROM {_quote(table)} ORDER BY {ordering}")
+        f"SELECT {select} FROM {_quote(table)}{contract_row_filter(table, contract)} ORDER BY {ordering}")
     row_count = 0
     for row in rows:
         encoded = bytearray()

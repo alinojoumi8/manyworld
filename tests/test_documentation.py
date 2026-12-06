@@ -47,7 +47,7 @@ HANDBOOK_DOCS = (
     "plans/2026-09-07-city-society-lenses.md",
     "research/market-benchmarks.md",
     "documentation-maintenance.md", "reproducibility-release-profile.md",
-    "semantics14-external-turn-attendance.md", "semantics15-households.md", "semantics22-education.md", "adr/README.md",
+    "semantics14-external-turn-attendance.md", "semantics15-households.md", "semantics22-education.md", "semantics23-production-network.md", "adr/README.md",
     "adr/0001-owner-run-citizens-use-external-runtimes.md",
     "adr/0002-offline-owner-run-citizens-are-not-impersonated.md",
     "adr/0003-owner-run-citizen-profiles-are-generated-per-city.md",

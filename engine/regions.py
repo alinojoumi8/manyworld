@@ -621,6 +621,9 @@ class RegionalEconomy:
             "WHERE id=? AND status NOT IN ('bankrupt','acquired')", (int(exporter_firm_id),))
         if not exporter or int(exporter["inventory"]) <= 0 or exporter["region_id"] is None:
             return []
+        if self.engine_semantics_version >= 23 and self.store.query_one(
+                "SELECT 1 FROM production_sites WHERE firm_id=?", (exporter_firm_id,)):
+            return []
         try:
             product = json.loads(str(exporter["product_json"] or "{}"))
         except (TypeError, ValueError):
@@ -649,6 +652,9 @@ class RegionalEconomy:
             (int(exporter_firm_id), int(exporter_firm_id), tick, tick,
              int(exporter["region_id"])))
         for row in rows:
+            if self.engine_semantics_version >= 23 and self.store.query_one(
+                    "SELECT 1 FROM production_sites WHERE firm_id=?", (row["importer_firm_id"],)):
+                continue
             importer_currency = str(row["importer_currency"] or "USD")
             if str(row["account_currency"] or "USD") != importer_currency:
                 continue
@@ -775,6 +781,9 @@ class RegionalEconomy:
             if (str(exporter["status"]) in {"bankrupt", "acquired"}
                     or str(importer["status"]) in {"bankrupt", "acquired"}):
                 return {"ok": False, "reason": "shipment requires two active firms"}
+        if self.engine_semantics_version >= 23 and self.store.query_one(
+                "SELECT 1 FROM production_sites WHERE firm_id IN (?,?)", (exporter_id, importer_id)):
+            return {"ok": False, "reason": "registered production stock requires a typed local supplier contract"}
         if exporter["region_id"] == importer["region_id"]:
             return {"ok": False, "reason": "regional trade requires distinct regions"}
         contract_id = data.get("contract_id")

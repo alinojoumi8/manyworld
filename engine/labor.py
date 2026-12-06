@@ -27,7 +27,7 @@ class Labor:
                     and (self.engine_semantics_version < 15 or int(actor["age"]) >= 18))
 
     def _education_eligible(self, agent_id: int, job_id: int) -> bool:
-        if self.engine_semantics_version != 22:
+        if self.engine_semantics_version < 22:
             return True
         from .education import education_job_eligible
         return education_job_eligible(self.store, agent_id, job_id)

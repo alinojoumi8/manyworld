@@ -1315,19 +1315,22 @@ body::before {
   white-space: nowrap;
 }
 
-/* Evidence values are never abbreviated in the narrow school inspector. */
-.civic-city__record--education > header {
+/* Recorded values are never abbreviated in narrow evidence inspectors. */
+.civic-city__record--education > header,
+.civic-city__record--production > header {
   flex-wrap: wrap;
   gap: .25rem;
   padding-block: .4rem;
 }
 
-.civic-city__record--education dl > div {
+.civic-city__record--education dl > div,
+.civic-city__record--production dl > div {
   grid-template-columns: minmax(0, 1fr);
   gap: .2rem;
 }
 
-.civic-city__record--education dd {
+.civic-city__record--education dd,
+.civic-city__record--production dd {
   overflow: visible;
   overflow-wrap: anywhere;
   white-space: normal;

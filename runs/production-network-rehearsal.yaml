@@ -1,0 +1,23 @@
+# Provider-free finite material and capital demonstration. Declare network sites at genesis.
+extends: household-decisions-rehearsal.yaml
+engine_semantics_version: 23
+family_decisions:
+  scripted_matching: false
+lifecycle:
+  illness_onset_annual_young: 0
+  illness_onset_annual_old: 0
+firms:
+  sectors: [materials, capital_equipment, manufacturing]
+production_network:
+  sites:
+    - firm_id: 1
+      resource_units: 240
+    - firm_id: 2
+      resource_units: 24
+    - firm_id: 3
+      recipe:
+        materials_good: 2
+      capital:
+        product_key: capital_equipment_good
+        daily_units: 12
+        lifetime_units: 60

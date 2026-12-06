@@ -241,10 +241,14 @@ class ParticipantService:
             "SELECT * FROM participant_actions WHERE status IN ('executed','rejected') "
             "ORDER BY executed_at DESC,id DESC LIMIT 1")
         education = (self.ctx.e.education.decision_context(agent_id, self.store.tick)
-                     if self.engine_semantics_version == 22 and agent_id is not None
+                     if self.engine_semantics_version >= 22 and agent_id is not None
                      and meta["active_tick"] is None else None)
+        production = (self.ctx.e.production_network.decision_context(agent_id, self.store.tick)
+                      if self.engine_semantics_version >= 23 and agent_id is not None
+                      and meta["active_tick"] is None else None)
         return {
             "enabled": True, "active": agent_id is not None, "running": bool(running),
+            **({"production_network": production} if production is not None else {}),
             **({"education": education} if education is not None else {}),
             "controlled_agent": control, "completed_tick": self.store.tick,
             "next_tick": self.store.tick + 1, "queued_action": queued,
@@ -332,7 +336,7 @@ class ParticipantService:
                 "LEFT JOIN firms f ON ac.owner_type='firm' AND f.id=ac.owner_id "
                 "WHERE ac.id<>? AND (ac.owner_type<>'agent' OR a.alive=1) "
                 "ORDER BY ac.id LIMIT 250", (int(agent["checking_account_id"] or 0),))
-        accounts = [dict(row) for row in account_rows if not (self.engine_semantics_version == 22
+        accounts = [dict(row) for row in account_rows if not (self.engine_semantics_version >= 22
                     and row["owner_type"] == "education_enrollment")]
         firm = ctx.get("my_firm")
         applications = ctx.get("firm_applications", [])
@@ -719,6 +723,10 @@ class ParticipantService:
             items.append(exact_action(action,
                 f"Plan tomorrow: {action['work_minutes']} min work, {action['care_minutes']} min care",
                 f"daily-time-{index}"))
+        for action in (ctx.get("production_network") or {}).get("eligible_actions", []):
+            label = (f"Buy {action['quantity']} input units from firm {action['supplier_firm_id']}"
+                     if action["type"] == "purchase_production_input" else f"Install a purchased machine at firm {action['firm_id']}")
+            items.append(exact_action(action, label, f"production-{action['request_key']}"))
         for index, action in enumerate((ctx.get("education") or {}).get("eligible_actions", [])):
             label = action["type"].replace("_", " ").capitalize()
             if action["type"] == "set_education_time_plan":
@@ -759,7 +767,7 @@ class ParticipantService:
                     number("amount", "Amount (cents)", 300_00, 1),
                     text("purpose", "Purpose", "working capital", 120)]},
             ]
-            if self.engine_semantics_version == 22:
+            if self.engine_semantics_version >= 22:
                 from engine.cognition import SKILL_KEYS
                 firm_items.append({"type": "post_qualified_job", "label": "Post job with a skill requirement", "fields": [
                     {"name": "firm_id", "kind": "hidden", "default": firm_id},
@@ -900,8 +908,9 @@ class ParticipantService:
             if len(path) > 1:
                 nested_allowed.setdefault(path[0], set()).add(path[1])
             kind = field.get("kind")
-            if (action_type in {'found_company', 'pitch_vc'}
-                    and descriptor.get('available') is True) and kind == 'hidden':
+            exact_production = action_type in {"purchase_production_input", "install_production_capital"}
+            if kind == 'hidden' and (exact_production or (
+                    action_type in {'found_company', 'pitch_vc'} and descriptor.get('available') is True)):
                 supplied = _path_value(action, path, field.get('default'))
                 if supplied != field.get('default'):
                     raise ParticipantError(409, f'{name} is stale or unavailable')

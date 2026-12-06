@@ -14,7 +14,9 @@ from .conftest import make_agent, make_bank
 
 @pytest.fixture
 def school_world(store, request):
-    config = {"engine_semantics_version": 22, "seed": 1,
+    overrides = dict(getattr(request, "param", {}))
+    semantics = overrides.pop("semantics", 22)
+    config = {"engine_semantics_version": semantics, "seed": 1,
               "lifecycle": {"birth_annual_prob": 0, "population_mode": "drift"}}
     store.execute("UPDATE run_meta SET config_json=?", (json.dumps(config),))
     e = Economy(store, config, random.Random(1), random.Random(2))
@@ -35,7 +37,7 @@ def school_world(store, request):
         "curriculum_key": "labor-v1", "skill_key": "labor", "session_minutes": 60, "required_minutes": 120,
         "xp_numerator": 1, "xp_denominator": 6, "min_teacher_level": 1, "learners_per_teacher": 2,
         "seats": 2, "fee_per_session_cents": 100, "first_tick": 1, "last_tick": 10,
-        **getattr(request,"param",{})})
+        **overrides})
     e.cognition.award_xp(0, teacher, "labor", 10, "declared-teacher-qualification")
     job = e.labor.post_job(0, firm, "teacher", 30_000)
     assert e.labor.hire(0, e.labor.apply_job(0, teacher, job))
@@ -180,6 +182,7 @@ def test_learner_absence_atomic_settlement_and_retry(school_world, monkeypatch):
     e.education.check_invariants()
 
 
+@pytest.mark.parametrize("school_world", [{}, {"semantics":23}], indirect=True)
 def test_child_authority_adulthood_and_payer_death(school_world):
     e, owner, _, students, _, program = school_world
     guardian, account = students[0]
@@ -341,8 +344,9 @@ def test_recorded_world_rehearsal_resume_and_exact_replay(tmp_path):
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
 
 
-@pytest.mark.parametrize("school_world",[{},{"xp_numerator":1,"xp_denominator":120}],indirect=True,
-                         ids=["whole-xp","fractional-carry"])
+@pytest.mark.parametrize("school_world", [{}, {"xp_numerator":1,"xp_denominator":120},
+                         {"semantics":23,"xp_numerator":1,"xp_denominator":120}], indirect=True,
+                         ids=["whole-xp","fractional-carry","semantics23-fractional"])
 def test_declared_genesis_minor_reaches_majority_on_recorded_birthday(school_world):
     e, _, _, students, _, program = school_world
     parent, _ = students[0]
@@ -530,6 +534,7 @@ def test_education_reconciliation_error_halts_and_rolls_back_phase(tmp_path, mon
         world.close()
 
 
+@pytest.mark.parametrize("school_world", [{}, {"semantics":23}], indirect=True)
 def test_deceased_student_refund_settles_before_estate_and_empty_closure_is_logged(school_world):
     e, owner, _, students, _, program = school_world
     student, _ = students[0]
@@ -604,3 +609,28 @@ def test_daily_reconciliation_and_full_history_audit_are_distinct(school_world,m
     calls.clear()
     e.education.check_invariants()
     assert len(calls)==3
+
+@pytest.mark.parametrize("school_world", [{"semantics":23}], indirect=True)
+def test_school_and_credential_contract_is_cumulative_in_semantics23(school_world):
+    e,owner,_,students,firm,program=school_world
+    actor=students[0][0]
+    execute=ActionExecutor(e)
+    assert e.education.enabled and e.production_network.enabled
+    from engine.production_network import ProductionError
+    e.production_network.specs = [{"firm_id":firm,"resource_units":100}]
+    with pytest.raises(ProductionError,match="school labor cannot also produce goods"):
+        e.production_network.initialize()
+    assert e.store.scalar("SELECT COUNT(*) FROM production_sites")==0
+    e.production_network.specs = []
+    assert _plan(execute,actor,"study")["ok"]
+    admitted=_apply(execute,actor,program,"school")
+    assert admitted["ok"]
+    _day(e,1)
+    _day(e,2)
+    assert e.store.scalar("SELECT COUNT(*) FROM education_credentials WHERE student_id=?",(actor,))==1
+    assert e.store.scalar("SELECT SUM(produced_units) FROM firm_labor_days WHERE firm_id=?",(firm,))==0
+    curriculum=e.store.scalar("SELECT curriculum_id FROM education_programs WHERE id=?",(program,))
+    job=execute.execute_action(2,owner,{"type":"post_qualified_job","firm_id":firm,"title":"Qualified tutor",
+            "wage":100,"skill_key":"labor","min_level":1,"curriculum_id":curriculum})
+    assert job["ok"] and e.labor._education_eligible(actor,job["job_id"])
+    assert not e.labor._education_eligible(students[1][0],job["job_id"])

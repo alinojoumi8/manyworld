@@ -18,6 +18,7 @@ from .hashing import (
     _contract_for_database,
     canonical_hashes,
     classified_tables,
+    contract_row_filter,
     load_hash_contract,
     schema_inventory,
     verify_hash_contract,
@@ -111,7 +112,7 @@ def _export_table(
     select = ",".join(_quote(column) for column in column_names)
     order = ",".join(_quote(column) for column in spec["row_order"])
     source_rows = sqlite_connection.execute(
-        f"SELECT {select} FROM {_quote(table)} ORDER BY {order}")
+        f"SELECT {select} FROM {_quote(table)}{contract_row_filter(table, contract)} ORDER BY {order}")
     redaction_counts = {column: 0 for column in sorted(redacted_columns)}
     pseudonym_counts = {column: 0 for column in sorted(pseudonym_columns)}
     row_count = 0
@@ -196,7 +197,7 @@ def _build_bundle(sqlite_connection, output_root, *, contract_path, fault_hook, 
     contract = load_hash_contract(contract_path)
     if contract_path is None:
         selected = _contract_for_database(sqlite_connection)
-        if selected["id"] in {"hash-contract-v3", "hash-contract-v4", "hash-contract-v5", "hash-contract-v6", "hash-contract-v7", "hash-contract-v8", "hash-contract-v9", "hash-contract-v10", "hash-contract-v12"}:
+        if selected["id"] in {"hash-contract-v3", "hash-contract-v4", "hash-contract-v5", "hash-contract-v6", "hash-contract-v7", "hash-contract-v8", "hash-contract-v9", "hash-contract-v10", "hash-contract-v12", "hash-contract-v13"}:
             contract = selected
     verify_hash_contract(sqlite_connection, contract)
     hashes = canonical_hashes(sqlite_connection, contract)
@@ -354,7 +355,7 @@ def validate_bundle(path: str | Path, *, database: Any = None,
             with resources.sqlite_source(connection):
                 if contract_path is None:
                     contract_id = manifest.get("contract_id")
-                    if contract_id not in ({f"hash-contract-v{version}" for version in range(1, 11)} | {"hash-contract-v12"}):
+                    if contract_id not in ({f"hash-contract-v{version}" for version in range(1, 11)} | {"hash-contract-v12", "hash-contract-v13"}):
                         raise ExportBundleError("research bundle hash contract is unsupported")
                     contract_path = Path(__file__).with_name(f"{contract_id}.json")
                 contract = load_hash_contract(contract_path)

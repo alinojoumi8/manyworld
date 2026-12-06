@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from research.metric_registry import metric_catalog, read_metric_observation
+from research.metric_registry import metric_catalog, metric_definition, read_metric_observation
 
 
 def test_semantics20_catalog_matches_the_preserved_v2_catalog():
@@ -12,11 +12,13 @@ def test_semantics20_catalog_matches_the_preserved_v2_catalog():
     current = json.loads(json.dumps(metric_catalog(semantics_version=20)))
     assert current == frozen['catalog']
     assert metric_catalog()['registry_version'] == 'research-metrics-v3'
+    assert metric_definition('cpi') is not None
     assert metric_catalog(semantics_version=21)['registry_version'] == 'research-metrics-v3'
     assert json.loads(json.dumps(metric_catalog(semantics_version=22))) == frozen['catalog']
+    assert json.loads(json.dumps(metric_catalog(semantics_version=23))) == frozen['catalog']
 
 
-@pytest.mark.parametrize('semantics', [1, 7, 20, 21, 22])
+@pytest.mark.parametrize('semantics', [1, 7, 20, 21, 22, 23])
 def test_available_missing_future_and_unknown_observations_keep_the_run_registry(store, semantics):
     store.set_meta(tick=2, config_json=json.dumps({'engine_semantics_version': semantics}))
     store.record_metric(1, 'policy_rate', 125)

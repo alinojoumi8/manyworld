@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import base64
 import hashlib
@@ -270,23 +271,30 @@ class ExternalAgentService:
 
     def update_connection(self, connection_id: str, *, owner_id: str, tenant_id: str,
                           status: str, admin: bool = False) -> dict[str, Any]:
-        row = self.connection(connection_id, owner_id=owner_id, tenant_id=tenant_id, admin=admin)
-        if status not in {"active", "suspended", "revoked"}:
-            raise ExternalAgentError(400, "invalid connection status", "invalid_status")
-        if status == "active" and row["tier"] != "observer" and row["actor_id"] is None:
-            raise ExternalAgentError(409, "dedicated actor has not arrived", "actor_pending")
-        now = _iso()
-        self.store.execute(
-            "UPDATE external_agent_connections SET status=?,updated_at=? WHERE id=?",
-            (status, now, connection_id))
-        if status in {"suspended", "revoked"}:
-            self._close_pending(connection_id, f"connection_{status}")
-            self._cancel_pending_arrival(connection_id, f"connection_{status}")
-        if status == "revoked":
+        ordered = self.economy.engine_semantics_version >= 23
+        with self.store.savepoint("external_connection_update") if ordered else nullcontext():
+            row = self.connection(connection_id, owner_id=owner_id, tenant_id=tenant_id, admin=admin)
+            if status not in {"active", "suspended", "revoked"}:
+                raise ExternalAgentError(400, "invalid connection status", "invalid_status")
+            if status == "active" and row["tier"] != "observer" and row["actor_id"] is None:
+                raise ExternalAgentError(409, "dedicated actor has not arrived", "actor_pending")
+            now = _iso()
             self.store.execute(
-                "UPDATE external_agent_credentials SET revoked_at=? WHERE connection_id=? "
-                "AND revoked_at IS NULL", (now, connection_id))
-        self._audit(connection_id, f"connection.{status}", "changed", {})
+                "UPDATE external_agent_connections SET status=?,updated_at=? WHERE id=?",
+                (status, now, connection_id))
+            if status in {"suspended", "revoked"}:
+                self._close_pending(connection_id, f"connection_{status}", record_control=True)
+                self._cancel_pending_arrival(connection_id, f"connection_{status}")
+            if status == "revoked":
+                self.store.execute(
+                    "UPDATE external_agent_credentials SET revoked_at=? WHERE connection_id=? "
+                    "AND revoked_at IS NULL", (now, connection_id))
+            if ordered and row["actor_id"] is not None and row["status"] != status:
+                self.store.log_event(
+                    self.store.tick, "external_connection_status_changed",
+                    {"connection_id": connection_id, "actor_id": int(row["actor_id"]), "status": status},
+                    phase="CONTROL", subject_type="agent", subject_id=int(row["actor_id"]), importance=1.2)
+            self._audit(connection_id, f"connection.{status}", "changed", {})
         self.store.commit()
         self._notify_turn_waiters()
         return self.connection(connection_id, owner_id=owner_id,
@@ -312,13 +320,15 @@ class ExternalAgentService:
 
     def revoke_credentials(self, connection_id: str, *, owner_id: str,
                            tenant_id: str, admin: bool = False) -> dict[str, Any]:
-        self.connection(connection_id, owner_id=owner_id, tenant_id=tenant_id, admin=admin)
-        now = _iso()
-        cursor = self.store.execute(
-            "UPDATE external_agent_credentials SET revoked_at=? WHERE connection_id=? "
-            "AND revoked_at IS NULL", (now, connection_id))
-        self._close_pending(connection_id, "credentials_revoked")
-        self._audit(connection_id, "credential.revoked", "changed", {})
+        ordered = self.economy.engine_semantics_version >= 23
+        with self.store.savepoint("external_credentials_revoke") if ordered else nullcontext():
+            self.connection(connection_id, owner_id=owner_id, tenant_id=tenant_id, admin=admin)
+            now = _iso()
+            cursor = self.store.execute(
+                "UPDATE external_agent_credentials SET revoked_at=? WHERE connection_id=? "
+                "AND revoked_at IS NULL", (now, connection_id))
+            self._close_pending(connection_id, "credentials_revoked", record_control=True)
+            self._audit(connection_id, "credential.revoked", "changed", {})
         self.store.commit()
         self._notify_turn_waiters()
         return {"ok": True, "revoked": int(cursor.rowcount or 0)}
@@ -791,7 +801,10 @@ class ExternalAgentService:
             # recorded submissions at that same boundary so their CONTROL event
             # retains the source ordering and every later event reference stays
             # exact without contacting the external agent.
-            if self._replay_commons_precedes_control(tick):
+            if self.economy.engine_semantics_version >= 23:
+                self._restore_replay_commons_inputs(tick, ordered_control=True)
+                self._replay_decisions(tick, before_night=True)
+            elif self._replay_commons_precedes_control(tick):
                 self._restore_replay_commons(tick)
                 self._replay_decisions(tick, before_night=True)
             else:
@@ -1017,7 +1030,7 @@ class ExternalAgentService:
         """Replay recorded external Commons writes and feed deliveries offline."""
         self._restore_replay_commons_inputs(tick)
 
-    def _restore_replay_commons_inputs(self, tick: int) -> None:
+    def _restore_replay_commons_inputs(self, tick: int, *, ordered_control=False) -> None:
         source_path = self.config.get("replay_source_path")
         completed_tick = int(tick) - 1
         if completed_tick < 0 or not source_path or not Path(str(source_path)).exists():
@@ -1054,7 +1067,7 @@ class ExternalAgentService:
             if self._commons_factory is None:
                 raise RuntimeError("commons_factory is required to replay recorded Commons inputs")
             commons = self._commons_factory(self.economy)
-            if not entry_rows and not impression_groups and not reaction_rows:
+            if not ordered_control and not entry_rows and not impression_groups and not reaction_rows:
                 return
 
             def source_entry(source_entry_id: int):
@@ -1124,6 +1137,32 @@ class ExternalAgentService:
                     ),
                 )
                 return local_entry_id(source_entry_id)
+
+            if ordered_control:
+                entry_by_event = {int(row["created_event_id"]): int(row["id"]) for row in entry_rows}
+                for event in conn.execute(
+                    "SELECT * FROM events WHERE tick=? AND phase='COMMONS' "
+                    "AND kind IN ('commons_entry_published','commons_reaction_changed','commons_feed_delivered') ORDER BY id",
+                    (completed_tick,)):
+                    data = load_json(event["payload_json"], {})
+                    existing = self.store.query_one("SELECT kind,payload_json FROM events WHERE id=?",
+                                                    (event["id"],))
+                    if (existing and existing["kind"] == event["kind"]
+                            and load_json(existing["payload_json"], {}) == data):
+                        continue
+                    self._replay_decisions(tick, before_night=True, before_event_id=event["id"])
+                    if event["kind"] == "commons_entry_published":
+                        ensure_local_entry(entry_by_event[int(event["id"])])
+                    elif event["kind"] == "commons_reaction_changed":
+                        commons.react(int(data["agent_id"]), local_entry_id(int(data["entry_id"])),
+                                      str(data["reaction"]), active=data["status"] == "active")
+                    else:
+                        result = commons.feed(int(data["viewer_agent_id"]),kind=str(data["feed_kind"]),
+                                               community_id=data["community_id"],limit=int(data["limit"]))
+                        if (result["candidate_set_hash"] != data["candidate_set_hash"]
+                                or [int(row["id"]) for row in result["entries"]] != data["entry_ids"]):
+                            raise RuntimeError("recorded Commons feed frontier differs")
+                return
 
             for group in impression_groups:
                 source_impressions = conn.execute(
@@ -1487,11 +1526,28 @@ class ExternalAgentService:
         params = (self.store.tick, before_event_id) if before_event_id is not None else (self.store.tick,)
         events = source.execute(
             "SELECT * FROM events WHERE tick=? AND phase='CONTROL' "
-            "AND kind IN ('external_action_rejected','external_action_stale')" + boundary + " ORDER BY id",
-            params).fetchall()
+            "AND kind IN ('external_action_rejected','external_action_stale'"
+            + (",'external_connection_status_changed'" if self.economy.engine_semantics_version >= 23 else "")
+            + ")" + boundary + " ORDER BY id", params).fetchall()
         with self.store.savepoint('external_negative_inputs'):
             for event in events:
                 data = load_json(event['payload_json'], {})
+                if event["kind"] == "external_connection_status_changed":
+                    existing = self.store.query_one("SELECT kind,payload_json FROM events WHERE id=?", (event["id"],))
+                    if (existing and existing["kind"] == event["kind"]
+                            and load_json(existing["payload_json"], {}) == data):
+                        continue
+                    connection = self.store.query_one(
+                        "SELECT actor_id FROM external_agent_connections WHERE id=?", (data["connection_id"],))
+                    if (not connection or connection["actor_id"] != data["actor_id"]
+                            or event["subject_id"] != data["actor_id"]
+                            or data["status"] not in {"active","suspended","revoked"}):
+                        raise RuntimeError("recorded connection status binding is invalid")
+                    self.store.execute("UPDATE external_agent_connections SET status=?,updated_at=? WHERE id=?",
+                                       (data["status"],_iso(),data["connection_id"]))
+                    self.store.log_event(event["tick"],event["kind"],data,phase=event["phase"],
+                        subject_type=event["subject_type"],subject_id=event["subject_id"],importance=event["importance"])
+                    continue
                 row = source.execute('SELECT * FROM external_action_submissions WHERE id=?',
                                      (data.get('submission_id'),)).fetchone()
                 if (row is None or event['kind'] != f"external_action_{row['status']}"
@@ -1502,7 +1558,7 @@ class ExternalAgentService:
                     raise RuntimeError('recorded negative external input binding is invalid')
                 existing = self.store.query_one('SELECT status FROM external_action_submissions WHERE id=?', (row['id'],))
                 if existing:
-                    if self.economy.engine_semantics_version != 22 or existing['status'] == row['status']:
+                    if self.economy.engine_semantics_version < 22 or existing['status'] == row['status']:
                         continue
                     if existing['status'] != 'queued':
                         raise RuntimeError('recorded negative external input conflicts with prior receipt')
@@ -1531,7 +1587,7 @@ class ExternalAgentService:
 
     def _replay_decisions(self, tick: int, *, before_night: bool = False,
                           submission_ids=None, validate_only=False,
-                          restore_turns=True) -> list[dict[str, Any]]:
+                          restore_turns=True, before_event_id=None) -> list[dict[str, Any]]:
         source_path = self.config.get("replay_source_path")
         if not source_path or not Path(str(source_path)).exists():
             return []
@@ -1553,13 +1609,14 @@ class ExternalAgentService:
             passport_select = (
                 ",c.passport_id" if "passport_id" in source_columns
                 else ",NULL AS passport_id")
-            ordered_control = before_night and self.economy.engine_semantics_version == 22
+            ordered_control = before_night and self.economy.engine_semantics_version >= 22
             queued_events = {}
             if ordered_control:
                 queued_events = {event["submission_id"]: event["id"] for event in conn.execute(
                     "SELECT id,json_extract(payload_json,'$.submission_id') submission_id FROM events "
-                    "WHERE tick=? AND phase='CONTROL' AND kind='external_action_queued' ORDER BY id",
-                    (self.store.tick,))}
+                    "WHERE tick=? AND phase='CONTROL' AND kind='external_action_queued'"
+                    + (" AND id<?" if before_event_id is not None else "") + " ORDER BY id",
+                    (self.store.tick, before_event_id) if before_event_id is not None else (self.store.tick,))}
             # A connection may submit for a later wake. Recreate its turn at
             # the recorded completed-day boundary, not the later target day.
             turn_field = "t.completed_tick" if ordered_control else "t.target_tick"
@@ -1727,7 +1784,7 @@ class ExternalAgentService:
                             "external_connection_id": str(row["connection_id"]),
                             "replay_source_submission_id": str(row["id"])})
             if ordered_control:
-                self._restore_replay_negative_inputs(conn)
+                self._restore_replay_negative_inputs(conn, before_event_id=before_event_id)
             if self._attendance_enabled():
                 if attendance_table is not None:
                     for attendance in missed_rows:
@@ -1989,27 +2046,45 @@ class ExternalAgentService:
             "request_count=request_count+1", (connection_id, window))
 
     def _close_pending(self, connection_id: str, reason: str,
-                       *, target_tick: int | None = None) -> None:
-        clause = " AND target_tick=?" if target_tick is not None else ""
-        params: tuple[Any, ...] = (
-            "rejected",
-            _canonical([{"validator": "connection_state", "ok": False,
-                         "message": str(reason)[:200]}]),
-            _canonical([]), _iso(), str(connection_id),
-            *((int(target_tick),) if target_tick is not None else ()),
-        )
-        self.store.execute(
-            "UPDATE external_action_submissions SET status=?,validator_results_json=?,"
-            "result_json=?,completed_at=? WHERE connection_id=? AND status='queued'" + clause,
-            params)
-        turn_params: tuple[Any, ...] = (
-            _iso(), str(connection_id),
-            *((int(target_tick),) if target_tick is not None else ()),
-        )
-        self.store.execute(
-            "UPDATE external_agent_turns SET status='fallback',updated_at=? "
-            "WHERE connection_id=? AND status IN ('open','submitted')" + clause,
-            turn_params)
+                       *, target_tick: int | None = None, record_control: bool = False) -> None:
+        ordered = record_control and self.economy.engine_semantics_version >= 23
+        with self.store.savepoint("external_pending_close") if ordered else nullcontext():
+            clause = " AND target_tick=?" if target_tick is not None else ""
+            # In the new contract, external administrative cancellations are
+            # ordered inputs too. A replacement for this wake must replay after
+            # the original queued receipt was closed, not while it is still live.
+            cancelled = (self.store.query(
+                "SELECT id,actor_id,target_tick,action_json FROM external_action_submissions "
+                "WHERE connection_id=? AND status='queued'" + clause + " ORDER BY actor_id,target_tick,id",
+                (str(connection_id), *((int(target_tick),) if target_tick is not None else ())))
+                if ordered else ())
+            params: tuple[Any, ...] = (
+                "rejected",
+                _canonical([{"validator": "connection_state", "ok": False,
+                             "message": str(reason)[:200]}]),
+                _canonical([]), _iso(), str(connection_id),
+                *((int(target_tick),) if target_tick is not None else ()),
+            )
+            self.store.execute(
+                "UPDATE external_action_submissions SET status=?,validator_results_json=?,"
+                "result_json=?,completed_at=? WHERE connection_id=? AND status='queued'" + clause,
+                params)
+            turn_params: tuple[Any, ...] = (
+                _iso(), str(connection_id),
+                *((int(target_tick),) if target_tick is not None else ()),
+            )
+            self.store.execute(
+                "UPDATE external_agent_turns SET status='fallback',updated_at=? "
+                "WHERE connection_id=? AND status IN ('open','submitted')" + clause,
+                turn_params)
+            for row in cancelled:
+                action = load_json(row["action_json"], {})
+                self.store.log_event(
+                    self.store.tick, "external_action_rejected",
+                    {"submission_id": row["id"], "connection_id": str(connection_id),
+                     "actor_id": row["actor_id"], "target_tick": row["target_tick"],
+                     "action_type": action.get("type")},
+                    phase="CONTROL", subject_type="agent", subject_id=row["actor_id"], importance=1.2)
 
     def _cancel_pending_arrival(self, connection_id: str, reason: str) -> None:
         request = self.store.query_one(

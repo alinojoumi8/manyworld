@@ -290,6 +290,18 @@ class DailyTime:
         except TimeBudgetError as error:
             return {"ok": False, "reason": str(error)}
 
+    def labor_supported_output(self, tick, firm_id, output_per_worker):
+        """Recompute productive minutes, management, whole units and fractional carry."""
+        employed = int(self.store.scalar("SELECT COALESCE(SUM(a.delivered_minutes),0) FROM time_allocations a "
+            "JOIN employments e ON e.id=a.reference_id WHERE a.tick=? AND a.kind='employment' AND e.firm_id=?", (tick, firm_id)))
+        owner = int(self.store.scalar("SELECT COALESCE(SUM(delivered_minutes),0) FROM time_allocations "
+            "WHERE tick=? AND kind='owner_work' AND reference_id=?", (tick, firm_id)))
+        productive = employed or owner
+        management = owner if employed else 0
+        prior = self.store.scalar("SELECT carry_numerator FROM firm_labor_days WHERE firm_id=? AND tick<? ORDER BY tick DESC LIMIT 1", (firm_id, tick), default=0)
+        desired, carry = divmod(productive * int(output_per_worker) + int(prior), self.p["normal_workday_minutes"])
+        return productive, management, desired, carry
+
     def produce(self, tick, firm):
         firm_id = int(firm["id"])
         if self.store.query_one("SELECT 1 FROM firm_labor_days WHERE tick=? AND firm_id=?", (tick, firm_id)):
@@ -302,15 +314,14 @@ class DailyTime:
                               management_minutes=0, desired_units=0, produced_units=0, carry_numerator=0)
             return
         with self.store.savepoint("produce_from_delivered_work"):
-            employed = int(self.store.scalar("SELECT COALESCE(SUM(a.delivered_minutes),0) FROM time_allocations a "
-                "JOIN employments e ON e.id=a.reference_id WHERE a.tick=? AND a.kind='employment' AND e.firm_id=?", (tick, firm_id)))
-            owner = int(self.store.scalar("SELECT COALESCE(SUM(delivered_minutes),0) FROM time_allocations "
-                "WHERE tick=? AND kind='owner_work' AND reference_id=?", (tick, firm_id)))
-            productive = employed or owner
-            management = owner if employed else 0
             prod = self.e.firms.product(firm)
-            prior = self.store.scalar("SELECT carry_numerator FROM firm_labor_days WHERE firm_id=? AND tick<? ORDER BY tick DESC LIMIT 1", (firm_id, tick), default=0)
-            desired, carry = divmod(productive * int(prod["output_per_worker"]) + int(prior), self.p["normal_workday_minutes"])
+            productive, management, desired, carry = self.labor_supported_output(
+                tick, firm_id, prod["output_per_worker"])
+            network = getattr(self.e, "production_network", None)
+            site = network.site(firm_id) if network is not None else None
+            if site is not None:
+                network.settle(tick, firm, site, productive, management, desired, carry)
+                return
             unit_cost = max(1, int(prod["base_input_cost_cents"] * self.e.firms.commodity_index()))
             produced = max(0, min(desired, self.e.ledger.balance(firm["account_id"]) // unit_cost))
             self.store.insert("firm_labor_days", tick=tick, firm_id=firm_id, productive_minutes=productive,

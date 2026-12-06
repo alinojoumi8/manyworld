@@ -82,6 +82,8 @@ VALID_TYPES |= ESTATE_BID_TYPES
 EDUCATION_ACTION_TYPES = {"set_education_time_plan", "enroll_education", "withdraw_education",
                           "close_education_school", "post_qualified_job"}
 VALID_TYPES |= EDUCATION_ACTION_TYPES
+PRODUCTION_ACTION_TYPES = {"purchase_production_input", "install_production_capital"}
+VALID_TYPES |= PRODUCTION_ACTION_TYPES
 
 COMMUNICATION_TYPES = {"send_message", "reply_message", "forward_message"}
 _ACTION_PROVENANCE_FIELDS = {
@@ -102,6 +104,16 @@ def _authorization_payload(action: dict) -> str | None:
 
 
 class ActionExecutor:
+    def _do_purchase_production_input(self, tick, actor_id, action, phase):
+        if phase != "EXECUTION":
+            return {"ok": False, "reason": "supplier purchases may only be placed during EXECUTION"}
+        return self.e.production_network.purchase(tick, actor_id, action)
+
+    def _do_install_production_capital(self, tick, actor_id, action, phase):
+        if phase != "EXECUTION":
+            return {"ok": False, "reason": "capital may only be installed during EXECUTION"}
+        return self.e.production_network.install(tick, actor_id, action)
+
     def _do_set_education_time_plan(self, tick, actor_id, action, phase):
         try:
             result = self.e.daily_time.submit_plan(tick, actor_id, action, education_plan=True)
@@ -283,6 +295,7 @@ class ActionExecutor:
                 action["rationale_summary"] = envelope.rationale_summary
         elif (self.engine_semantics_version >= 8 and atype in VALID_TYPES
                 and not (atype in EDUCATION_ACTION_TYPES and self.engine_semantics_version < 22)
+                and not (atype in PRODUCTION_ACTION_TYPES and self.engine_semantics_version < 23)
                 and not (atype in ESTATE_BID_TYPES
                          and (self.engine_semantics_version < 20
                               or not self.e.packs.is_enabled("estates")))):
@@ -340,6 +353,7 @@ class ActionExecutor:
                     and self.engine_semantics_version < 17)
                 or (atype == "set_time_plan" and self.engine_semantics_version < 18)
                 or (atype in EDUCATION_ACTION_TYPES and self.engine_semantics_version < 22)
+                or (atype in PRODUCTION_ACTION_TYPES and self.engine_semantics_version < 23)
                 or (atype in ESTATE_BID_TYPES
                     and (self.engine_semantics_version < 20
                          or not self.e.packs.is_enabled("estates")))
@@ -450,11 +464,11 @@ class ActionExecutor:
                 # A receipt retry is auditable, but is not a second economic action.
                 idempotent_retry = (
                     self.engine_semantics_version >= 13
-                    and atype in ({"construct_building", "cancel_urban_construction", "demolish_building"} | EDUCATION_ACTION_TYPES)
+                    and atype in ({"construct_building", "cancel_urban_construction", "demolish_building"} | EDUCATION_ACTION_TYPES | PRODUCTION_ACTION_TYPES)
                     and result.get("idempotent_retry") is True
                 )
                 if (self.engine_semantics_version >= 11 and result.get("ok")
-                        and not idempotent_retry and atype not in EDUCATION_ACTION_TYPES):
+                        and not idempotent_retry and atype not in (EDUCATION_ACTION_TYPES | PRODUCTION_ACTION_TYPES)):
                     self.e.cognition.record_accepted_action(
                         tick, actor_id, atype, proposal_id=proposal_id)
                 if self.engine_semantics_version >= 8 and result.get("ok") and not idempotent_retry:
@@ -686,7 +700,11 @@ class ActionExecutor:
             return {"ok": False, "reason": "no firm to price"}
         if not self._controls_firm(actor_id, firm_id):
             return {"ok": False, "reason": "actor does not control firm"}
-        price = int(action.get("price", 0))
+        raw_price = action.get("price", 0)
+        if (self.engine_semantics_version >= 23 and self.e.production_network.site(firm_id) is not None
+                and (type(raw_price) is not int or not 1 <= raw_price <= 1_000_000_000)):
+            return {"ok": False, "reason": "registered supplier quote must be integer cents between 1 and 1000000000"}
+        price = int(raw_price)
         if price <= 0:
             return {"ok": False, "reason": "price must be positive"}
         self.e.firms.set_price(tick, firm_id, price)
@@ -704,7 +722,7 @@ class ActionExecutor:
             "SELECT id, owner_type, owner_id FROM accounts WHERE id=?", (to_acct,))
         if not dest:
             return {"ok": False, "reason": "destination account missing"}
-        if self.engine_semantics_version == 22 and dest["owner_type"] == "education_enrollment":
+        if self.engine_semantics_version >= 22 and dest["owner_type"] == "education_enrollment":
             return {"ok": False, "reason": "education escrow only accepts recorded tuition"}
         if dest["owner_type"] == "agent" and not self._alive(int(dest["owner_id"] or 0)):
             return {"ok": False, "reason": "destination agent not alive"}

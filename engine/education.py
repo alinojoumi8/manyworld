@@ -45,7 +45,7 @@ class Education:
         self.e = economy
         self.store = economy.store
         self.ledger = economy.ledger
-        self.enabled = economy.engine_semantics_version == EDUCATION_SEMANTICS_VERSION
+        self.enabled = economy.engine_semantics_version >= EDUCATION_SEMANTICS_VERSION
         if not self.enabled:
             self.schools = []
             return
@@ -107,6 +107,8 @@ class Education:
                 or operator_account["currency_code"] != firm["currency_code"]):
             raise EducationError("school operator account must use its own settlement currency")
         with self.store.savepoint("education_school"):
+            if self.e.production_network.site(firm_id) is not None:
+                raise EducationError("school labor cannot also produce goods")
             place_id = spec.get("place_id")
             if place_id is None:
                 place_id = self.e.city.register_firm_workplace(firm_id, tick)
