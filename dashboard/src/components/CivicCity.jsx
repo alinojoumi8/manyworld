@@ -926,9 +926,9 @@ export function CivicCity(props) {
             <div><dt>Funding</dt><dd>{selectedProjectMetrics.funding}/{selectedProjectMetrics.requiredFunding} cents</dd></div>
             <div><dt>Work</dt><dd>{selectedProjectMetrics.work}/{selectedProjectMetrics.requiredWork} units</dd></div>
             {selectedProject.material_contract && <>
-              <div><dt>Materials consumed</dt><dd>{selectedProject.material_contract.consumed_units}/{selectedProject.material_contract.required_units} {selectedProject.material_contract.product_key} units</dd></div>
-              <div><dt>Supplier paid</dt><dd>{selectedProject.material_contract.supplier_paid_cents} {selectedProject.material_contract.currency_code} cents</dd></div>
-              {selectedProject.material_contract.daily_rent_cents != null && <div><dt>Quoted daily rent</dt><dd>{selectedProject.material_contract.daily_rent_cents} {selectedProject.material_contract.currency_code} cents per household-day</dd></div>}
+              <div className="civic-city__wide-fact"><dt>Materials consumed</dt><dd>{selectedProject.material_contract.consumed_units}/{selectedProject.material_contract.required_units} {selectedProject.material_contract.product_key} units</dd></div>
+              <div className="civic-city__wide-fact"><dt>Supplier paid</dt><dd>{selectedProject.material_contract.supplier_paid_cents} {selectedProject.material_contract.currency_code} cents</dd></div>
+              {selectedProject.material_contract.daily_rent_cents != null && <div className="civic-city__wide-fact"><dt>Quoted daily rent</dt><dd>{selectedProject.material_contract.daily_rent_cents} {selectedProject.material_contract.currency_code} cents per household-day</dd></div>}
             </>}
             <div><dt>Milestones</dt><dd>{Number(selectedProject.milestone_count || 0)}</dd></div>
             <div><dt>Privacy</dt><dd>{selectedProject.privacy === "aggregated_private" ? "Owners and exact sites withheld" : "Public or policy-authorized site"}</dd></div>
