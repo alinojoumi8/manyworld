@@ -142,7 +142,7 @@ export function WorldWorkspace({panel,children}:{panel?:string;children?:ReactNo
     enabled:pollRuntime,retry:false,refetchInterval:pollRuntime?2000:false,
   });
   const currentRuntime=pollRuntime&&!runtime.error&&cityRuntimeMatches(runtime.data,frame,tick)?runtime.data:null;
-  const stale=city.isError||projection.transport.status!=='live';
+  const stale=city.isError||(tick==='live'&&projection.transport.status!=='live');
   const href=(path:string)=>'/runs/'+encodeURIComponent(runId)+'/'+path+'?'+cityEvidenceParams(observerState);
   // Dismiss the modal with its URL change; a deferred transition can otherwise
   // leave the inert City and focus trap mounted after history already moved.
