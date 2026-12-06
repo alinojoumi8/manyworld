@@ -105,9 +105,13 @@ def _authorization_payload(action: dict) -> str | None:
 
 class ActionExecutor:
     def _do_purchase_production_input(self, tick, actor_id, action, phase):
+        if phase != "EXECUTION":
+            return {"ok": False, "reason": "supplier purchases may only be placed during EXECUTION"}
         return self.e.production_network.purchase(tick, actor_id, action)
 
     def _do_install_production_capital(self, tick, actor_id, action, phase):
+        if phase != "EXECUTION":
+            return {"ok": False, "reason": "capital may only be installed during EXECUTION"}
         return self.e.production_network.install(tick, actor_id, action)
 
     def _do_set_education_time_plan(self, tick, actor_id, action, phase):

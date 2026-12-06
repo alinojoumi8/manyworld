@@ -22,7 +22,7 @@ finished inventory, and either:
 The optional capital contract names a different supplier product, daily
 output capacity per installed machine, and lifetime supported output units.
 A machine is not usable until an authorized controller installs a previously
-purchased unit. Installation converts that unit from purchased stock into one
+purchased unit from the oldest available paid lot. Installation converts that unit from purchased stock into one
 immutable capital receipt. On subsequent days each machine has both a daily
 limit and a remaining lifetime; each output uses one lifetime unit. Exhausted
 machines require purchased replacement units. No free equipment or maintenance
@@ -57,7 +57,7 @@ Transport and spatial construction remain distinct later work.
   matching and canonical hashing cannot disagree.
 - `install_production_capital{firm_id,request_key}`: controller installs one
   purchased capital unit. A duplicate successful request is a readback,
-  not another machine. Installation is effective from the following day.
+  not another machine. Both purchase and installation commands require EXECUTION. Installation is effective from the following day.
   An unavailable input creates no installation.
 - Ordinary `set_price`, `buy_goods`, and labor actions continue using existing
   authorization. Registered suppliers accept positive bounded integer-cent

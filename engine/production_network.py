@@ -7,6 +7,7 @@ existing finished-goods inventory is mutable. Money always uses the ledger.
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from heapq import heappop, heappush
 import unicodedata
 
 from .semantics import PRODUCTION_SEMANTICS_VERSION
@@ -379,6 +380,36 @@ class ProductionNetwork:
                 or not self.ledger.transfer_matches_legs(legs, src, dst, cents)):
             raise ProductionError("production payment does not reconcile")
 
+    def _audit_installation_fifo(self, tick):
+        """Derive oldest available paid capital lots at each installation."""
+        scope, params = ("",()) if tick is None else (" WHERE installed_tick=?",(tick,))
+        installations = self.store.query("SELECT * FROM production_capital"+scope+" ORDER BY installed_tick,id",params)
+        if not installations:
+            return
+        order_sql = (
+            "SELECT o.id,o.tick,o.buyer_firm_id,o.quantity"
+            + (" AS remaining" if tick is None else
+               "-(SELECT COUNT(*) FROM production_capital c WHERE c.order_id=o.id AND c.installed_tick<?) AS remaining")
+            + " FROM supplier_orders o JOIN production_sites s ON s.firm_id=o.buyer_firm_id "
+              "AND s.capital_product_key=o.product_key WHERE o.status='fulfilled'"
+            + ("" if tick is None else " AND o.tick<=? AND EXISTS (SELECT 1 FROM production_capital c "
+                                       "WHERE c.firm_id=o.buyer_firm_id AND c.installed_tick=?)")
+            + " ORDER BY o.tick,o.id")
+        orders = iter(self.store.query(order_sql, () if tick is None else (tick,tick,tick)))
+        order = next(orders,None)
+        lots = defaultdict(list)
+        for machine in installations:
+            while order is not None and order["tick"]<=machine["installed_tick"]:
+                if order["remaining"]>0:
+                    heappush(lots[order["buyer_firm_id"]],(order["id"],order["remaining"]))
+                order = next(orders,None)
+            available = lots[machine["firm_id"]]
+            if not available or available[0][0]!=machine["order_id"]:
+                raise ProductionError("FIFO capital installation does not reconcile")
+            order_id, remaining = heappop(available)
+            if remaining>1:
+                heappush(available,(order_id,remaining-1))
+
     def check_invariants(self, *, tick=None):
         if not self.enabled:
             return
@@ -440,6 +471,7 @@ class ProductionNetwork:
             self._audit_transfer(sale["transaction_id"], "goods_purchase", sale["buyer_account_id"],
                                  sale["seller_account_id"], sale["quantity"] * sale["unit_price_cents"],
                                  tick=sale["tick"], source_owner=("agent",sale["buyer_agent_id"]),target_owner=("firm",sale["firm_id"]))
+        self._audit_installation_fifo(tick)
         machine_scope, machine_params = ("", ()) if tick is None else (
             " WHERE c.installed_tick=? OR c.id IN (SELECT u.capital_id FROM production_capital_uses u "
             "JOIN production_batches b ON b.id=u.batch_id WHERE b.tick=?)",(tick,tick))

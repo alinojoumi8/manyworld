@@ -12,7 +12,7 @@ from tests.conftest import make_agent, make_bank
 
 
 def _build_network(store, *, cross_bank=False, output_key="ore", input_key="ore",
-                   capital_key="machine", initialize=True):
+                   capital_key="machine", initialize=True, enforce_nonnegative=None):
     config = {"engine_semantics_version": 23, "seed": 1, "lifecycle": {"birth_annual_prob": 0},
               "production_network": {"sites": [
                   {"firm_id": 1, "resource_units": 24},
@@ -20,6 +20,8 @@ def _build_network(store, *, cross_bank=False, output_key="ore", input_key="ore"
                   {"firm_id": 3, "recipe": {input_key: 2},
                    "capital": {"product_key": capital_key, "daily_units": 3, "lifetime_units": 5}},
               ]}}
+    if enforce_nonnegative is not None:
+        config["ledger"]={"enforce_non_negative_balances":enforce_nonnegative}
     store.execute("UPDATE run_meta SET config_json=?", (json.dumps(config),))
     e = Economy(store, config, random.Random(1), random.Random(2))
     e.ensure_system_accounts()
@@ -424,3 +426,80 @@ def test_full_and_daily_audits_recompute_delivered_labor_not_matching_receipts(n
     e.firms.produce(1)
     assert s.scalar("SELECT produced_units FROM production_batches WHERE firm_id=1 AND tick=1")==6
     e.production_network.check_invariants()
+
+
+def test_full_and_scoped_audits_reject_non_fifo_capital_installation(network,monkeypatch):
+    e,owners=network
+    _day(e,1)
+    assert _buy(e,owners[2],2,1,101,"machine-one",1)["ok"]
+    assert _buy(e,owners[2],2,1,101,"machine-two",1)["ok"]
+    original=e.production_network._lots
+    with pytest.raises(ProductionError,match="FIFO capital installation"):
+        with e.store.savepoint("wrong_capital_fifo"):
+            with monkeypatch.context() as context:
+                context.setattr(e.production_network,"_lots",lambda *a,**k:list(reversed(original(*a,**k))))
+                assert _install(e,owners[2],"incorrect-install",1)["ok"]
+            with pytest.raises(ProductionError,match="FIFO capital installation"):
+                e.production_network.check_invariants(tick=1)
+            e.production_network.check_invariants()
+    assert not e.store.scalar("SELECT COUNT(*) FROM production_capital")
+    assert _install(e,owners[2],"correct-install",1)["ok"]
+    assert _install(e,owners[2],"second-install",1)["ok"]
+    e.production_network.check_invariants(tick=1)
+    e.production_network.check_invariants()
+
+
+def test_wrong_execution_phase_cannot_mutate_production(network):
+    e,owners=network
+    _day(e,1)
+    purchase={"type":"purchase_production_input","buyer_firm_id":3,"supplier_firm_id":2,
+              "quantity":1,"unit_price_cents":101,"request_key":"phase-purchase"}
+    install={"type":"install_production_capital","firm_id":3,"request_key":"phase-install"}
+    s=e.store
+    before=s.scalar("SELECT COUNT(*) FROM transactions")
+    executor=ActionExecutor(e)
+    result=executor.execute_action(1,owners[2],purchase,phase="NIGHT_CLOSE")
+    assert not result["ok"] and "EXECUTION" in result["reason"]
+    assert s.scalar("SELECT COUNT(*) FROM supplier_orders")==0
+    assert s.scalar("SELECT COUNT(*) FROM transactions")==before
+    assert executor.execute_action(1,owners[2],purchase)["ok"]
+    result=executor.execute_action(1,owners[2],install,phase="MARKET")
+    assert not result["ok"] and "EXECUTION" in result["reason"]
+    assert not s.scalar("SELECT COUNT(*) FROM production_capital")
+    assert executor.execute_action(1,owners[2],install)["ok"]
+    e.production_network.check_invariants()
+
+
+def test_cached_firm_quote_change_refuses_old_supplier_quote(network):
+    e,owners=network
+    _day(e,1)
+    with e.firms.firm_batch_cache():
+        assert e.firms.product(e.firms.get(1))["unit_price_cents"]==20
+        assert ActionExecutor(e).execute_action(1,owners[0],{
+            "type":"set_price","firm_id":1,"price":40})["ok"]
+        refused=_buy(e,owners[2],1,1,20,"stale-quote",1)
+        assert not refused["ok"] and refused["reason"]=="supplier quote changed"
+        assert _buy(e,owners[2],1,1,40,"current-quote",1)["ok"]
+    e.production_network.check_invariants()
+
+
+@pytest.mark.parametrize("enforce_nonnegative",[False,True])
+def test_cross_bank_purchase_uses_existing_settlement_on_reserve_shortfall(store,enforce_nonnegative):
+    from engine.ledger import SYS_LOSS
+    e,owners=_build_network(store,cross_bank=True,enforce_nonnegative=enforce_nonnegative)
+    s=e.store
+    _day(e,1)
+    buyer=s.query_one("SELECT a.* FROM firms f JOIN accounts a ON a.id=f.account_id WHERE f.id=3")
+    assert buyer["balance_cents"]>=40
+    reserve=s.scalar("SELECT reserve_account_id FROM banks WHERE id=?",(buyer["bank_id"],))
+    e.ledger.transfer(1,reserve,e.ledger.system_account(SYS_LOSS),e.ledger.balance(reserve)-7,
+                      kind="fixture_reserve_shortfall")
+    result=_buy(e,owners[2],1,2,20,"clearing",1)
+    assert result["ok"]
+    assert e.ledger.balance(reserve)==(0 if enforce_nonnegative else -33)
+    legs=s.query("SELECT a.kind,l.delta_cents FROM ledger_entries l JOIN accounts a ON a.id=l.account_id WHERE l.txn_id=?",
+                 (result["transaction_id"],))
+    assert any(row["kind"]=="clearing_payable" and row["delta_cents"]==-33 for row in legs)==enforce_nonnegative
+    assert _buy(e,owners[2],1,2,20,"clearing",1)["idempotent_retry"]
+    e.production_network.check_invariants()
+    assert e.ledger.reconcile()[0]

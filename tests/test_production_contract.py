@@ -82,3 +82,20 @@ def test_experiment_stops_when_world_does_not_advance():
         return {"tick":3,"paused":"storage"}
     with pytest.raises(RuntimeError,match="did not advance from day 3"):
         _advance(SimpleNamespace(store=SimpleNamespace(tick=3),step=paused))
+
+
+def test_v13_action_proposal_hash_normalizes_equivalent_key_spelling(tmp_path):
+    import json
+    from research.hashing import table_digest
+    digests=[]
+    for i,key in enumerate(("caf\u00e9","cafe\u0301")):
+        store=Store(str(tmp_path/f"proposal-{i}.db"))
+        try:
+            store.init_run_meta("key-proposal",1,{"engine_semantics_version":23})
+            store.insert("action_proposals",tick=1,actor_id=1,
+                         action_type="purchase_production_input",
+                         payload_json=json.dumps({"request_key":key,"quantity":1}))
+            digests.append(table_digest(store,"action_proposals"))
+        finally:
+            store.close()
+    assert digests[0]==digests[1]
