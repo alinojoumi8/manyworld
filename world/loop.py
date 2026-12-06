@@ -785,6 +785,9 @@ class World:
                         self._invalidate_world_state()
                 elif phase == "EVENING":
                     if "conversation_pairs" not in state:
+                        if self.engine_semantics_version >= 24:
+                            with self.store.savepoint(f"tick_{tick}_rental_evening"):
+                                self.economy.city.refresh_paid_evening_presence(tick)
                         planned_pairs = self.conversations.plan_pairs(tick)
                         state["conversation_pairs"] = [
                             list(pair) for pair in planned_pairs]

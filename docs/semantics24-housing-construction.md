@@ -55,8 +55,11 @@ Only one booking per project, household and payer each day can settle. The
 recorded sole original owner receives the rent via balanced ledger transfer.
 Owner households cannot rent their own offered home. If title becomes shared
 or passes into estate custody, new bookings refuse; no automatic heir consent
-or rent distribution is inferred. Routine evening residence settles to the paid home at FINALIZE for that
-day only; already delivered morning, work and travel presence are not rewritten. Unbooked households use existing residential district anchors;
+or rent distribution is inferred. Routine evening residence refreshes to the
+paid home before EVENING conversation planning, then settles at FINALIZE after
+household reconciliation for that day only; already delivered morning, work
+and travel presence are not rewritten. Unbooked households use existing
+residential district anchors;
 those anchors do not become market-priced dwellings. Paid and actually
 occupied homes remain distinct if membership changes after booking.
 

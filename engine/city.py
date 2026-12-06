@@ -20,6 +20,11 @@ from .store import load_json
 
 SLOTS = ("morning", "business", "evening")
 LONG_LEASE_END = 2_147_483_647
+_PAID_EVENING_MEMBERS = (
+    "SELECT m.agent_id FROM housing_rent_days r "
+    "JOIN household_memberships m ON m.household_id=r.household_id "
+    "WHERE r.tick=? AND m.joined_tick<=r.tick AND (m.left_tick IS NULL OR m.left_tick>=r.tick)"
+)
 APPLICATION_FIELDS = (
     "name",
     "sector",
@@ -760,23 +765,27 @@ class City:
             return None
         return int(commons), "public_commons", int(agent["region_id"])
 
-    def _sync_routine_leases(self, tick: int) -> None:
+    def _sync_routine_leases(self, tick: int, *, paid_evening_only=False) -> None:
         if not self.enabled:
             return
+        member_filter = " AND id IN (" + _PAID_EVENING_MEMBERS + ")" if paid_evening_only else ""
         agents = self.store.query(
-            "SELECT * FROM agents WHERE alive=1 AND region_id IS NOT NULL ORDER BY id")
-        self.store.execute(
-            "UPDATE occupancy_leases SET status='cancelled',ended_tick=? "
-            "WHERE status='active' AND agent_id IN "
-            "(SELECT id FROM agents WHERE alive=0)",
-            (int(tick),),
+            "SELECT * FROM agents WHERE alive=1 AND region_id IS NOT NULL" + member_filter + " ORDER BY id",
+            (int(tick),) if paid_evening_only else (),
         )
+        if not paid_evening_only:
+            self.store.execute(
+                "UPDATE occupancy_leases SET status='cancelled',ended_tick=? "
+                "WHERE status='active' AND agent_id IN "
+                "(SELECT id FROM agents WHERE alive=0)",
+                (int(tick),),
+            )
         for agent in agents:
             agent_id = int(agent["id"])
             home_id = self._home_place(int(agent["region_id"]), agent_id, tick, include_rental=False)
             rental_home = (self.e.housing.home(tick, int(agent["region_id"]), agent_id)
                            if self.engine_semantics_version >= 24 else None)
-            for slot in ("morning", "evening"):
+            for slot in (("evening",) if paid_evening_only else ("morning", "evening")):
                 # The rent decision occurs after morning/business presence
                 # and delivered work were already recorded.
                 rented = slot == "evening" and rental_home is not None
@@ -795,6 +804,8 @@ class City:
                         source_id=int(agent["region_id"]),
                         created_tick=int(tick),
                     )
+            if paid_evening_only:
+                continue
             business = self._business_place(agent, tick)
             if business is not None:
                 place_id, source_type, source_id = business
@@ -822,11 +833,7 @@ class City:
     def establish_effective_presence(self, tick: int, *, paid_evening_only=False) -> None:
         if not self.enabled:
             return
-        member_query = (
-            "SELECT m.agent_id FROM housing_rent_days r "
-            "JOIN household_memberships m ON m.household_id=r.household_id "
-            "WHERE r.tick=? AND m.left_tick IS NULL"
-        ) if paid_evening_only else ""
+        member_query = _PAID_EVENING_MEMBERS if paid_evening_only else ""
         scope = " AND l.slot='evening' AND l.agent_id IN (" + member_query + ")" if member_query else ""
         selection = (
             "SELECT ?,slot,agent_id,place_id,id,priority,source_type FROM ("
@@ -1321,14 +1328,19 @@ class City:
         self._sync_routine_leases(tick)
         self.record_metrics(tick)
 
-    def finalize_housing(self, tick: int) -> None:
-        """Settle only paid evening slots after final household reconciliation."""
+    def refresh_paid_evening_presence(self, tick: int) -> bool:
+        """Refresh paid household evening slots without changing other slots."""
         if (self.engine_semantics_version < 24 or not self.e.housing.enabled
                 or not self.store.query_one("SELECT 1 FROM housing_rent_days WHERE tick=?", (tick,))):
-            return
-        self._sync_routine_leases(tick)
+            return False
+        self._sync_routine_leases(tick, paid_evening_only=True)
         self.establish_effective_presence(tick, paid_evening_only=True)
-        self.e.housing.settle_day(tick)
+        return True
+
+    def finalize_housing(self, tick: int) -> None:
+        """Settle only paid evening slots after final household reconciliation."""
+        if self.refresh_paid_evening_presence(tick):
+            self.e.housing.settle_day(tick)
 
     def _cancel_case_appointments(self, case_id: int, tick: int) -> None:
         appointments = self.store.query(

@@ -502,3 +502,66 @@ def test_material_option_skips_supplier_without_valid_settlement_account(world, 
     option = e.housing.material_option(1, 18, e.construction._project(project))
     assert option["product_key"] != "capital_equipment_good"
     assert world.runtime.executor.execute_action(1, 18, option)["ok"]
+
+
+def test_paid_evening_presence_precedes_conversation_planning(world, monkeypatch):
+    import asyncio
+
+    e, s = world.economy, world.store
+    project = _propose(world)["project_id"]
+    assert _terms(world, project)["ok"]
+    _fund(world, project)
+    home = _work(world, project)["place_id"]
+    e.city.establish_effective_presence(5)
+    old = s.scalar("SELECT place_id FROM effective_presence WHERE tick=5 AND slot='evening' AND agent_id=17")
+    neighbor = s.scalar("SELECT ep.agent_id FROM effective_presence ep JOIN agents a ON a.id=ep.agent_id "
+        "WHERE ep.tick=5 AND ep.slot='evening' AND ep.place_id=? AND ep.agent_id<>17 AND a.age>=18 "
+        "AND ep.agent_id NOT IN (SELECT agent_id FROM household_memberships WHERE household_id="
+        "(SELECT household_id FROM household_memberships WHERE agent_id=17 AND left_tick IS NULL) AND left_tick IS NULL) "
+        "ORDER BY ep.agent_id LIMIT 1", (old,))
+    assert neighbor is not None and old != home
+    s.execute("DELETE FROM social_ties")
+    s.insert("social_ties", agent_a=17, agent_b=neighbor, weight=1.0)
+    assert world.conversations._sample_pairs(5, 1) == [tuple(sorted((17, neighbor)))]
+    before = [dict(row) for row in s.query("SELECT * FROM effective_presence WHERE tick=5 AND slot<>'evening' ORDER BY agent_id,slot")]
+    assert _rent(world, project)["ok"]
+    calls = []
+
+    def plan(tick):
+        pairs = world.conversations._sample_pairs(tick, 1)
+        calls.append(pairs)
+        assert s.scalar("SELECT place_id FROM effective_presence WHERE tick=5 AND slot='evening' AND agent_id=17") == home
+        assert pairs == []
+        return pairs
+
+    monkeypatch.setattr(world.conversations, "plan_pairs", plan)
+    s.set_meta(tick=4, active_tick=5, next_phase="EVENING", phase_state_json="{}")
+    s.commit()
+    asyncio.run(world.step(pause_after_phase="EVENING"))
+    assert calls == [[]]
+    assert s.scalar("SELECT COUNT(*) FROM housing_rent_settlements") == 0
+    assert before == [dict(row) for row in s.query("SELECT * FROM effective_presence WHERE tick=5 AND slot<>'evening' ORDER BY agent_id,slot")]
+    e.city.finalize_housing(5)
+    e.housing.check_invariants(tick=5, completed_through=5)
+
+
+def test_finalize_refresh_clears_departed_household_member_evening_presence(world):
+    e, s = world.economy, world.store
+    household = e.households.membership(17)["household_id"]
+    previous = e.households.membership(19)
+    s.update("household_memberships", previous["id"], left_tick=4, end_reason="test_membership_change")
+    s.insert("household_memberships", household_id=household, agent_id=19, role="adult", joined_tick=4)
+    project = _propose(world)["project_id"]
+    assert _terms(world, project)["ok"]
+    _fund(world, project)
+    home = _work(world, project)["place_id"]
+    e.city.establish_effective_presence(5)
+    assert _rent(world, project)["ok"]
+    e.city.refresh_paid_evening_presence(5)
+    query = "SELECT place_id FROM effective_presence WHERE tick=5 AND slot='evening' AND agent_id=?"
+    assert s.scalar(query, (17,)) == s.scalar(query, (19,)) == home
+    assert e.households.split_household(5, 19) != household
+    e.city.finalize_housing(5)
+    assert s.scalar(query, (17,)) == home
+    assert s.scalar(query, (19,)) != home
+    e.housing.check_invariants(tick=5, completed_through=5)
