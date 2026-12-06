@@ -7,6 +7,7 @@ existing finished-goods inventory is mutable. Money always uses the ledger.
 from __future__ import annotations
 
 from collections import defaultdict, deque
+import unicodedata
 
 from .semantics import PRODUCTION_SEMANTICS_VERSION
 
@@ -25,6 +26,12 @@ def _key(value, name):
     if not isinstance(value, str) or not value.strip() or len(value) > 96 or "\x00" in value:
         raise ProductionError(f"invalid {name}")
     return value
+
+
+def _request_key(value):
+    if isinstance(value,str):
+        value = unicodedata.normalize("NFC",value)
+    return _key(value,"request_key")
 
 
 class ProductionNetwork:
@@ -196,7 +203,7 @@ class ProductionNetwork:
             supplier_id = _integer(action.get("supplier_firm_id"), "supplier_firm_id", 1)
             quantity = _integer(action.get("quantity"), "quantity", 1, 100_000)
             price = _integer(action.get("unit_price_cents"), "unit_price_cents", 1)
-            key = _key(action.get("request_key"), "request_key")
+            key = _request_key(action.get("request_key"))
         except ProductionError as exc:
             return {"ok": False, "reason": str(exc)}
         with self.store.savepoint("supplier_purchase"):
@@ -252,7 +259,7 @@ class ProductionNetwork:
     def install(self, tick, actor_id, action):
         try:
             firm_id = _integer(action.get("firm_id"), "firm_id", 1)
-            key = _key(action.get("request_key"), "request_key")
+            key = _request_key(action.get("request_key"))
         except ProductionError as exc:
             return {"ok": False, "reason": str(exc)}
         with self.store.savepoint("install_production_capital"):
@@ -384,10 +391,25 @@ class ProductionNetwork:
                 raise ProductionError("finished inventory does not reconcile")
             if site["resource_units"] is not None and made > site["resource_units"]:
                 raise ProductionError("finite resource reserve exhausted")
+            if tick is None:
+                stock = site["opening_inventory"]
+                for day in self.store.query(
+                    "SELECT tick,SUM(delta) AS delta FROM ("
+                    "SELECT tick,produced_units AS delta FROM production_batches WHERE firm_id=? UNION ALL "
+                    "SELECT tick,-quantity FROM supplier_orders WHERE supplier_firm_id=? AND status='fulfilled' UNION ALL "
+                    "SELECT tick,-quantity FROM production_retail_sales WHERE firm_id=?) "
+                    "GROUP BY tick ORDER BY tick",(firm_id,firm_id,firm_id)):
+                    stock += day["delta"]
+                    if stock < 0:
+                        raise ProductionError("historical finished stock is negative")
         if self.store.query_one("SELECT 1 FROM firm_labor_days l JOIN production_sites s ON s.firm_id=l.firm_id "
                                 "LEFT JOIN production_batches b ON b.firm_id=l.firm_id AND b.tick=l.tick WHERE b.id IS NULL"):
             raise ProductionError("network production day lacks batch receipt")
-        for order in self.store.query("SELECT * FROM supplier_orders ORDER BY id"):
+        order_scope, order_params = ("", ()) if tick is None else (
+            " WHERE tick=? OR id IN (SELECT u.order_id FROM production_input_uses u "
+            "JOIN production_batches b ON b.id=u.batch_id WHERE b.tick=? UNION "
+            "SELECT c.order_id FROM production_capital c WHERE c.installed_tick=?)",(tick,tick,tick))
+        for order in self.store.query("SELECT * FROM supplier_orders"+order_scope+" ORDER BY id",order_params):
             buyer_site, seller_site = self.site(order["buyer_firm_id"]), self.site(order["supplier_firm_id"])
             if (order["product_key"] != seller_site["product_key"] or
                     (order["product_key"] not in self.recipe(order["buyer_firm_id"])

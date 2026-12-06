@@ -30,9 +30,12 @@ def _atomic_operation(operation):
     """Keep draft population operations and their nested profile writes together."""
     @wraps(operation)
     def run(self, *args, **kwargs):
+        name = operation.__name__
+        if self.economy.engine_semantics_version >= 23 and name in {"publish","react","feed"}:
+            with self.store.savepoint(f"commons_{name}"):
+                return operation(self, *args, **kwargs)
         if self.economy.engine_semantics_version != 21:
             return operation(self, *args, **kwargs)
-        name = operation.__name__
         journal = self._operation_depth == 0 and name in commons_journal.OPERATIONS
         if journal and name == 'ensure_profile' and self.store.query_one(
                 'SELECT 1 FROM commons_profiles WHERE agent_id=?',
@@ -360,6 +363,17 @@ class CommonsService:
                               "position": position, "score_components": components,
                               "read": impression["read_tick"] is not None})
         if record_impressions:
+            if self.economy.engine_semantics_version >= 23:
+                # The delivery boundary is authoritative even when every
+                # impression dedupes, or the feed is empty. Replay applies
+                # precisely the preceding posts/reactions and no later writes.
+                self.store.log_event(
+                    self.store.tick, "commons_feed_delivered",
+                    {"viewer_agent_id": viewer_agent_id, "feed_kind": kind,
+                     "community_id": community_id, "limit": max(1,min(limit,100)),
+                     "candidate_set_hash": candidate_hash,
+                     "entry_ids": [int(row["id"]) for row in delivered]},
+                    phase="COMMONS", subject_type="agent", subject_id=viewer_agent_id, importance=0.2)
             self._commit()
         return {"feed_kind": kind, "policy": {"id": int(policy["id"]),
                 "key": str(policy["policy_key"]), "version": int(policy["version"]),

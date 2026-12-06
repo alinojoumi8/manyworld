@@ -271,13 +271,13 @@ class ExternalAgentService:
 
     def update_connection(self, connection_id: str, *, owner_id: str, tenant_id: str,
                           status: str, admin: bool = False) -> dict[str, Any]:
-        row = self.connection(connection_id, owner_id=owner_id, tenant_id=tenant_id, admin=admin)
-        if status not in {"active", "suspended", "revoked"}:
-            raise ExternalAgentError(400, "invalid connection status", "invalid_status")
-        if status == "active" and row["tier"] != "observer" and row["actor_id"] is None:
-            raise ExternalAgentError(409, "dedicated actor has not arrived", "actor_pending")
         ordered = self.economy.engine_semantics_version >= 23
         with self.store.savepoint("external_connection_update") if ordered else nullcontext():
+            row = self.connection(connection_id, owner_id=owner_id, tenant_id=tenant_id, admin=admin)
+            if status not in {"active", "suspended", "revoked"}:
+                raise ExternalAgentError(400, "invalid connection status", "invalid_status")
+            if status == "active" and row["tier"] != "observer" and row["actor_id"] is None:
+                raise ExternalAgentError(409, "dedicated actor has not arrived", "actor_pending")
             now = _iso()
             self.store.execute(
                 "UPDATE external_agent_connections SET status=?,updated_at=? WHERE id=?",
@@ -294,7 +294,7 @@ class ExternalAgentService:
                     self.store.tick, "external_connection_status_changed",
                     {"connection_id": connection_id, "actor_id": int(row["actor_id"]), "status": status},
                     phase="CONTROL", subject_type="agent", subject_id=int(row["actor_id"]), importance=1.2)
-        self._audit(connection_id, f"connection.{status}", "changed", {})
+            self._audit(connection_id, f"connection.{status}", "changed", {})
         self.store.commit()
         self._notify_turn_waiters()
         return self.connection(connection_id, owner_id=owner_id,
@@ -320,13 +320,15 @@ class ExternalAgentService:
 
     def revoke_credentials(self, connection_id: str, *, owner_id: str,
                            tenant_id: str, admin: bool = False) -> dict[str, Any]:
-        self.connection(connection_id, owner_id=owner_id, tenant_id=tenant_id, admin=admin)
-        now = _iso()
-        cursor = self.store.execute(
-            "UPDATE external_agent_credentials SET revoked_at=? WHERE connection_id=? "
-            "AND revoked_at IS NULL", (now, connection_id))
-        self._close_pending(connection_id, "credentials_revoked", record_control=True)
-        self._audit(connection_id, "credential.revoked", "changed", {})
+        ordered = self.economy.engine_semantics_version >= 23
+        with self.store.savepoint("external_credentials_revoke") if ordered else nullcontext():
+            self.connection(connection_id, owner_id=owner_id, tenant_id=tenant_id, admin=admin)
+            now = _iso()
+            cursor = self.store.execute(
+                "UPDATE external_agent_credentials SET revoked_at=? WHERE connection_id=? "
+                "AND revoked_at IS NULL", (now, connection_id))
+            self._close_pending(connection_id, "credentials_revoked", record_control=True)
+            self._audit(connection_id, "credential.revoked", "changed", {})
         self.store.commit()
         self._notify_turn_waiters()
         return {"ok": True, "revoked": int(cursor.rowcount or 0)}
@@ -1065,7 +1067,7 @@ class ExternalAgentService:
             if self._commons_factory is None:
                 raise RuntimeError("commons_factory is required to replay recorded Commons inputs")
             commons = self._commons_factory(self.economy)
-            if not entry_rows and not impression_groups and not reaction_rows:
+            if not ordered_control and not entry_rows and not impression_groups and not reaction_rows:
                 return
 
             def source_entry(source_entry_id: int):
@@ -1138,29 +1140,29 @@ class ExternalAgentService:
 
             if ordered_control:
                 entry_by_event = {int(row["created_event_id"]): int(row["id"]) for row in entry_rows}
-                writes = iter(conn.execute(
+                for event in conn.execute(
                     "SELECT * FROM events WHERE tick=? AND phase='COMMONS' "
-                    "AND kind IN ('commons_entry_published','commons_reaction_changed') ORDER BY id",
-                    (completed_tick,)))
-                next_write = next(writes, None)
-
-                def replay_writes_through(frontier=None):
-                    nonlocal next_write
-                    while next_write is not None and (frontier is None or next_write["id"] <= frontier):
-                        event = next_write
-                        next_write = next(writes, None)
-                        existing = self.store.query_one("SELECT kind,payload_json FROM events WHERE id=?",
-                                                        (event["id"],))
-                        if (existing and existing["kind"] == event["kind"]
-                                and load_json(existing["payload_json"], {}) == load_json(event["payload_json"], {})):
-                            continue
-                        self._replay_decisions(tick, before_night=True, before_event_id=event["id"])
-                        if event["kind"] == "commons_entry_published":
-                            ensure_local_entry(entry_by_event[int(event["id"])])
-                        else:
-                            data = load_json(event["payload_json"], {})
-                            commons.react(int(data["agent_id"]), local_entry_id(int(data["entry_id"])),
-                                          str(data["reaction"]), active=data["status"] == "active")
+                    "AND kind IN ('commons_entry_published','commons_reaction_changed','commons_feed_delivered') ORDER BY id",
+                    (completed_tick,)):
+                    data = load_json(event["payload_json"], {})
+                    existing = self.store.query_one("SELECT kind,payload_json FROM events WHERE id=?",
+                                                    (event["id"],))
+                    if (existing and existing["kind"] == event["kind"]
+                            and load_json(existing["payload_json"], {}) == data):
+                        continue
+                    self._replay_decisions(tick, before_night=True, before_event_id=event["id"])
+                    if event["kind"] == "commons_entry_published":
+                        ensure_local_entry(entry_by_event[int(event["id"])])
+                    elif event["kind"] == "commons_reaction_changed":
+                        commons.react(int(data["agent_id"]), local_entry_id(int(data["entry_id"])),
+                                      str(data["reaction"]), active=data["status"] == "active")
+                    else:
+                        result = commons.feed(int(data["viewer_agent_id"]),kind=str(data["feed_kind"]),
+                                               community_id=data["community_id"],limit=int(data["limit"]))
+                        if (result["candidate_set_hash"] != data["candidate_set_hash"]
+                                or [int(row["id"]) for row in result["entries"]] != data["entry_ids"]):
+                            raise RuntimeError("recorded Commons feed frontier differs")
+                return
 
             for group in impression_groups:
                 source_impressions = conn.execute(
@@ -1175,9 +1177,6 @@ class ExternalAgentService:
                         int(group["policy_id"]),
                     ),
                 ).fetchall()
-                if ordered_control and source_impressions:
-                    replay_writes_through(max(int(source_entry(int(row["entry_id"]))["created_event_id"])
-                                              for row in source_impressions))
                 expected_entries = [
                     ensure_local_entry(int(row["entry_id"]))
                     for row in source_impressions
@@ -1201,9 +1200,6 @@ class ExternalAgentService:
             # completed tick. Defer entries absent from the recorded feed until
             # after that delivery; entries present in a delivery are materialized
             # above just before the corresponding feed call.
-            if ordered_control:
-                replay_writes_through()
-                return
             for row in entry_rows:
                 ensure_local_entry(int(row["id"]))
 

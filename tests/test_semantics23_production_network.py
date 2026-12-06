@@ -12,7 +12,7 @@ from tests.conftest import make_agent, make_bank
 
 
 @pytest.fixture
-def network(store):
+def network(store,request):
     config = {"engine_semantics_version": 23, "seed": 1, "lifecycle": {"birth_annual_prob": 0},
               "production_network": {"sites": [
                   {"firm_id": 1, "resource_units": 24},
@@ -27,8 +27,9 @@ def network(store):
                           population_target=10, specialization_json="{}", x=0.5, y=0.5,
                           legal_ruleset="northstar-us-inspired-1.0")
     bank = make_bank(e)
-    owners = [make_agent(e, bank, name, cash=100_000, region_id=region)[0]
-              for name in ("Miner", "Machine operator", "Widget maker", "Buyer")]
+    second_bank = make_bank(e,name="OtherBank") if getattr(request,"param",False) else bank
+    owners = [make_agent(e, bank if index<2 else second_bank, name, cash=100_000, region_id=region)[0]
+              for index,name in enumerate(("Miner", "Machine operator", "Widget maker", "Buyer"))]
     for owner, product, output, price in zip(owners, ("ore", "machine", "widget"), (6, 2, 6), (20, 101, 100)):
         e.firms.found_firm(0, owner, product, "manufacturing", opening_capital_cents=10_000,
                           product={"product":product,"output_per_worker":output,
@@ -319,3 +320,58 @@ def test_full_and_daily_audits_reject_non_fifo_lot_selection(network,monkeypatch
             e.production_network.check_invariants()
     assert not e.store.scalar("SELECT COUNT(*) FROM production_input_uses")
     e.production_network.check_invariants()
+
+
+def test_unicode_request_key_identity_is_idempotent(network):
+    e,owners=network
+    _day(e,1)
+    first=_buy(e,owners[2],1,2,20,"caf\u00e9",1)
+    retry=_buy(e,owners[2],1,2,20,"cafe\u0301",1)
+    assert first["ok"] and retry["idempotent_retry"] and first["order_id"]==retry["order_id"]
+    assert _buy(e,owners[2],2,1,101,"machine",1)["ok"]
+    first=_install(e,owners[2],"caf\u00e9",1)
+    retry=_install(e,owners[2],"cafe\u0301",1)
+    assert first["ok"] and retry["idempotent_retry"]
+    assert e.store.scalar("SELECT COUNT(*) FROM production_capital")==1
+    assert e.store.scalar("SELECT COUNT(*) FROM supplier_orders")==2
+    e.production_network.check_invariants()
+
+
+def test_full_audit_rejects_negative_historical_finished_stock(network):
+    e,owners=network
+    _day(e,1)
+    assert _buy(e,owners[2],1,6,20,"material",1)["ok"]
+    assert _buy(e,owners[2],2,1,101,"machine",1)["ok"]
+    assert _install(e,owners[2],"install",1)["ok"]
+    _day(e,2)
+    s=e.store
+    firm=e.firms.get(3)
+    assert firm["inventory"]==3
+    buyer=e.ledger.agent_checking_id(owners[3])
+    with pytest.raises(ProductionError,match="historical finished stock is negative"):
+        with s.savepoint("invalid_historical_sale"):
+            txn=e.ledger.transfer(1,buyer,firm["account_id"],100,kind="goods_purchase")
+            s.update("firms",3,inventory=2)
+            e.production_network.retail_receipt(1,firm,owners[3],buyer,1,100,txn)
+            assert e.production_network.site_at(3,1)["finished_stock_units"]==-1
+            e.production_network.check_invariants()
+    e.production_network.check_invariants()
+
+
+@pytest.mark.parametrize("network",[True],indirect=True)
+def test_cross_bank_payment_survives_bank_failure_audit(network):
+    e,owners=network
+    s=e.store
+    _day(e,1)
+    result=_buy(e,owners[2],1,2,20,"cross-bank",1)
+    assert result["ok"]
+    order=s.query_one("SELECT * FROM supplier_orders WHERE id=?",(result["order_id"],))
+    accounts=[s.query_one("SELECT * FROM accounts WHERE id=?",(order[k],))
+              for k in ("buyer_account_id","supplier_account_id")]
+    assert accounts[0]["bank_id"] != accounts[1]["bank_id"]
+    assert s.scalar("SELECT COUNT(*) FROM ledger_entries WHERE txn_id=?",(result["transaction_id"],))==4
+    e.bank.fail_bank(2,accounts[0]["bank_id"])
+    for account in accounts:
+        assert s.scalar("SELECT bank_id FROM accounts WHERE id=?",(account["id"],))==account["bank_id"]
+    e.production_network.check_invariants()
+    assert e.ledger.reconcile()[0]

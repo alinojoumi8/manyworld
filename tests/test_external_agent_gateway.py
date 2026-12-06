@@ -1589,3 +1589,70 @@ def test_semantics23_cancelled_wake_and_replacement_replay_in_control_order(tmp_
     finally:
         replay.close()
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+
+
+def test_semantics23_feed_delivery_and_reaction_only_tick_replay(tmp_path):
+    from run import open_run,replay_headless
+    source_root=tmp_path/"source"
+    source_root.mkdir()
+    world=_world(source_root,engine_semantics_version=23)
+    source=Path(world.store.path)
+    try:
+        service=world.runtime.external
+        created=service.create_connection(tenant_id="test",owner_id="owner",display_name="Reader",tier="actor")
+        asyncio.run(world.step())
+        auth=service.authenticate(created["credential"]["token"],rate_limit=False)
+        actor=int(auth["actor_id"])
+        first=world.commons.publish(actor,body="Earlier post")
+        second=world.commons.publish(actor,body="Later post")
+        asyncio.run(world.step())
+        world.commons.react(actor,int(first["id"]),"like")
+        feed=world.commons.feed(actor,kind="hot",limit=1)
+        assert [row["id"] for row in feed["entries"]]==[first["id"]]
+        asyncio.run(world.step())
+        world.commons.react(actor,int(first["id"]),"like",active=False)
+        # No post or feed on this completed day; the old reaction row retains
+        # its first day, but the removal event must still be replayed.
+        asyncio.run(world.step())
+        assert world.store.scalar("SELECT status FROM commons_reactions")=="removed"
+    finally:
+        world.close()
+    digest=hashlib.sha256(source.read_bytes()).hexdigest()
+    store,replay,_=open_run({},None,"world",replay_source_dir=source_root,data_dir=tmp_path/"replay")
+    try:
+        asyncio.run(replay_headless(replay,4))
+        proof=verify_replay(source,store.path)
+        assert proof["exact"],proof["differences"]
+        assert store.scalar("SELECT status FROM commons_reactions")=="removed"
+        assert store.scalar("SELECT COUNT(*) FROM events WHERE kind='commons_feed_delivered'")>=1
+    finally:
+        replay.close()
+    assert hashlib.sha256(source.read_bytes()).hexdigest()==digest
+
+
+def test_semantics23_credential_revocation_is_atomic_with_cancellation(tmp_path,monkeypatch):
+    world=_world(tmp_path,engine_semantics_version=23)
+    try:
+        service=world.runtime.external
+        created=_connection(world)
+        auth=service.authenticate(created["credential"]["token"],rate_limit=False)
+        turn=service.turn(auth)
+        receipt=service.submit_action(auth,{"target_tick":turn["target_tick"],
+            "action":{"type":"do_nothing"},"observed_projection_hash":turn["projection_hash"],
+            "idempotency_key":"queued"})
+        assert receipt["status"]=="queued"
+        original=world.store.log_event
+        def fail(tick,kind,*args,**kwargs):
+            if kind=="external_action_rejected":
+                raise RuntimeError("injected cancellation event failure")
+            return original(tick,kind,*args,**kwargs)
+        with monkeypatch.context() as context:
+            context.setattr(world.store,"log_event",fail)
+            with pytest.raises(RuntimeError,match="injected cancellation"):
+                service.revoke_credentials(auth["id"],owner_id="owner-a",tenant_id="tenant-a")
+        assert service.receipt(auth,receipt["submission_id"])["status"]=="queued"
+        assert world.store.scalar("SELECT COUNT(*) FROM external_agent_credentials WHERE connection_id=? AND revoked_at IS NOT NULL",(auth["id"],))==0
+        assert service.revoke_credentials(auth["id"],owner_id="owner-a",tenant_id="tenant-a")["ok"]
+        assert service.receipt(auth,receipt["submission_id"])["status"]=="rejected"
+    finally:
+        world.close()
