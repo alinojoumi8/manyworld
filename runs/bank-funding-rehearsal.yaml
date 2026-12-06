@@ -1,0 +1,12 @@
+# Same underwriting in both arms; the comparator changes only regime.
+extends: housing-construction-rehearsal.yaml
+engine_semantics_version: 25
+bank_funding:
+  regime: capital_supplemented
+  min_capital_buffer_bps: 1000
+  min_cash_collateral_bps: 1000
+  firm_cash_flow_window_ticks: 30
+  min_firm_debt_service_coverage_bps: 10000
+banks:
+  initial_reserve_ratio: 0.1005
+  initial_equity_ratio: 0.10

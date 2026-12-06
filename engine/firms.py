@@ -566,6 +566,10 @@ class Firms:
             "SELECT * FROM loans WHERE borrower_type='firm' AND borrower_id=? AND status='active' "
             "ORDER BY id", (firm_id,))
         for loan in loans:
+            bank = getattr(self, "bank", None)
+            if bank is not None and bank.funding_policy is not None:
+                bank._default_loan(tick, loan, bankruptcy=True)
+                continue
             cash = self.ledger.balance(firm_acct)
             if cash <= 0:
                 break

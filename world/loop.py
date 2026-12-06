@@ -1460,6 +1460,11 @@ class World:
                 - self.economy.bank.clearing_overdraft_cents(bid)
             )
             shortfall = required - net_reserves
+            if self.economy.bank.funding_policy is not None:
+                from engine.bank_funding import ceiling_ratio
+                required = ceiling_ratio(self.economy.bank.deposits(bid), int(b["reserve_requirement_bps"]))
+                shortfall = required - net_reserves
+                shortfall -= self.economy.bank.capital_liquidity_support(tick, bid, shortfall)
             if shortfall > 0:
                 supported = False
                 if cb is not None:

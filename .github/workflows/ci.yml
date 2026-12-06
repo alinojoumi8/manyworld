@@ -442,6 +442,26 @@ jobs:
       - name: Verify paired housing supply, interruption, and exact replay
         run: python -m research.housing_construction_experiment --output "${{ runner.temp }}/mw29-housing"
 
+  semantics25-bank-funding:
+    name: Semantics 25 cash-funded credit and underwriting
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.lock
+      - name: Install locked dependencies
+        run: python -m pip install --require-hashes -r requirements.lock
+      - name: Verify funding constraints, repayment, and default accounting
+        run: python -m pytest -q tests/test_semantics25_bank_funding.py
+      - name: Verify paired credit funding, interruption, and exact replay
+        run: python -m research.bank_funding_experiment --output "${{ runner.temp }}/mw30-banking"
+
   core-replay-and-commons:
     name: Core replay, exports, and commons
     runs-on: ubuntu-latest
