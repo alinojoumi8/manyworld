@@ -1452,7 +1452,7 @@ def initialize_schema(conn) -> None:
             "evidence_json TEXT NOT NULL DEFAULT '[]'")
     apply_migrations(
         conn, source_schema=source_schema, target_schema=SCHEMA_VERSION)
-    if SCHEMA_VERSION >= 31:
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='education_attendance'").fetchone():
         # Reconciliation reads receipts by enrollment, not session. This is a
         # physical lookup aid and does not change migration or canonical data.
         conn.execute("CREATE INDEX IF NOT EXISTS ix_education_attendance_enrollment "
