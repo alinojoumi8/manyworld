@@ -6,7 +6,7 @@ existing finished-goods inventory is mutable. Money always uses the ledger.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 
 from .semantics import PRODUCTION_SEMANTICS_VERSION
 
@@ -423,34 +423,43 @@ class ProductionNetwork:
                         use["quantity"] > site["machine_daily_units"] or next_worn > life or use["cost_cents"] != expected_cost):
                     raise ProductionError("capital capacity or allocated cost does not reconcile")
                 worn = next_worn
-        # The full audit advances material stock once through the receipt
-        # history, not once through every old lot for every production day.
-        # Same-day purchases and uses are applied only before the next day.
+        # Walk purchases once for the full audit. A purchase made on the batch
+        # day is not available until the following day; FIFO uses receipt IDs.
         material_stock = defaultdict(int)
-        material_events = iter(self.store.query(
-            "SELECT tick,buyer_firm_id AS firm_id,product_key,quantity AS delta "
-            "FROM supplier_orders WHERE status='fulfilled' UNION ALL "
-            "SELECT b.tick,b.firm_id,o.product_key,-u.quantity FROM production_input_uses u "
-            "JOIN production_batches b ON b.id=u.batch_id JOIN supplier_orders o ON o.id=u.order_id "
-            "ORDER BY tick,firm_id,product_key")) if tick is None else iter(())
-        event = next(material_events, None)
+        material_lots = defaultdict(deque)
+        reserve_used = defaultdict(int)
+        orders = iter(self.store.query(
+            "SELECT id,tick,buyer_firm_id,product_key,quantity FROM supplier_orders "
+            "WHERE status='fulfilled' ORDER BY tick,id")) if tick is None else iter(())
+        order = next(orders, None)
         for batch in self.store.query("SELECT * FROM production_batches"+scope+" ORDER BY tick,id",params):
-            while event is not None and event["tick"] < batch["tick"]:
-                material_stock[event["firm_id"], event["product_key"]] += event["delta"]
-                event = next(material_events, None)
-            site = self.site(batch["firm_id"])
+            while order is not None and order["tick"] < batch["tick"]:
+                key = (order["buyer_firm_id"],order["product_key"])
+                material_stock[key] += order["quantity"]
+                material_lots[key].append([order["id"],order["quantity"]])
+                order = next(orders, None)
+            firm_id = batch["firm_id"]
+            site = self.site(firm_id)
             labor = self.store.query_one("SELECT * FROM firm_labor_days WHERE firm_id=? AND tick=?",
-                                         (batch["firm_id"], batch["tick"]))
-            recipe = self.recipe(batch["firm_id"])
+                                         (firm_id, batch["tick"]))
+            recipe = self.recipe(firm_id)
             if tick is None:
-                material = min(material_stock[batch["firm_id"], key] // units
-                               for key, units in recipe.items()) if recipe else None
+                material = min(material_stock[firm_id,key] // units
+                               for key,units in recipe.items()) if recipe else None
             else:
-                material = min(sum(lot["remaining"] for lot in self._lots(batch["firm_id"], key, batch["tick"],
-                               before_production=True)) // units for key, units in recipe.items()) if recipe else None
-            resource = None if site["resource_units"] is None else site["resource_units"] - int(
-                self.store.scalar("SELECT COALESCE(SUM(produced_units),0) FROM production_batches WHERE firm_id=? AND tick<?",
-                                  (batch["firm_id"], batch["tick"])))
+                for key in recipe:
+                    lots = self._lots(firm_id,key,batch["tick"],before_production=True)
+                    material_lots[firm_id,key] = deque([lot["id"],lot["remaining"]] for lot in lots)
+                    material_stock[firm_id,key] = sum(lot["remaining"] for lot in lots)
+                material = min(material_stock[firm_id,key] // units
+                               for key,units in recipe.items()) if recipe else None
+            resource = None
+            if site["resource_units"] is not None:
+                used = reserve_used[firm_id] if tick is None else int(self.store.scalar(
+                    "SELECT COALESCE(SUM(produced_units),0) FROM production_batches WHERE firm_id=? AND tick<?",
+                    (firm_id,batch["tick"])))
+                resource = site["resource_units"] - used
+                reserve_used[firm_id] += batch["produced_units"]
             capital = (sum(min(site["machine_daily_units"], site["machine_lifetime_units"] - row["worn"])
                            for row in self._machines(site, batch["tick"])) if site["capital_product_key"] else None)
             if (material, resource, capital) != (batch["material_capacity"], batch["resource_capacity"], batch["capital_capacity"]):
@@ -460,13 +469,31 @@ class ProductionNetwork:
             if (not labor or labor["desired_units"] != batch["desired_units"]
                     or labor["produced_units"] != batch["produced_units"] or batch["produced_units"] != min(limits)):
                 raise ProductionError("production batch and delivered labor do not reconcile")
-            counts, cost = {}, 0
-            for use in self.store.query("SELECT u.quantity,o.product_key,o.buyer_firm_id,o.tick,o.status,o.unit_price_cents "
+            expected_uses = {}
+            for key,units in recipe.items():
+                due = units * batch["produced_units"]
+                lots = material_lots[firm_id,key]
+                while due > 0 and lots:
+                    lot = lots[0]
+                    take = min(due,lot[1])
+                    expected_uses[lot[0]] = take
+                    lot[1] -= take
+                    due -= take
+                    material_stock[firm_id,key] -= take
+                    if not lot[1]:
+                        lots.popleft()
+                if due:
+                    raise ProductionError("FIFO material stock insufficient")
+            counts, actual_uses, cost = {}, {}, 0
+            for use in self.store.query("SELECT u.order_id,u.quantity,o.product_key,o.buyer_firm_id,o.tick,o.status,o.unit_price_cents "
                                         "FROM production_input_uses u JOIN supplier_orders o ON o.id=u.order_id WHERE u.batch_id=?", (batch["id"],)):
                 if use["buyer_firm_id"] != batch["firm_id"] or use["tick"] >= batch["tick"] or use["status"] != "fulfilled":
                     raise ProductionError("material use lacks timely purchased stock")
+                actual_uses[use["order_id"]] = use["quantity"]
                 counts[use["product_key"]] = counts.get(use["product_key"], 0) + use["quantity"]
                 cost += use["quantity"] * use["unit_price_cents"]
+            if actual_uses != expected_uses:
+                raise ProductionError("FIFO material usage does not reconcile")
             expected = {key: per * batch["produced_units"] for key, per in self.recipe(batch["firm_id"]).items()
                         if batch["produced_units"]}
             total_capital = self.store.query_one("SELECT COALESCE(SUM(quantity),0) AS units,COALESCE(SUM(cost_cents),0) AS cost "

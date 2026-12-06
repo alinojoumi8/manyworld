@@ -25,11 +25,26 @@ DAYS = 5
 
 def _open(path, config, *, replay=False):
     store = Store(str(path))
-    if store.scalar("SELECT COUNT(*) FROM run_meta") == 0:
-        store.init_run_meta(path.stem, config["seed"], config)
-    world = World(store, config, replay=replay)
-    world.initialize()
-    return world
+    world = None
+    try:
+        if store.scalar("SELECT COUNT(*) FROM run_meta") == 0:
+            store.init_run_meta(path.stem, config["seed"], config)
+        world = World(store, config, replay=replay)
+        world.initialize()
+        return world
+    except BaseException:
+        if world is None:
+            store.close()
+        else:
+            world.close()
+        raise
+
+
+def _advance(world):
+    before = world.store.tick
+    asyncio.run(world.step())
+    if world.store.tick != before + 1:
+        raise RuntimeError(f"production experiment did not advance from day {before}")
 
 
 def _declare(world):
@@ -175,7 +190,7 @@ def run(output):
             baseline=_declare(world)
             terms=_script(world,baseline,multiplier)
             for _ in range(2):
-                asyncio.run(world.step())
+                _advance(world)
             asyncio.run(world.step(pause_after_phase="NIGHT_CLOSE"))
             if world.store.get_meta()["active_tick"]!=3:
                 raise RuntimeError("requested interruption did not persist the phase frontier")
@@ -185,7 +200,7 @@ def run(output):
         try:
             _script(world,baseline,multiplier)
             while world.store.tick < DAYS:
-                asyncio.run(world.step())
+                _advance(world)
             report=_report(world,baseline,terms)
             if report["paid_provider_cost_usd"]!=0:
                 raise RuntimeError("experiment must remain provider-free")
@@ -208,7 +223,7 @@ def run(output):
             for purpose in list(replay.gateway.scripted.policies):
                 replay.gateway.scripted.register(purpose,unexpected_provider)
             while replay.store.tick < DAYS:
-                asyncio.run(replay.step())
+                _advance(replay)
             proof=verify_replay(path,replay.store.path)
             if not proof["exact"]:
                 raise RuntimeError(f"recorded production replay differs: {proof['differences']}")

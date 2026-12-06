@@ -11,7 +11,7 @@ test('production inspector binds supplier stock, capital, costs and output to hi
   await expect(production).toContainText('18 lifetime output units left');
   await page.goto('/runs/city-fixture/world?view=atlas&population=all&place=2&tick=2');
   await expect(production).toContainText('6 produced / 6 labor-supported units');
-  await expect(production).toContainText('0 units · 2 per output');
+  await expect(production.locator('dt').filter({hasText:/input stock$/}).locator('..').locator('dd')).toHaveText('0 units · 2 per output');
   await expect(production).toContainText('12 lifetime output units left');
   await expect(production).toContainText('240 + 30 USD cents');
   await expect(production).toContainText('12 delivered · 240 USD cents paid');

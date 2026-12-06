@@ -73,3 +73,12 @@ def test_schema31_upgrade_preserves_source_and_prior_v12_table_content(tmp_path,
     finally:
         store.close()
     assert hashlib.sha256(path.read_bytes()).digest()==hashlib.sha256(source_bytes).digest()
+
+
+def test_experiment_stops_when_world_does_not_advance():
+    from types import SimpleNamespace
+    from research.production_network_experiment import _advance
+    async def paused():
+        return {"tick":3,"paused":"storage"}
+    with pytest.raises(RuntimeError,match="did not advance from day 3"):
+        _advance(SimpleNamespace(store=SimpleNamespace(tick=3),step=paused))

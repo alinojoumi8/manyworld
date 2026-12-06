@@ -405,7 +405,8 @@
     ],
     "external_action_submissions": [
       "created_at",
-      "completed_at"
+      "completed_at",
+      "source_submission_id"
     ],
     "external_agent_connections": [
       "last_seen_at",

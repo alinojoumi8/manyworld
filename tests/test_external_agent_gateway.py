@@ -1533,8 +1533,10 @@ def test_semantics22_later_wake_restores_submission_at_original_control_tick(tmp
         source.close()
 
 
-def test_semantics23_cancelled_wake_and_replacement_replay_in_control_order(tmp_path):
+@pytest.mark.parametrize("replacement",[False,True])
+def test_semantics23_cancelled_wake_and_replacement_replay_in_control_order(tmp_path,replacement):
     from run import open_run, replay_headless
+    from research.hashing import table_digest
 
     source_root = tmp_path / 'source'
     source_root.mkdir()
@@ -1556,14 +1558,19 @@ def test_semantics23_cancelled_wake_and_replacement_replay_in_control_order(tmp_
 
         first = submit(turn, 'cancelled')
         assert first['status'] == 'queued'
-        for status in ('suspended', 'active'):
-            service.update_connection(auth['id'], owner_id='owner', tenant_id='test', status=status)
-        assert service.receipt(auth, first['submission_id'])['status'] == 'rejected'
-        renewed = service.renew_local_turn(auth, target_tick=turn['target_tick'])
-        second = submit(renewed, 'replacement')
-        assert second['status'] == 'queued'
+        entry = world.commons.publish(int(auth['actor_id']),body="Recorded before cancellation")
+        world.commons.feed(int(auth['actor_id']))
+        world.commons.react(int(auth['actor_id']),int(entry['id']),"like")
+        service.update_connection(auth['id'],owner_id='owner',tenant_id='test',status='suspended')
+        assert service.receipt(auth,first['submission_id'])['status']=='rejected'
+        if replacement:
+            service.update_connection(auth['id'],owner_id='owner',tenant_id='test',status='active')
+            renewed=service.renew_local_turn(auth,target_tick=turn['target_tick'])
+            second=submit(renewed,'replacement')
+            assert second['status']=='queued'
         asyncio.run(world.step())
-        assert service.receipt(auth, second['submission_id'])['status'] == 'executed'
+        if replacement:
+            assert service.receipt(auth,second['submission_id'])['status']=='executed'
     finally:
         world.close()
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -1574,7 +1581,11 @@ def test_semantics23_cancelled_wake_and_replacement_replay_in_control_order(tmp_
         proof = verify_replay(source, store.path)
         assert proof['exact'], proof['differences']
         assert store.scalar("SELECT COUNT(*) FROM external_action_submissions WHERE status='rejected'") == 1
-        assert store.scalar("SELECT COUNT(*) FROM external_action_submissions WHERE status='executed'") == 1
+        assert store.scalar("SELECT COUNT(*) FROM external_action_submissions WHERE status='executed'") == int(replacement)
+        assert store.scalar("SELECT status FROM external_agent_connections WHERE id=?",(auth['id'],)) == (
+            "active" if replacement else "suspended")
+        with closing(sqlite3.connect(source.as_uri()+"?mode=ro",uri=True)) as recorded:
+            assert table_digest(recorded,"external_action_submissions") == table_digest(store,"external_action_submissions")
     finally:
         replay.close()
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest

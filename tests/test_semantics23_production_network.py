@@ -295,3 +295,27 @@ def test_production_and_retail_failed_receipts_roll_back(network,monkeypatch):
     assert s.scalar("SELECT inventory FROM firms WHERE id=3")==0
     e.production_network.check_invariants()
     assert e.ledger.reconcile()[0]
+
+
+def test_full_and_daily_audits_reject_non_fifo_lot_selection(network,monkeypatch):
+    e,owners=network
+    _day(e,1)
+    assert _buy(e,owners[2],1,2,20,"first-lot",1)["ok"]
+    assert ActionExecutor(e).execute_action(1,owners[0],{
+        "type":"set_price","firm_id":1,"price":30})["ok"]
+    assert _buy(e,owners[2],1,4,30,"second-lot",1)["ok"]
+    assert _buy(e,owners[2],2,1,101,"machine",1)["ok"]
+    assert _install(e,owners[2],"install",1)["ok"]
+    e.daily_time.prepare_day(2)
+    # Inject a one-unit labor target so only one of two eligible lots is needed.
+    original=e.production_network._lots
+    with pytest.raises(ProductionError,match="FIFO material usage"):
+        with e.store.savepoint("wrong_fifo"):
+            with monkeypatch.context() as context:
+                context.setattr(e.production_network,"_lots",lambda *a,**k:list(reversed(original(*a,**k))))
+                e.production_network.settle(2,e.firms.get(3),e.production_network.site(3),80,0,1,0)
+            with pytest.raises(ProductionError,match="FIFO material usage"):
+                e.production_network.check_invariants(tick=2)
+            e.production_network.check_invariants()
+    assert not e.store.scalar("SELECT COUNT(*) FROM production_input_uses")
+    e.production_network.check_invariants()
