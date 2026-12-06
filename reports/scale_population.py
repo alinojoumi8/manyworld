@@ -108,12 +108,17 @@ def stable_population_evidence(
 
         initial_tiers = {agent_id: agent["population_tier"] for agent_id, agent in agents.items()}
         for event in reversed(events):
-            if event["kind"] != "agent_tier_changed" or event["tick"] == 0:
+            if event["kind"] != "agent_tier_changed":
                 continue
             payload = event["payload"]
             agent_id = payload["agent_id"]
             old, new = payload.get("old_tier"), payload.get("new_tier")
             agent = agents[agent_id]
+            if event["tick"] == 0:
+                _require(old in {"core", "periphery"} and new in {"core", "periphery"}
+                         and old != new and agent["arrived_tick"] == 0,
+                         "invalid_tier_history")
+                continue
             _require(old in {"core", "periphery"} and new in {"core", "periphery"}
                      and old != new and initial_tiers[agent_id] == new
                      and agent["arrived_tick"] <= event["tick"]

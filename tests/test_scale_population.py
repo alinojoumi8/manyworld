@@ -112,3 +112,18 @@ def test_unrecognized_demographic_policy_is_not_accepted(population):
 ])
 def test_malformed_or_changed_population_policy_fails_closed(population, override):
     assert not stable_population_evidence(population, 10, {**CONFIG, **override}, EXPECTED)[0]
+
+
+def test_tick_zero_tier_event_validates_payload_before_skipping_reversal(population):
+    population.execute(
+        "INSERT INTO events VALUES(5,0,'agent_tier_changed','NIGHT_CLOSE','agent',1,?)",
+        (json.dumps({"agent_id": 1, "old_tier": "periphery", "new_tier": "core"}),),
+    )
+    assert stable_population_evidence(population, 10, CONFIG, EXPECTED)[0]
+    population.execute(
+        "UPDATE events SET payload_json=? WHERE id=5",
+        (json.dumps({"agent_id": 1, "old_tier": "invalid", "new_tier": "core"}),),
+    )
+    passed, evidence = stable_population_evidence(population, 10, CONFIG, EXPECTED)
+    assert not passed
+    assert evidence["error"] == "invalid_tier_history"

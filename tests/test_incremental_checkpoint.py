@@ -860,3 +860,10 @@ def test_storage_budget_exceeded_round_trips_across_pickle():
     assert type(restored) is StorageBudgetExceeded
     assert (restored.kind, restored.used, restored.limit) == ('free_space', 1024, 4096)
     assert str(restored) == str(original)
+
+
+def test_save_rejects_discard_overlapping_target(world, tmp_path):
+    target = tmp_path / 'self-discard.icp.json'
+    with pytest.raises(IncrementalCheckpointError, match='discard cannot include'):
+        save_incremental(world.store.path, target, discard=(target,), collect=True)
+    assert not target.exists()

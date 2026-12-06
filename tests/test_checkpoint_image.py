@@ -239,3 +239,30 @@ def test_wal_frame_payload_corruption_is_rejected(tmp_path):
                 pytest.fail("corrupt committed WAL frame payload was accepted")
     finally:
         db.close()
+
+
+def test_logical_image_allows_absent_sqlite_lock_byte_page_at_1gib(tmp_path):
+    from engine.checkpoint_image import LOCK_BYTE_OFFSET, LogicalImage
+    page_size = 4096
+    lock_page = LOCK_BYTE_OFFSET // page_size + 1
+    next_page = lock_page + 1
+    main_path = tmp_path / "main-1gib.db"
+    wal_path = tmp_path / "wal-1gib.bin"
+    with main_path.open("wb") as handle:
+        handle.truncate(LOCK_BYTE_OFFSET)
+    wal_payload = b"\x5A" * page_size
+    wal_path.write_bytes(wal_payload)
+    with main_path.open("rb") as main_handle, wal_path.open("rb") as wal_handle:
+        image = LogicalImage(
+            main_handle, wal_handle, page_size, next_page, {next_page: 0}
+        )
+        chunk_index = LOCK_BYTE_OFFSET // 65536
+        chunk = next(image.chunks(65536, start=chunk_index, stop=chunk_index + 1))
+        assert chunk == (b"\0" * page_size) + wal_payload
+
+        # Any other missing logical page past main_size must still fail closed.
+        missing_next = LogicalImage(
+            main_handle, wal_handle, page_size, next_page + 1, {next_page + 1: 0}
+        )
+        with pytest.raises(CheckpointImageError, match="missing logical page"):
+            list(missing_next.chunks(65536, start=chunk_index, stop=chunk_index + 1))

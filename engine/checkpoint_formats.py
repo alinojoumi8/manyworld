@@ -25,7 +25,8 @@ def is_incremental(path: str | Path) -> bool:
 
 @contextmanager
 def checkpoint_database(path: str | Path, *, max_bytes: int = 64 * 1024**3,
-                        scratch_dir: str | Path | None = None):
+                        scratch_dir: str | Path | None = None,
+                        expected_root_sha256: str | None = None):
     """Resolve a v2 artifact into a verified private SQLite copy for readers.
 
     Materialization is intentionally explicit: restore has its own measured
@@ -51,5 +52,8 @@ def checkpoint_database(path: str | Path, *, max_bytes: int = 64 * 1024**3,
         # Immutable roots/packs are fully verified without opening a source
         # writer lock. Concurrent pruning may reject this read; every chunk and
         # SQLite proof is checked before any materialized copy is published.
-        _restore_incremental(source, target, max_bytes=max_bytes)
+        _restore_incremental(
+            source, target, max_bytes=max_bytes,
+            expected_root_sha256=expected_root_sha256,
+        )
         yield target

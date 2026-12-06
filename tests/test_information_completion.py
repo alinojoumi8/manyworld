@@ -594,6 +594,7 @@ def test_replay_recorded_dangling_newsroom_citation_reuses_brief_fallback(
             }),))
         source_conn.commit()
         replay.gateway.replay = True
+        replay.gateway.allow_compatibility_fallback = True
 
         replayed_article = asyncio.run(replay.newsroom._write_story(
             301, replay.newsroom.outlets[0], ids["local_events"], None,
@@ -810,6 +811,7 @@ def test_newsroom_grounding_failure_retries_same_replay_call_across_resume(
             phase_state_json="{}", legacy_partial=0)
         replay.store.commit()
         replay.gateway.replay = True
+        replay.gateway.allow_compatibility_fallback = True
         initial_call_count = int(replay.store.scalar(
             "SELECT COUNT(*) FROM llm_calls", default=0))
         initial_bookkeeping = {
