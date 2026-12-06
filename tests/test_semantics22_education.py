@@ -13,7 +13,7 @@ from .conftest import make_agent, make_bank
 
 
 @pytest.fixture
-def school_world(store):
+def school_world(store, request):
     config = {"engine_semantics_version": 22, "seed": 1,
               "lifecycle": {"birth_annual_prob": 0, "population_mode": "drift"}}
     store.execute("UPDATE run_meta SET config_json=?", (json.dumps(config),))
@@ -34,7 +34,8 @@ def school_world(store):
     program = e.education.register_school(0, {"school_key": "school-one", "firm_id": firm, "place_id": place,
         "curriculum_key": "labor-v1", "skill_key": "labor", "session_minutes": 60, "required_minutes": 120,
         "xp_numerator": 1, "xp_denominator": 6, "min_teacher_level": 1, "learners_per_teacher": 2,
-        "seats": 2, "fee_per_session_cents": 100, "first_tick": 1, "last_tick": 10})
+        "seats": 2, "fee_per_session_cents": 100, "first_tick": 1, "last_tick": 10,
+        **getattr(request,"param",{})})
     e.cognition.award_xp(0, teacher, "labor", 10, "declared-teacher-qualification")
     job = e.labor.post_job(0, firm, "teacher", 30_000)
     assert e.labor.hire(0, e.labor.apply_job(0, teacher, job))
@@ -128,7 +129,7 @@ def test_missed_class_and_refund_are_once_only(school_world):
 
 
 def test_time_conflict_unfunded_and_mismatched_retry(school_world):
-    e, _, _, students, _, program = school_world
+    e, _, teacher, students, _, program = school_world
     first, first_cash = students[0]
     second, second_cash = students[1]
     executor = ActionExecutor(e)
@@ -136,6 +137,9 @@ def test_time_conflict_unfunded_and_mismatched_retry(school_world):
     assert not _plan(executor, first, "too-long", work=budget, study=1)["ok"]
     assert e.store.scalar("SELECT COUNT(*) FROM education_time_plans") == 0
     assert _plan(executor, first, "balanced", work=budget-60, study=60)["ok"]
+    journey = e.daily_time.p["journey_minutes"]
+    assert not _plan(executor, teacher, "missing-journey", work=budget-60, study=60)["ok"]
+    assert _plan(executor, teacher, "includes-journey", work=budget-60-journey, study=60)["ok"]
     assert not _plan(executor, first, "balanced", work=budget-61, study=61)["ok"]
     sink = e.ledger.system_account("sys:education_service")
     e.ledger.transfer(0, second_cash, sink, e.ledger.balance(second_cash))
@@ -310,6 +314,9 @@ def test_recorded_world_rehearsal_resume_and_exact_replay(tmp_path):
         public = response.json()["source_event"]
         assert public["payload"] == {"visibility":"aggregate_only"}
         assert "payload_json" not in public
+        recent = client.get("/api/events?limit=500").json()
+        private_rows = [r for r in recent if r["kind"] in {"education_application","education_attendance","education_credential_awarded"}]
+        assert private_rows and all(r["payload"]=={"visibility":"aggregate_only"} for r in private_rows)
         client.close()
     finally:
         source.close()
@@ -331,6 +338,8 @@ def test_recorded_world_rehearsal_resume_and_exact_replay(tmp_path):
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
 
 
+@pytest.mark.parametrize("school_world",[{},{"xp_numerator":1,"xp_denominator":120}],indirect=True,
+                         ids=["whole-xp","fractional-carry"])
 def test_declared_genesis_minor_reaches_majority_on_recorded_birthday(school_world):
     e, _, _, students, _, program = school_world
     parent, _ = students[0]
@@ -348,6 +357,10 @@ def test_declared_genesis_minor_reaches_majority_on_recorded_birthday(school_wor
                  reason="declared_genesis_custody")
     birthday = store.scalar("SELECT birth_tick FROM person_lifecycle WHERE agent_id=?", (minor,)) + 18*365
     assert 2 < birthday < 9
+    from server.projections.living_agents import build_agent_journey
+    e.cognition.award_xp(birthday-3,minor,"labor",25,"declared_minor_practice")
+    before = build_agent_journey(store,agent_id=minor,as_of_tick=birthday-3)
+    assert not any(skill["skill_key"]=="labor" for skill in before["skills"])
     executor = ActionExecutor(e)
     admitted = _apply(executor, parent, program, "minor", student=minor, tick=birthday-2)
     assert admitted["ok"]
@@ -364,7 +377,6 @@ def test_declared_genesis_minor_reaches_majority_on_recorded_birthday(school_wor
     assert store.scalar("SELECT student_id FROM education_credentials WHERE enrollment_id=?", (admitted["enrollment_id"],)) == minor
     # Subsequent adult practice must not back-compute childhood attendance XP.
     e.cognition.award_xp(birthday+1, minor, "labor", 100, "adult_practice")
-    from server.projections.living_agents import build_agent_journey
     journey = build_agent_journey(store, agent_id=minor, as_of_tick=birthday+1)
     assert not any(skill["skill_key"] == "labor" for skill in journey["skills"])
     assert journey["education"] == []
@@ -510,3 +522,79 @@ def test_education_reconciliation_error_halts_and_rolls_back_phase(tmp_path, mon
         assert world.store.scalar("SELECT COUNT(*) FROM events WHERE kind='reconciliation_failure'") == 1
     finally:
         world.close()
+
+
+def test_deceased_student_refund_settles_before_estate_and_empty_closure_is_logged(school_world):
+    e, owner, _, students, _, program = school_world
+    student, _ = students[0]
+    execute = ActionExecutor(e)
+    result = _apply(execute, student, program, "student")
+    assert result["ok"]
+    e.lifecycle.settle_death(1,student)
+    row = e.store.query_one("SELECT * FROM education_enrollments WHERE id=?", (result["enrollment_id"],))
+    assert row["status"] == "cancelled" and row["end_reason"] == "student_died"
+    assert row["refunded_cents"] == 200 and e.ledger.balance(row["escrow_account_id"]) == 0
+    assert execute.execute_action(1,owner,{"type":"close_education_school","school_id":1})["ok"]
+    assert execute.execute_action(1,owner,{"type":"close_education_school","school_id":1})["idempotent_retry"]
+    assert e.store.scalar("SELECT COUNT(*) FROM events WHERE kind='education_school_closed'")==1
+    e.education.check_invariants()
+
+
+def test_exact_time_plan_retry_does_not_run_post_hook_again(school_world):
+    e, _, _, students, _, _ = school_world
+    calls = []
+    executor = ActionExecutor(e,post_action_hook=lambda *args: calls.append(args))
+    actor = students[0][0]
+    assert _plan(executor,actor,"same")["ok"]
+    assert _plan(executor,actor,"same")["idempotent_retry"]
+    assert len(calls)==1
+
+
+def test_active_ward_is_not_displaced_by_terminal_history(school_world):
+    e, _, _, students, _, program = school_world
+    payer = students[0][0]
+    active_child = e.households.birth(1,payer)
+    other_child = e.households.birth(2,payer)
+    for child in (active_child,other_child):
+        e.store.update("agents",child,age=10)
+    action = ActionExecutor(e)
+    active = _apply(action,payer,program,"active",student=active_child,tick=2)
+    assert active["ok"]
+    for index in range(65):
+        result = _apply(action,payer,program,f"cancel-{index}",student=other_child,tick=2)
+        assert result["ok"]
+        assert action.execute_action(2,payer,{"type":"withdraw_education","enrollment_id":result["enrollment_id"]})["ok"]
+    context = e.education.decision_context(payer,2)
+    assert context["enrollments"][0]["id"]==active["enrollment_id"]
+    assert {"type":"withdraw_education","enrollment_id":active["enrollment_id"]} in context["eligible_actions"]
+    assert not any(a["type"]=="enroll_education" and a["student_id"]==active_child for a in context["eligible_actions"])
+    assert len(context["enrollments"])==65
+
+
+@pytest.mark.parametrize("school_world",[{"session_minutes":480,"required_minutes":480}],indirect=True)
+def test_generated_plan_reserves_work_journey(school_world):
+    e, _, teacher, _, _, _ = school_world
+    choices = [action for action in e.education.decision_context(teacher,1)["eligible_actions"]
+               if action["type"]=="set_education_time_plan"]
+    assert choices
+    assert all(a["study_minutes"]+a["care_minutes"]+a["work_minutes"]+
+               (e.daily_time.p["journey_minutes"] if a["work_minutes"] else 0)
+               <= e.daily_time.p["available_minutes"] for a in choices)
+
+
+def test_daily_reconciliation_and_full_history_audit_are_distinct(school_world,monkeypatch):
+    e, _, _, _, _, _ = school_world
+    for tick in (1,2,3):
+        e.daily_time.prepare_day(tick)
+        e.education.settle_day(tick)
+    original = e.education._program
+    calls = []
+    def counted(program):
+        calls.append(program)
+        return original(program)
+    monkeypatch.setattr(e.education,"_program",counted)
+    e.education.check_invariants(tick=3)
+    assert len(calls)==1
+    calls.clear()
+    e.education.check_invariants()
+    assert len(calls)==3

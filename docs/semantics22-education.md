@@ -90,11 +90,13 @@ minutes, tuition receipts, refunds/escrow and credentials at that completed
 tick. See adult-origin enrollment evidence on People → Journey; the school link
 retains the run/tick. Child-origin enrollment is private to the participant's
 own/current ward context; the public school view exposes no student or payer
-identities. Public cumulative skill histories with childhood attendance are
-withheld so subsequent adult practice cannot reveal that private contribution. Exports retain simulated IDs for authorized research reconciliation.
+identities. Minor skill histories are not public. Adult cumulative skill histories with
+child-origin attendance are withheld so subsequent adult practice cannot reveal that private contribution. Exports retain simulated IDs for authorized research reconciliation.
 
 Focused tests:
 `python -m pytest -q tests/test_education_contract.py tests/test_semantics22_education.py`.
-The exact replay fixture interrupts after NIGHT_CLOSE and resumes the same
+Live reconciliation checks active enrollments and current-day immutable receipts.
+The full journal audit is retained as `Education.check_invariants()` without a tick
+and run by the paired experiment. The exact replay fixture interrupts after NIGHT_CLOSE and resumes the same
 recorded run; a fresh replay matches all canonical content tables (run_meta
 identity/config is distinct) while leaving the source file unchanged.

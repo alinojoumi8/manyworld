@@ -586,6 +586,7 @@ jobs:
           city-district.spec.ts
           city-viewport.spec.ts
           city-walking.spec.ts
+          education-evidence.spec.ts
         working-directory: dashboard
       - name: Preserve failed browser diagnostics
         if: failure()

@@ -1,8 +1,16 @@
 """Historical education inspection: public adult study, aggregate child access."""
 from .envelope import semantics_version
+from engine.education_privacy import ADULT_DAYS
 
 PRIVATE_ACTION_TYPES = frozenset({"enroll_education", "withdraw_education", "set_education_time_plan"})
 PRIVATE_EVENT_TYPES = frozenset({"education_application", "education_attendance", "education_enrollment_ended", "education_credential_awarded"})
+
+
+def is_private_education_event(kind, payload):
+    action = payload.get("action") if isinstance(payload, dict) else None
+    return kind in PRIVATE_EVENT_TYPES or (
+        kind in {"action_rejected", "participant_action_queued", "participant_action_replaced"}
+        and isinstance(action, dict) and action.get("type") in PRIVATE_ACTION_TYPES)
 
 
 def private_action_receipt(action_type, result):
@@ -29,7 +37,8 @@ def public_adult_education(store, agent_id, tick):
         "JOIN person_lifecycle l ON l.agent_id=e.student_id JOIN accounts payer ON payer.id=e.payer_account_id "
         "JOIN education_programs p ON p.id=e.program_id JOIN education_schools s ON s.id=p.school_id "
         "JOIN education_curricula c ON c.id=p.curriculum_id WHERE e.student_id=? AND a.tick<=? "
-        "AND a.actor_id=e.student_id AND payer.owner_type='agent' AND payer.owner_id=e.student_id AND a.tick-l.birth_tick>=6570 ORDER BY e.id DESC LIMIT 64",
+        "AND a.actor_id=e.student_id AND payer.owner_type='agent' AND payer.owner_id=e.student_id "
+        f"AND a.tick-l.birth_tick>={ADULT_DAYS} ORDER BY e.id DESC LIMIT 64",
         (tick, tick, tick, agent_id, tick))
     items = []
     for row in rows:

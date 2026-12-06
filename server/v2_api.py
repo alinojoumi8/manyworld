@@ -1303,14 +1303,17 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
             "WHERE id>? AND tick<=? ORDER BY id LIMIT 100", (event_id, int(source["tick"]) + 30))]
         source_item = dict(source)
         source_payload = load_json(source["payload_json"], {})
-        from .projections.education import PRIVATE_EVENT_TYPES, PRIVATE_ACTION_TYPES, private_action_receipt
+        from .projections.education import (PRIVATE_EVENT_TYPES, PRIVATE_ACTION_TYPES,
+                                            is_private_education_event, private_action_receipt)
         from .projections.decisions import observer_event_payload
-        if source["kind"] in PRIVATE_EVENT_TYPES or (
-                source["kind"] in {"action_rejected", "participant_action_queued", "participant_action_replaced"}
-                and isinstance(source_payload, dict) and isinstance(source_payload.get("action"), dict)
-                and source_payload["action"].get("type") in PRIVATE_ACTION_TYPES):
+        if is_private_education_event(source["kind"], source_payload):
             source_payload = observer_event_payload(source["kind"], source_payload)
             source_item.pop("payload_json", None)
+        if source["kind"] in PRIVATE_EVENT_TYPES:
+            source_item.update(subject_id=None,subject_type=None)
+        for outcome in outcomes:
+            if outcome["kind"] in PRIVATE_EVENT_TYPES:
+                outcome.update(subject_id=None,subject_type=None)
         for proposal in proposals:
             if proposal["action_type"] in PRIVATE_ACTION_TYPES:
                 _, result = private_action_receipt(proposal["action_type"], load_json(proposal["result_json"], None))

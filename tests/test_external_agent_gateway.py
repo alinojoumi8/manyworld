@@ -1485,3 +1485,44 @@ def test_semantics22_external_queue_and_negative_control_input_order(tmp_path):
         if replay:
             replay.close()
         source.close()
+
+
+def test_semantics22_later_wake_restores_submission_at_original_control_tick(tmp_path):
+    source_dir = tmp_path/"future-source"
+    source_dir.mkdir()
+    source = _world(source_dir,engine_semantics_version=22)
+    replay = None
+    try:
+        service = source.runtime.external
+        created = service.create_connection(tenant_id="tenant-a",owner_id="future",
+            display_name="Future learner",preferred_occupation="teacher",wake_interval_ticks=7,tier="actor")
+        source._spawn_due_arrivals(1)
+        auth = service.authenticate(created["credential"]["token"],rate_limit=False)
+        target = tmp_path/"future-replay.db"
+        with sqlite3.connect(target) as conn:
+            source.store.conn.backup(conn)
+        turn = service.turn(auth)
+        assert turn["target_tick"]==7 and source.store.tick==0
+        queued = service.submit_action(auth,{"target_tick":7,"action":{"type":"do_nothing"},
+            "observed_projection_hash":turn["projection_hash"],"idempotency_key":"future-queue"})
+        assert queued["status"]=="queued"
+        _,decisions = service.decisions_for_tick(7)
+        source.runtime.execute_decisions(7,decisions)
+        source.store.commit()
+        config = deepcopy(source.config)
+        config["replay_source_path"]=source.store.path
+        replay = World(Store(str(target),create=False),config,replay=True)
+        # The queued turn is copied at source tick zero, not target_tick - 1.
+        replay.runtime.external._replay_decisions(1,before_night=True)
+        row = replay.store.query_one("SELECT target_tick,status FROM external_action_submissions WHERE id=?", (queued["submission_id"],))
+        assert dict(row)=={"target_tick":7,"status":"queued"}
+        sql = "SELECT id,tick,payload_json FROM events WHERE kind='external_action_queued' ORDER BY id"
+        assert [tuple(r) for r in replay.store.query(sql)]==[tuple(r) for r in source.store.query(sql)]
+        _,recorded = replay.runtime.external.decisions_for_tick(7)
+        replay.runtime.execute_decisions(7,recorded)
+        replay.store.commit()
+        proof = verify_replay(source.store.path,replay.store.path)
+        assert proof["exact"],proof["differences"]
+    finally:
+        if replay: replay.close()
+        source.close()

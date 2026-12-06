@@ -5,7 +5,7 @@ from causal import CausalLinkService
 from communications.policy import CommunicationPolicy, MessageField, Principal
 from engine.store import load_json
 from .decisions import observer_event_payload
-from .education import PRIVATE_ACTION_TYPES, private_action_receipt
+from .education import PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES, private_action_receipt
 
 
 def _message_for_memory(store, memory_id: int) -> int | None:
@@ -45,9 +45,10 @@ def _semantic_row(
             "SELECT tick,phase,kind,subject_type,subject_id,importance,payload_json "
             "FROM events WHERE id=?", (object_id,))
         if row:
+            anonymous = row["kind"] in PRIVATE_EVENT_TYPES
             base.update({
                 "tick": int(row["tick"]), "phase": row["phase"], "label": row["kind"],
-                "subject_type": row["subject_type"], "subject_id": row["subject_id"],
+                "subject_type": None if anonymous else row["subject_type"], "subject_id": None if anonymous else row["subject_id"],
                 "importance": float(row["importance"]),
                 "payload": observer_event_payload(row["kind"], load_json(row["payload_json"], {}) or {}),
             })

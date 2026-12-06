@@ -1314,7 +1314,8 @@ class World:
         self.economy.urban.finalize(tick)
         from engine.education import EducationError
         try:
-            self.economy.education.reconcile(tick, end_of_day=True)
+            with self.store.event_phase_override("FINALIZE"):
+                self.economy.education.reconcile(tick, end_of_day=True)
         except EducationError as error:
             raise ReconciliationError(f"tick {tick} FINALIZE: {error}") from error
         self.economy.packs.run_phase_hook("on_finalize", self.economy, tick)
@@ -1367,7 +1368,7 @@ class World:
             try:
                 self.economy.daily_time.check_invariants()
                 self.economy.earned_wages.check_invariants()
-                self.economy.education.check_invariants()
+                self.economy.education.check_invariants(tick=tick)
             except (TimeBudgetError, WageClaimError, EducationError) as error:
                 raise ReconciliationError(f"tick {tick} {phase}: {error}") from error
         if self.engine_semantics_version >= 15:

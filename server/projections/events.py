@@ -5,9 +5,13 @@ from engine.store import load_json
 
 from .activity import project_event_activity
 from .decisions import observer_event_payload
+from .education import PRIVATE_EVENT_TYPES
 
 
 def _safe_event(row) -> dict:
+    if row["kind"] in PRIVATE_EVENT_TYPES:
+        row = dict(row)
+        row.update(subject_id=None,subject_type=None)
     return {
         "id": int(row["id"]),
         "tick": int(row["tick"]),

@@ -104,7 +104,10 @@ def _authorization_payload(action: dict) -> str | None:
 class ActionExecutor:
     def _do_set_education_time_plan(self, tick, actor_id, action, phase):
         try:
-            return self.e.daily_time.submit_plan(tick, actor_id, action, education_plan=True)
+            result = self.e.daily_time.submit_plan(tick, actor_id, action, education_plan=True)
+            if result.get("idempotent"):
+                result["idempotent_retry"] = True
+            return result
         except (TimeBudgetError, HouseholdError) as error:
             return {"ok": False, "reason": str(error)}
 

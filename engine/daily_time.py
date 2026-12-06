@@ -100,8 +100,12 @@ class DailyTime:
                  if education_plan else 0)
         if education_plan and not self.e.education.enabled:
             raise TimeBudgetError("education time plans require Semantics 22")
-        if work + care + study > self.p["available_minutes"]:
-            raise TimeBudgetError("planned work, care and study exceed available time" if education_plan
+        journey = 0
+        if education_plan and work and (self.eligible_work(agent_id) or self.store.query_one(
+                "SELECT 1 FROM agency_staff WHERE agent_id=? AND active=1", (agent_id,))):
+            journey = self.p["journey_minutes"]
+        if work + care + study + journey > self.p["available_minutes"]:
+            raise TimeBudgetError("planned work, care, study and work journey exceed available time" if education_plan
                                   else "planned work and care exceed available time")
         named = action.get("care_child_ids")
         if named is not None:

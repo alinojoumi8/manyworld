@@ -258,19 +258,28 @@ class Education:
         if school["closed_tick"] is not None:
             return {"ok": True, "school_id": school_id, "idempotent_retry": True}
         with self.store.savepoint("education_close"):
-            self.store.update("education_schools", school_id, closed_tick=tick)
+            self._close_school(tick, school_id, "operator_closed")
             self.reconcile(tick)
         return {"ok": True, "school_id": school_id}
 
-    def before_death(self, tick, payer_id):
-        """Without an estate receipt hook, return unused fees before inheritance."""
+    def _close_school(self, tick, school_id, reason):
+        self.store.update("education_schools", school_id, closed_tick=tick)
+        self.store.log_event(tick, "education_school_closed", {"school_id":school_id,"reason":reason},
+                             phase="NIGHT_CLOSE")
+
+    def before_death(self, tick, person_id, *, settle_payer):
+        """End a dead student's enrollment before estate assets are settled.
+
+        Without an estate receipt hook, also end that payer's other obligations.
+        """
         if not self.enabled:
             return
         with self.store.savepoint("education_payer_death"):
             for row in self.store.query(
                     "SELECT e.* FROM education_enrollments e JOIN accounts a ON a.id=e.payer_account_id "
-                    "WHERE e.status='active' AND a.owner_type='agent' AND a.owner_id=? ORDER BY e.id", (payer_id,)):
-                self._end(tick, row, "student_died" if row["student_id"] == payer_id else "payer_died_without_estate")
+                    "WHERE e.status='active' AND (e.student_id=? OR (? AND a.owner_type='agent' AND a.owner_id=?)) ORDER BY e.id",
+                    (person_id, int(settle_payer), person_id)):
+                self._end(tick, row, "student_died" if row["student_id"] == person_id else "payer_died_without_estate")
 
     def reconcile(self, tick, *, end_of_day=False):
         if not self.enabled:
@@ -279,7 +288,7 @@ class Education:
             for p in self.store.query("SELECT id,school_id FROM education_programs ORDER BY id"):
                 program = self._program(p["id"])
                 if program["closed_tick"] is None and tick <= program["last_tick"] and not self._open(program, tick):
-                    self.store.update("education_schools", p["school_id"], closed_tick=tick)
+                    self._close_school(tick, p["school_id"], "operator_or_place_unavailable")
             for row in self.store.query("SELECT * FROM education_enrollments WHERE status='active' ORDER BY id"):
                 program = self._program(row["program_id"])
                 student = self._person(row["student_id"])
@@ -442,9 +451,13 @@ class Education:
             "WHERE g.guardian_agent_id=? AND g.ended_tick IS NULL AND a.alive=1 "
             "AND a.age BETWEEN 6 AND 17 ORDER BY a.id LIMIT 32", (actor_id,))]
         marks = ",".join("?" for _ in students)
+        fields = "id,student_id,program_id,status,started_tick,delivered_minutes,paid_cents,refunded_cents,end_reason"
         enrollments = [dict(row) for row in self.store.query(
-            f"SELECT id,student_id,program_id,status,started_tick,delivered_minutes,paid_cents,refunded_cents,end_reason "
-            f"FROM education_enrollments WHERE student_id IN ({marks}) ORDER BY id DESC LIMIT 64", students)]
+            f"SELECT {fields} FROM education_enrollments WHERE student_id IN ({marks}) "
+            "AND status='active' ORDER BY id DESC", students)]
+        enrollments += [dict(row) for row in self.store.query(
+            f"SELECT {fields} FROM education_enrollments WHERE student_id IN ({marks}) "
+            "AND status<>'active' ORDER BY id DESC LIMIT 64", students)]
         credentials = [dict(row) for row in self.store.query(
             f"SELECT student_id,curriculum_id,awarded_tick FROM education_credentials "
             f"WHERE student_id IN ({marks}) ORDER BY id DESC LIMIT 64", students)]
@@ -474,8 +487,9 @@ class Education:
                 continue
             for student_id in students:
                 student = self._person(student_id)
-                if student_id in active or student["region_id"] != program["region_id"] or any(
-                        c["student_id"] == student_id and c["curriculum_id"] == program["curriculum_id"] for c in credentials):
+                if student_id in active or student["region_id"] != program["region_id"] or self.store.query_one(
+                        "SELECT 1 FROM education_credentials WHERE student_id=? AND curriculum_id=?",
+                        (student_id,program["curriculum_id"])):
                     continue
                 actions.append({"type": "enroll_education", "student_id": student_id, "program_id": p["id"],
                                 "request_key": f"education:{tick}:{student_id}:{p['id']}"})
@@ -485,7 +499,8 @@ class Education:
             for plan in (daily or {}).get("eligible_actions", [])[:2]:
                 budget = self.e.daily_time.p["available_minutes"]
                 care = min(plan["care_minutes"], max(0, budget-minutes))
-                work = min(plan["work_minutes"], max(0, budget-care-minutes))
+                journey = self.e.daily_time.p["journey_minutes"] if plan["work_minutes"] else 0
+                work = min(plan["work_minutes"], max(0, budget-care-minutes-journey))
                 action = {"type": "set_education_time_plan", "request_key": f"education-time:{tick}:{work}:{care}:{minutes}",
                           "work_minutes": work, "care_minutes": care, "study_minutes": minutes}
                 if action not in actions:
@@ -526,7 +541,13 @@ class Education:
                 or not self.ledger.transfer_matches_legs(legs, src, dst, cents)):
             raise EducationError("education ledger transfer does not match the recorded terms")
 
-    def check_invariants(self):
+    def check_invariants(self, *, tick=None):
+        """Audit active/day-changed obligations or the complete retained history.
+
+        Session, attendance and enrollment terminal receipts are immutable. The
+        live boundary checks today's linked time and all active escrow; calling
+        without a tick independently checks every prior receipt.
+        """
         if not self.enabled:
             return
         if self.store.query_one("SELECT 1 FROM education_applications a LEFT JOIN education_enrollments e ON e.application_id=a.id "
@@ -540,8 +561,11 @@ class Education:
                                 "JOIN education_enrollments e ON e.id=a.enrollment_id WHERE e.program_id<>s.program_id "
                                 "OR s.tick<e.started_tick OR (e.ended_tick IS NOT NULL AND s.tick>e.ended_tick)"):
             raise EducationError("education attendance references wrong program or enrollment dates")
+        enrollment_scope = "" if tick is None else " WHERE e.status='active' OR a.tick=? OR e.ended_tick=?"
+        enrollment_params = () if tick is None else (tick,tick)
         for row in self.store.query("SELECT e.*,a.tick AS application_tick,a.actor_id,a.status AS application_status "
-                                    "FROM education_enrollments e JOIN education_applications a ON a.id=e.application_id ORDER BY e.id"):
+                                    "FROM education_enrollments e JOIN education_applications a ON a.id=e.application_id"
+                                    + enrollment_scope + " ORDER BY e.id", enrollment_params):
             program = self._program(row["program_id"])
             summary = self.store.query_one("SELECT COALESCE(SUM(delivered_minutes),0) AS minutes,COALESCE(SUM(fee_cents),0) AS fees, "
                                            "COALESCE(SUM(xp_delta),0) AS xp FROM education_attendance WHERE enrollment_id=?", (row["id"],))
@@ -564,7 +588,9 @@ class Education:
                 raise EducationError("education enrollment, funding, credential or skill totals do not reconcile")
             self._verify_transfer(row["funding_transaction_id"], "education_prepaid_tuition", row["payer_account_id"], row["escrow_account_id"], row["prepaid_cents"])
             self._verify_transfer(row["refund_transaction_id"], "education_tuition_refund", row["escrow_account_id"], row["payer_account_id"], row["refunded_cents"])
-        for session in self.store.query("SELECT * FROM education_sessions ORDER BY id"):
+        session_scope = "" if tick is None else " WHERE tick=?"
+        session_params = () if tick is None else (tick,)
+        for session in self.store.query("SELECT * FROM education_sessions" + session_scope + " ORDER BY id", session_params):
             program = self._program(session["program_id"])
             teachers = self.store.query("SELECT t.*,a.tick,a.kind,a.delivered_minutes AS work_minutes,e.firm_id "
                                         "FROM education_teachers t JOIN time_allocations a ON a.id=t.allocation_id "
@@ -581,7 +607,8 @@ class Education:
                     raise EducationError("teacher time or learner capacity does not reconcile")
         for row in self.store.query("SELECT a.*,s.tick,s.program_id AS session_program,e.student_id,e.escrow_account_id,e.program_id "
                                     "FROM education_attendance a JOIN education_sessions s ON s.id=a.session_id "
-                                    "JOIN education_enrollments e ON e.id=a.enrollment_id WHERE a.status='delivered' ORDER BY a.id"):
+                                    "JOIN education_enrollments e ON e.id=a.enrollment_id WHERE a.status='delivered'"
+                                    + ("" if tick is None else " AND s.tick=?") + " ORDER BY a.id", session_params):
             program = self._program(row["program_id"])
             time = self.store.query_one("SELECT * FROM time_allocations WHERE id=?", (row["learner_allocation_id"],))
             teacher = self.store.query_one("SELECT * FROM education_teachers WHERE id=?", (row["teacher_id"],))

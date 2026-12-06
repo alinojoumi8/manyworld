@@ -255,6 +255,7 @@ const KIND_CODES: Record<string, string> = {
   skill_level_changed: "SKIL",
   skill_studied: "SKST",
   education_school_opened: "EDOP",
+  education_school_closed: "EDCL",
   education_application: "EDAP",
   education_enrollment_ended: "EDEN",
   education_attendance: "EDAT",

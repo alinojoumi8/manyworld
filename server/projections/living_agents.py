@@ -145,19 +145,17 @@ def _living_state(
         "SELECT e.id,e.agent_id,e.firm_id,e.title,e.wage_cents,e.start_tick,e.end_tick,"
         "f.name AS firm_name FROM employments e JOIN firms f ON f.id=e.firm_id "
         "WHERE e.start_tick<=? ORDER BY e.start_tick,e.id", (tick,)))
+    skill_rows = _dicts(store.query(
+        "SELECT id,tick,agent_id,skill_key,old_level,new_level,xp_delta,new_xp,source "
+        "FROM agent_skill_history WHERE tick<=? ORDER BY tick,id", (tick,)))
     if semantics_version(store) == 22:
-        # Child attendance is private; a public skill trace must not reconstruct it.
-        skill_rows = _dicts(store.query(
-            "SELECT h.id,h.tick,h.agent_id,h.skill_key,h.old_level,h.new_level,h.xp_delta,h.new_xp,h.source "
-            "FROM agent_skill_history h WHERE h.tick<=? AND NOT EXISTS (SELECT 1 FROM agent_skill_history private "
-            "LEFT JOIN person_lifecycle p ON p.agent_id=private.agent_id "
-            "WHERE private.agent_id=h.agent_id AND private.skill_key=h.skill_key AND private.tick<=? "
-            "AND private.source LIKE 'education:%' AND (p.birth_tick IS NULL OR private.tick-p.birth_tick<6570)) "
-            "ORDER BY h.tick,h.id", (tick, tick)))
-    else:
-        skill_rows = _dicts(store.query(
-            "SELECT id,tick,agent_id,skill_key,old_level,new_level,xp_delta,new_xp,source "
-            "FROM agent_skill_history WHERE tick<=? ORDER BY tick,id", (tick,)))
+        # All minor skill histories are consistently private. Withhold an adult
+        # cumulative skill when delivered child-origin enrollment contributes.
+        from engine.education_privacy import minors_at, private_attended_skills_at
+        minors = minors_at(store, tick)
+        private = private_attended_skills_at(store, tick)
+        skill_rows = [row for row in skill_rows if row["agent_id"] not in minors
+                      and (row["agent_id"],row["skill_key"]) not in private]
     subscription_rows = _dicts(store.query(
         "WITH ranked AS (SELECT id,agent_id,tier,payer_type,payer_id,price_cents,"
         "effective_tick,expiry_tick,reason,ROW_NUMBER() OVER (PARTITION BY agent_id "
