@@ -1485,7 +1485,7 @@ def founder_decision(context: dict, *, consumption_probe: dict | None = None) ->
     if not actions:
         # Founder still consumes as a household, including on disclosure days.
         decision = citizen_decision(context, consumption_probe=consumption_probe)
-        if disclosure:
+        if disclosure and not any(a["type"] == "perform_construction_work" for a in decision["actions"]):
             decision["actions"] = [a for a in decision["actions"] if a["type"] != "do_nothing"] + [dict(disclosure)]
             decision["reasoning"] += "; publishing recorded firm financials"
         return decision

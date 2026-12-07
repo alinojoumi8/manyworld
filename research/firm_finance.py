@@ -187,13 +187,15 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     merger_payload = None
     frontiers = {}
     if merger:
-        receipts = store.query("SELECT id,tick,payload_json FROM events WHERE kind='merger_closed' AND tick<=? AND json_extract(payload_json,'$.merger_id')=?", (tick, merger["id"]))
+        receipts = store.query("SELECT id,tick,payload_json FROM events WHERE kind='merger_closed' AND tick<=? "
+                               "AND (json_extract(payload_json,'$.merger_id')=? OR json_extract(payload_json,'$.target_firm_id')=?)",
+                               (tick, merger["id"], firm_id))
         if len(receipts) != 1 or receipts[0]["tick"] != merger["closed_tick"]:
             raise ValueError("merger requires exactly one dated closing receipt")
         receipt = receipts[0]
         merger_payload = load_json(receipt["payload_json"], {})
-        if (merger_payload.get("target_firm_id"), merger_payload.get("acquirer_firm_id"), merger_payload.get("price_cents")) != (
-                firm_id, merger["acquirer_firm_id"], merger["price_cents"]):
+        if (merger_payload.get("merger_id"), merger_payload.get("target_firm_id"), merger_payload.get("acquirer_firm_id"), merger_payload.get("price_cents")) != (
+                merger["id"], firm_id, merger["acquirer_firm_id"], merger["price_cents"]):
             raise ValueError("merger closing event parties or consideration differ from agreement")
         frontiers = merger_payload.get("ownership_frontiers", {})
         if not isinstance(frontiers, dict) or set(frontiers) != {"share_movements", "funding_rounds", "trades"} or any(type(x) is not int or x < 0 for x in frontiers.values()):
@@ -204,6 +206,18 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
                 raise ValueError("invalid merger ownership frontier")
     elif store.scalar("SELECT 1 FROM events WHERE kind='merger_closed' AND tick<=? AND json_extract(payload_json,'$.target_firm_id')=?", (tick, firm_id)):
         raise ValueError("target closing event lacks a matching merger")
+
+    bankrupt_tick = firm["bankrupt_tick"]
+    bankruptcy_events = store.query(
+        "SELECT tick,subject_type,subject_id,payload_json FROM events WHERE kind='bankruptcy' AND tick<=? "
+        "AND (json_extract(payload_json,'$.firm_id')=? OR (subject_type='firm' AND subject_id=?))",
+        (store.committed_tick, firm_id, firm_id))
+    if bankrupt_tick is not None and bankrupt_tick <= store.committed_tick:
+        if (len(bankruptcy_events) != 1 or bankruptcy_events[0]["tick"] != bankrupt_tick
+                or load_json(bankruptcy_events[0]["payload_json"], {}).get("firm_id") != firm_id):
+            raise ValueError("bankruptcy date lacks matching dated event")
+    elif bankruptcy_events:
+        raise ValueError("bankruptcy event lacks matching dated firm closure")
 
     def accumulate(table, row, updates):
         if firm["bankrupt_tick"] is not None and row["tick"] > firm["bankrupt_tick"]:
@@ -474,6 +488,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     if principal and not config.get("bank_funding"):
         raise ValueError("historical credit reconciliation requires the recorded bank funding contract")
     loan_transactions = set()
+    historical_loan_transactions = set()
 
     def claim_credit(tx, at, kind, expected):
         if tx in loan_transactions:
@@ -482,6 +497,8 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         if Counter(expected) != Counter((r["account_id"], r["delta_cents"]) for r in legs):
             raise ValueError("credit settlement counterparties do not reconcile")
         loan_transactions.add(tx)
+        if at <= tick:
+            historical_loan_transactions.add(tx)
 
     origin_receipts = {}
     loan_filter = (" AND json_extract(payload_json,'$.loan_id') IN (SELECT id FROM loans WHERE borrower_type='firm' "
@@ -504,15 +521,32 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         raise ValueError("missing loan origination receipt")
     loss_transactions = set()
     closed_loans = {}
+    historical_credit = None
+    # Mutable loan status is reliable only when the actual day is committed.
+    # Validate later closure of already-open loans without including it in the
+    # requested historical outstanding principal or cash totals.
+    verify_current_closure = meta["active_tick"] is None and meta["tick"] == store.committed_tick
+    validation_tick = store.committed_tick if verify_current_closure else tick
     settlement_events = store.query(
         "SELECT id,tick,kind,payload_json FROM events WHERE kind IN ('bank_loan_payment','loan_default') AND tick<=?"
-        + loan_filter + "ORDER BY tick,id", (tick, firm_id, tick)) if loans else []
+        + loan_filter + "ORDER BY tick,id", (validation_tick, firm_id, tick)) if loans else []
     for r in settlement_events:
         p = load_json(r["payload_json"], {})
         loan_id = p.get("loan_id")
         if loan_id not in principal:
             continue
         loan = loans[loan_id]
+        if r["tick"] > tick:
+            if historical_credit is None:
+                historical_credit = (principal.copy(), closed_loans.copy())
+            if loan["status"] not in {"paid", "default"}:
+                continue
+        required = ({"bank_id", "principal_cents", "interest_cents", "borrower_account_id", "transaction_id", "remaining_principal_cents"}
+                    if r["kind"] == "bank_loan_payment" else
+                    {"bank_id", "recovered_cents", "charged_off_cents", "ledger_charged_off_cents", "unabsorbed_loss_cents",
+                     "outstanding_before_cents", "bankruptcy", "recovery_transaction_id", "chargeoff_transaction_id"})
+        if not required <= p.keys():
+            raise ValueError("credit settlement lacks required dated closure evidence")
         if p["bank_id"] != loan["bank_id"] or (r["tick"], r["id"]) <= origin_receipts[loan_id] or loan_id in closed_loans:
             raise ValueError("credit event has wrong bank, time or closed loan")
         if r["kind"] == "bank_loan_payment":
@@ -547,7 +581,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
                     raise ValueError("duplicate credit charge-off transaction")
                 claims = store.query(
                     "SELECT tick,json_extract(payload_json,'$.loan_id') loan_id FROM events WHERE kind='loan_default' "
-                    "AND tick<=? AND json_extract(payload_json,'$.chargeoff_transaction_id')=?", (tick, tx))
+                    "AND tick<=? AND json_extract(payload_json,'$.chargeoff_transaction_id')=?", (validation_tick if r["tick"] > tick else tick, tx))
                 if [(claim["tick"], claim["loan_id"]) for claim in claims] != [(r["tick"], loan_id)]:
                     raise ValueError("credit charge-off transaction is not uniquely claimed across borrowers")
                 legs = _assert_firm_leg(store, tx, loan["equity_account_id"], r["tick"], "loan_loss_chargeoff", -absorbed)
@@ -563,26 +597,14 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             principal[loan_id] = 0
             closed_loans[loan_id] = "default"
     actual_credit = {r["txn_id"] for r in store.query("SELECT DISTINCT l.txn_id,t.kind FROM ledger_entries l JOIN transactions t ON t.id=l.txn_id WHERE l.account_id=? AND l.tick<=?", (account, tick)) if r["kind"] in DEBT_KINDS}
-    if actual_credit != loan_transactions:
+    if actual_credit != historical_loan_transactions:
         raise ValueError("credit cash has no matching loan receipt")
-    # A closed current loan needs a dated terminal receipt even when this
-    # request is historical and the closure caused no borrower cash movement.
-    # Do not use mutable loan status during an uncommitted active day.
-    if meta["active_tick"] is None:
+    if verify_current_closure:
         for loan_id, loan in loans.items():
-            if loan["status"] not in {"paid", "default"}:
-                continue
-            closures = store.query(
-                "SELECT tick,kind,payload_json FROM events WHERE tick<=? "
-                "AND json_extract(payload_json,'$.loan_id')=? AND (kind='loan_default' OR "
-                "(kind='bank_loan_payment' AND json_extract(payload_json,'$.remaining_principal_cents')=0))",
-                (meta["tick"], loan_id))
-            expected_kind = "loan_default" if loan["status"] == "default" else "bank_loan_payment"
-            if (len(closures) != 1 or closures[0]["kind"] != expected_kind
-                    or closures[0]["tick"] < loan["origin_tick"]
-                    or load_json(closures[0]["payload_json"], {}).get("bank_id") != loan["bank_id"]
-                    or (closures[0]["tick"] <= tick and closed_loans.get(loan_id) != loan["status"])):
+            if loan["status"] in {"paid", "default"} and closed_loans.get(loan_id) != loan["status"]:
                 raise ValueError("closed loan lacks matching dated closure evidence")
+    if historical_credit is not None:
+        principal, closed_loans = historical_credit
     if terminal:
         if status != firm["status"]:
             raise ValueError("committed firm status does not reconcile")

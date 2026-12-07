@@ -494,8 +494,10 @@ def test_acquired_status_needs_merger_and_closing_event(world):
     s.update("mergers", merger, closed_tick=None)
     with pytest.raises(ValueError, match="target closing event lacks a matching merger"):
         firm_finance_receipt(s, 1, 2)
+    s.update("mergers", merger, closed_tick=2)
+    assert firm_finance_receipt(s, 1, 2)["terminal_reconciled"]
     s.execute("DELETE FROM events WHERE kind='merger_closed'")
-    with pytest.raises(ValueError, match="committed firm status"):
+    with pytest.raises(ValueError, match="exactly one dated closing receipt"):
         firm_finance_receipt(s, 1, 2)
 
 
@@ -887,6 +889,12 @@ def test_historical_zero_recovery_default_requires_dated_closure_evidence(world)
     assert json.loads(row["payload_json"])["recovered_cents"] == 0
     assert firm_finance_receipt(s, 1, 3)["active_principal_cents"] == 10000
     assert firm_finance_receipt(s, 1, 4)["active_principal_cents"] == 0
+    payload = json.loads(row["payload_json"])
+    s.update("events",row["id"],payload_json=json.dumps({"loan_id":payload["loan_id"],"bank_id":payload["bank_id"]}))
+    with pytest.raises(ValueError,match="required dated closure evidence"):
+        firm_finance_receipt(s,1,3)
+    s.update("events",row["id"],payload_json=row["payload_json"])
+    assert firm_finance_receipt(s,1,3)["active_principal_cents"] == 10000
     s.execute("DELETE FROM events WHERE id=?", (row["id"],))
     with pytest.raises(ValueError, match="closed loan lacks matching dated closure evidence"):
         firm_finance_receipt(s, 1, 4)
@@ -1665,8 +1673,9 @@ def test_disclosure_waits_for_outer_day_batch_commit(world, hosted, rollback):
         assert s.tick == s.committed_tick == (0 if rollback else 1)
         page = client.get("/api/v2/events?filters=firm_disclosure_published").json()["data"]["items"]
         assert [v["id"] for v in page] == ([] if rollback else [event_id])
-        assert (client.get(f"/api/v2/causal/{event_id}").status_code == 200) is not rollback
-        assert (client.get(f"/api/v2/causal/event/{event_id}").status_code == 200) is not rollback
+        expected_status = 404 if rollback else 200
+        assert client.get(f"/api/v2/causal/{event_id}").status_code == expected_status
+        assert client.get(f"/api/v2/causal/event/{event_id}").status_code == expected_status
 
 
 @pytest.mark.parametrize("drain_reserves", [False, True])
@@ -1850,3 +1859,100 @@ def test_live_entity_detail_uses_committed_snapshot_during_day_batch(world):
         finally:
             s.end_write_batch(batch)
         assert client.get("/api/v2/entities/firm/1").json()["data"]["inventory"] == prior+1
+
+
+def test_construction_work_turn_excludes_optional_disclosure():
+    from agents.policies import founder_decision
+    work = {"type":"perform_construction_work","project_id":1}
+    context = {"my_firm":{"firm_id":1,"inventory":20,"price":288,"unit_cost":180,"cash":0,"employees":0},
+               "construction_work":{"eligible_actions":[work]},
+               "firm_disclosure_action":{"type":"publish_disclosure","firm_id":1}}
+    assert founder_decision(context)["actions"] == [work]
+
+
+def test_retired_issuer_term_sheet_does_not_block_valid_round(world):
+    e,s = world.economy,world.store
+    investor = s.scalar("SELECT id FROM agents WHERE role='vc_partner'")
+    lawyer = s.scalar("SELECT id FROM agents WHERE role='lawyer'")
+    sheets = []
+    for fid in (2,3):
+        issuer = e.business_control.operator_at(fid)
+        proposal = e.startups.propose_term_sheet(1,investor,{"firm_id":fid,"instrument_type":"common_equity",
+            "amount_cents":10000,"equity_bps":2000,"pre_money_cents":40000})
+        sheet = proposal["term_sheet_id"]
+        assert e.startups.accept_term_sheet(1,issuer,sheet)["ok"]
+        assert e.startups.run_due_diligence(1,lawyer,sheet)["ok"]
+        sheets.append(sheet)
+    acquirer=e.business_control.operator_at(1)
+    merger=e.startups.propose_merger(1,acquirer,{"acquirer_firm_id":1,"target_firm_id":2,"price_cents":10000})["merger_id"]
+    assert e.startups.approve_merger(1,e.business_control.operator_at(2),merger)["ok"]
+    s.update("mergers",merger,status="approved")
+    assert e.startups.close_merger(2,acquirer,merger)["ok"]
+    cash = e.ledger.balance(e.firms.get(2)["account_id"])
+    assert not e.startups.close_funding_round(3,investor,sheets[0])["ok"]
+    menu = world.runtime.ctx._startup_work(s.query_one("SELECT * FROM agents WHERE id=?", (investor,)),3,
+        fund_cash=e.ledger.balance(e.ledger.agent_checking_id(investor)), fund_currency="USD")
+    assert {"type":"close_funding_round","term_sheet_id":sheets[1]} in menu["eligible_actions"]
+    assert e.startups.close_funding_round(3,investor,sheets[1])["ok"]
+    assert e.ledger.balance(e.firms.get(2)["account_id"]) == cash
+
+
+def test_retired_merger_target_does_not_block_new_proposal_or_approved_deal(world):
+    e,s=world.economy,world.store
+    owner=e.business_control.operator_at(1)
+    stale=e.startups.propose_merger(1,owner,{"acquirer_firm_id":1,"target_firm_id":2,"price_cents":10000})["merger_id"]
+    assert e.startups.approve_merger(1,e.business_control.operator_at(2),stale)["ok"]
+    s.update("mergers",stale,status="approved")
+    e.firms.bankrupt_firm(2,2)
+    assert not e.startups.close_merger(3,owner,stale)["ok"]
+    builder=world.runtime.ctx
+    builder.config.setdefault("entrepreneurship",{}).update(enabled=True,activation_tick=0)
+    firm=s.query_one("SELECT * FROM firms WHERE id=1")
+    s.update("firms",3,sector=firm["sector"])
+    action = builder._autonomous_merger_action(firm,3,{"minimum_merger_age_ticks":0,"maximum_merger_cash_share_bps":10000})
+    assert action and action["target_firm_id"] == 3
+    valid=e.startups.propose_merger(3,owner,action)["merger_id"]
+    assert e.startups.approve_merger(3,e.business_control.operator_at(3),valid)["ok"]
+    s.update("mergers",valid,status="approved")
+    menu=builder._startup_work(s.query_one("SELECT * FROM agents WHERE id=?", (owner,)),3,firm=firm)
+    assert {"type":"close_merger","merger_id":valid} in menu["eligible_actions"]
+    assert e.startups.close_merger(3,owner,valid)["ok"]
+
+
+def test_bankruptcy_extinguishment_requires_dated_event(world):
+    e,s=world.economy,world.store
+    e.firms.bankrupt_firm(3,1)
+    s.set_meta(tick=3)
+    assert firm_finance_receipt(s,1,2)["shares_outstanding"] > 0
+    assert firm_finance_receipt(s,1,3)["shares_outstanding"] == 0
+    s.update("firms",1,bankrupt_tick=2)
+    with pytest.raises(ValueError,match="bankruptcy date lacks matching dated event"):
+        firm_finance_receipt(s,1,2)
+
+
+def test_merger_target_cannot_have_extra_closing_event_for_unclosed_agreement(world):
+    import json
+    from engine.ledger import Leg
+    e,s=world.economy,world.store
+    target=1
+    owner=e.business_control.operator_at(target)
+    acquirer=e.business_control.operator_at(2)
+    first=e.startups.propose_merger(1,acquirer,{"acquirer_firm_id":2,"target_firm_id":target,"price_cents":10000})["merger_id"]
+    extra=e.startups.propose_merger(1,e.business_control.operator_at(3),
+        {"acquirer_firm_id":3,"target_firm_id":target,"price_cents":10000})["merger_id"]
+    assert e.startups.approve_merger(1,owner,first)["ok"]
+    s.update("mergers",first,status="approved")
+    assert e.startups.close_merger(2,acquirer,first)["ok"]
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s,target,2)["terminal_reconciled"]
+    payload=json.loads(s.scalar("SELECT payload_json FROM events WHERE kind='merger_closed'"))
+    original_source=e.firms.get(2)["account_id"]
+    other_source=e.firms.get(3)["account_id"]
+    legs=[Leg(other_source if r["account_id"] == original_source else r["account_id"], r["delta_cents"])
+          for r in s.query("SELECT account_id,delta_cents FROM ledger_entries WHERE txn_id=?", (payload["transaction_id"],))]
+    separate_transaction=e.ledger.post(2,"merger_close",legs)
+    payload.update(merger_id=extra,acquirer_firm_id=3,transaction_id=separate_transaction)
+    s.log_event(2,"merger_closed",payload)
+    assert e.ledger.reconcile()[0]
+    with pytest.raises(ValueError,match="exactly one dated closing receipt"):
+        firm_finance_receipt(s,target,2)

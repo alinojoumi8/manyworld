@@ -1968,6 +1968,10 @@ class ContextBuilder:
             and tick >= activation_tick
         )
 
+        operating_term = (
+            "AND EXISTS (SELECT 1 FROM firms f WHERE f.id=ts.firm_id AND f.status IN ('private','listed')) "
+            if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION else "")
+        operating_merger = self._operating_merger_filter()
         if role == "vc_partner":
             closeable = self.store.query_one(
                 "SELECT ts.id FROM term_sheets ts WHERE ts.investor_agent_id=? "
@@ -1975,7 +1979,7 @@ class ContextBuilder:
                 "AND EXISTS (SELECT 1 FROM due_diligence_checks dd "
                 "WHERE dd.term_sheet_id=ts.id AND dd.status IN ('pass','qualified')) "
                 "AND NOT EXISTS (SELECT 1 FROM funding_rounds fr WHERE fr.term_sheet_id=ts.id) "
-                "ORDER BY ts.id LIMIT 1",
+                + operating_term + "ORDER BY ts.id LIMIT 1",
                 (actor_id, str(fund_currency or "USD"), int(fund_cash)))
             if closeable:
                 eligible.append({"type": "close_funding_round",
@@ -2029,12 +2033,12 @@ class ContextBuilder:
                                  "term_sheet_id": int(offered["id"])})
             else:
                 target_deal = self.store.query_one(
-                    "SELECT id FROM mergers WHERE target_firm_id=? "
-                    "AND status='proposed' ORDER BY id LIMIT 1", (firm_id,))
+                    "SELECT id FROM mergers m WHERE target_firm_id=? "
+                    "AND status='proposed' " + operating_merger + "ORDER BY id LIMIT 1", (firm_id,))
                 closeable_deal = self.store.query_one(
-                    "SELECT id FROM mergers WHERE acquirer_firm_id=? "
+                    "SELECT id FROM mergers m WHERE acquirer_firm_id=? "
                     "AND status IN ('approved','approved_with_remedy') "
-                    "ORDER BY id LIMIT 1", (firm_id,))
+                    + operating_merger + "ORDER BY id LIMIT 1", (firm_id,))
                 has_closed_financing = bool(self.store.query_one(
                     "SELECT 1 FROM funding_rounds WHERE firm_id=? "
                     "AND status='closed' LIMIT 1", (firm_id,)))
@@ -2105,6 +2109,12 @@ class ContextBuilder:
         return {"eligible_actions": eligible,
                 "rule": "copy at most one supplied action exactly"}
 
+    def _operating_merger_filter(self) -> str:
+        if self.engine_semantics_version < FIRM_FINANCE_SEMANTICS_VERSION:
+            return ""
+        return ("AND EXISTS (SELECT 1 FROM firms a WHERE a.id=m.acquirer_firm_id AND a.status IN ('private','listed')) "
+                "AND EXISTS (SELECT 1 FROM firms t WHERE t.id=m.target_firm_id AND t.status IN ('private','listed')) ")
+
     def _autonomous_merger_action(
         self, firm, tick: int, settings: dict,
     ) -> Optional[dict]:
@@ -2114,8 +2124,8 @@ class ContextBuilder:
         if tick - int(firm["founded_tick"] or 0) < minimum_age:
             return None
         if self.store.query_one(
-            "SELECT 1 FROM mergers WHERE status NOT IN ('closed','challenged') "
-            "AND (acquirer_firm_id=? OR target_firm_id=?) LIMIT 1",
+            "SELECT 1 FROM mergers m WHERE status NOT IN ('closed','challenged') "
+            "AND (acquirer_firm_id=? OR target_firm_id=?) " + self._operating_merger_filter() + "LIMIT 1",
             (firm_id, firm_id),
         ):
             return None
@@ -2141,7 +2151,7 @@ class ContextBuilder:
             "AND f.status IN ('private','listed') AND f.currency_code=? "
             "AND NOT EXISTS (SELECT 1 FROM mergers m "
             "WHERE m.status NOT IN ('closed','challenged') "
-            "AND (m.acquirer_firm_id=f.id OR m.target_firm_id=f.id)) "
+            "AND (m.acquirer_firm_id=f.id OR m.target_firm_id=f.id) " + self._operating_merger_filter() + ") "
             "ORDER BY a.balance_cents,f.id LIMIT 1",
             (
                 firm_id,
