@@ -724,6 +724,14 @@ def test_founder_only_publication_choice_and_funding_round(world):
     s.update("funding_rounds", close["funding_round_id"], currency_code="EUR")
     with pytest.raises(ValueError, match="primary funding currency"):
         firm_finance_receipt(s, 2, 2)
+    s.update("funding_rounds",close["funding_round_id"],currency_code="USD")
+    assert firm_finance_receipt(s,2,2)["terminal_reconciled"]
+    s.update("term_sheets",sheet,currency_code="EUR")
+    with pytest.raises(ValueError,match="primary funding currency differs from recorded agreement"):
+        firm_finance_receipt(s,2,2)
+    s.update("term_sheets",sheet,currency_code="USD",amount_cents=9999)
+    with pytest.raises(ValueError,match="primary funding terms"):
+        firm_finance_receipt(s,2,2)
 
 
 def test_term_sheet_currency_is_checked_before_proposal_and_settlement(world):
@@ -1099,6 +1107,13 @@ def test_linked_merger_action_result_redacts_new_private_provenance(world, hoste
         results = [edge["provenance"]["action_result"] for edge in neighborhood["edges"]
                    if edge["provenance"].get("action_type") == "close_merger" and "action_result" in edge["provenance"]]
         assert results and all("transaction_id" not in r for r in results)
+        assert c.get(f"/api/v2/causal/ledger_transaction/{raw['transaction_id']}").status_code == 404
+        # A damaged modern record remains private even if only other
+        # modern receipt markers survive; never misclassify it as legacy.
+        event=s.query_one("SELECT id,payload_json FROM events WHERE kind='merger_closed' AND json_extract(payload_json,'$.transaction_id')=?",(raw["transaction_id"],))
+        payload=json.loads(event["payload_json"])
+        del payload["ownership_frontiers"]
+        s.update("events",event["id"],payload_json=json.dumps(payload))
         assert c.get(f"/api/v2/causal/ledger_transaction/{raw['transaction_id']}").status_code == 404
     assert json.loads(s.scalar("SELECT result_json FROM action_proposals WHERE id=?", (proposal["id"],))) == raw
     # The recorded event, not a mutable configuration label, determines
@@ -2237,3 +2252,22 @@ def test_other_same_day_primary_issuance_must_precede_bankruptcy(world,kind):
     s.execute("DELETE FROM events WHERE id=?", (event["id"],))
     with pytest.raises(ValueError,match="primary issuance after bankruptcy"):
         firm_finance_receipt(s,firm,day)
+
+
+def test_receipt_rejects_untracked_outer_write_savepoint(world):
+    s=world.store
+    owner,_,_=_actors(world)
+    with pytest.raises(RuntimeError,match="declared rollback"):
+        with s.savepoint("untracked_day"):
+            assert _publish(world,1,owner)["ok"]
+            s.set_meta(tick=1,active_tick=None)
+            with pytest.raises(ValueError,match="tracked committed boundary"):
+                firm_finance_receipt(s,1,1)
+            raise RuntimeError("declared rollback")
+    assert s.tick==0 and not s.scalar("SELECT COUNT(*) FROM firm_disclosures")
+    with s.savepoint("untracked_commit"):
+        assert _publish(world,1,owner)["ok"]
+        s.set_meta(tick=1,active_tick=None)
+        with pytest.raises(ValueError,match="tracked committed boundary"):
+            firm_finance_receipt(s,1,1)
+    assert firm_finance_receipt(s,1,1)["terminal_reconciled"]

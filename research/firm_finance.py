@@ -157,8 +157,12 @@ def _movement_updates(store, r, firm):
 
 def firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     """Read one consistent SQLite snapshot; never commit or alter the source."""
-    with store.transaction_lock(), store.savepoint("read_firm_finance_receipt"):
-        return _firm_finance_receipt(store, firm_id, tick)
+    with store.transaction_lock():
+        if (store.conn.in_transaction and not store.read_only
+                and getattr(store, "_batch_start_tick", None) is None):
+            raise ValueError("firm receipt requires a tracked committed boundary")
+        with store.savepoint("read_firm_finance_receipt"):
+            return _firm_finance_receipt(store, firm_id, tick)
 
 
 def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
@@ -300,7 +304,23 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         actions.append({"source": f"share_movements:{r['id']}", "tick": r["tick"], "kind": r["movement_type"], "quantity": qty})
     if founder_issuance != 1:
         raise ValueError("exactly one recorded founder issuance is required")
+    closed_sheets = set()
     for r in store.query("SELECT * FROM funding_rounds WHERE firm_id=? AND tick<=? ORDER BY id", (firm_id, tick)):
+        sheet = store.query_one("SELECT * FROM term_sheets WHERE id=?", (r["term_sheet_id"],))
+        if sheet is None or r["term_sheet_id"] in closed_sheets:
+            raise ValueError("missing or duplicate primary funding agreement")
+        if sheet["currency_code"] != r["currency_code"]:
+            raise ValueError("primary funding currency differs from recorded agreement")
+        pre_money = sheet["pre_money_cents"] or sheet["valuation_cap_cents"]
+        if ((sheet["firm_id"], sheet["investor_agent_id"], sheet["instrument_type"], sheet["amount_cents"], sheet["status"])
+                != (firm_id, r["investor_agent_id"], r["round_type"], r["amount_cents"], "closed")
+                or r["status"] != "closed" or sheet["tick"] > r["tick"]
+                or any(at is None or not sheet["tick"] <= at <= r["tick"]
+                       for at in (sheet["founder_accepted_tick"], sheet["investor_accepted_tick"]))
+                or r["pre_money_cents"] != pre_money
+                or r["post_money_cents"] != (pre_money + r["amount_cents"] if pre_money is not None else None)):
+            raise ValueError("primary funding terms differ from recorded agreement")
+        closed_sheets.add(r["term_sheet_id"])
         claim_primary(r["transaction_id"], r["tick"], "startup_funding", r["amount_cents"], r["investor_agent_id"], r["currency_code"])
         if r["shares_issued"] <= 0:
             raise ValueError("funding round must issue positive shares")

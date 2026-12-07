@@ -34,7 +34,9 @@ def _firm_finance_private_node(store, kind, object_id):
         "SELECT 1 FROM events WHERE kind IN ('vc_funded','trade','merger_closed') "
         "AND json_extract(payload_json,'$.transaction_id')=? "
         "AND (kind='vc_funded' OR (kind='trade' AND json_type(payload_json,'$.trade_id') IS NOT NULL) "
-        "OR (kind='merger_closed' AND json_type(payload_json,'$.ownership_frontiers') IS NOT NULL)) LIMIT 1",
+        "OR (kind='merger_closed' AND (json_type(payload_json,'$.ownership_frontiers') IS NOT NULL "
+        "OR json_type(payload_json,'$.settlement_payouts') IS NOT NULL "
+        "OR json_type(payload_json,'$.closing_shares') IS NOT NULL))) LIMIT 1",
         (object_id,)))
 
 
