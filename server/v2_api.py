@@ -507,7 +507,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
     ):
         as_of_tick = projection_tick("live", fork_id)
         principal, _ = projection_principal(agent_id=agent_id)
-        data = build_backfill(store, after_cursor=after, limit=limit)
+        data = build_backfill(store, after_cursor=after, limit=limit, as_of_tick=as_of_tick)
         return build_envelope(
             store, principal, "projection.backfill", data, as_of_tick=as_of_tick)
 

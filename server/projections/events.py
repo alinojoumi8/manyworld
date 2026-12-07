@@ -73,14 +73,14 @@ def build_recent_events(
     return {"items": [_safe_event(row) for row in reversed(list(rows))]}
 
 
-def build_backfill(store, *, after_cursor: int, limit: int = 100) -> dict:
+def build_backfill(store, *, after_cursor: int, limit: int = 100, as_of_tick: int | None = None) -> dict:
     limit = max(1, min(500, int(limit)))
     # ``current_cursor`` only counts commits of completed ticks, so a backfill
     # must not hand out commits from the tick that is still in progress.
     rows = store.query(
         "SELECT cursor,tick,phase,domains_json FROM projection_commits "
         "WHERE cursor>? AND tick<=? ORDER BY cursor LIMIT ?",
-        (int(after_cursor), store.committed_tick, limit + 1),
+        (int(after_cursor), store.committed_tick if as_of_tick is None else int(as_of_tick), limit + 1),
     )
     truncated = len(rows) > limit
     commits = []

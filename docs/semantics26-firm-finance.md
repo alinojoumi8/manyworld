@@ -20,6 +20,10 @@ behavior. There is no new schema or change to the hash-contract-v14 table set.
   paths offer the same authorized choice. There is no automatic omniscient
   release. Published cash-per-share is explicitly a stale-able cash heuristic,
   **not** book equity, a guaranteed redemption value, or a fair-value estimate.
+  Prepared autonomous cash-acquisition consideration likewise ranks and prices
+  eligible targets only by completed public cash disclosures, subject to the
+  acquirer's own affordable cash. Without a publication there is no automatic
+  price proposal; authorized actors may still negotiate explicit terms.
 - The publication records the existing sale event IDs and a ledger-entry
   frontier at execution. The cash-flow period includes actual settled legs
   through that frontier, not later same-day settlements. Opening cash plus
@@ -81,7 +85,10 @@ An upgraded fork retains its original historical payloads. The private receipt
 requires complete versioned finance evidence for the issuer and will reject
 inherited records that lack it (for example, pre-26 merger ownership frontiers);
 it does not fabricate missing history. Replay of those legacy records is unchanged.
-The private receipt is not a public API or model input. Read a recorded database
+A writer-backed historical diagnostic during an active day does not certify
+mutable terminal balances: acceptance requires a committed snapshot with
+`terminal_reconciled=True`. The private receipt is not a public API or model
+input. Read a recorded database
 without writing it using `python -m research.firm_finance --database PATH --firm-id 1 --tick 5`.
 Keep its holder-level records in private evidence storage.
 Disclosure cash is reconciled to the trusted ledger-entry frontier recorded

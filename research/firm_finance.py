@@ -238,6 +238,14 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             elif table == "share_movements" and row["movement_type"] == "ipo_primary_issuance":
                 offering = store.scalar("SELECT offering_id FROM ipo_bids WHERE id=?", (row["reference_id"],))
                 primary_event = ("ipo", "$.offering_id", offering)
+            if table == "share_movements" and row["movement_type"] == "estate_unlisted_sale":
+                sale_event = store.query_one(
+                    "SELECT e.id,e.tick,e.kind FROM estate_unlisted_sales s JOIN events e ON e.id=s.event_id "
+                    "WHERE s.movement_id=? AND json_extract(e.payload_json,'$.movement_id')=?",
+                    (row["id"], row["id"]))
+                if (sale_event is None or (sale_event["tick"], sale_event["kind"]) != (row["tick"], "estate_unlisted_sold")
+                        or sale_event["id"] >= bankruptcy_id):
+                    raise ValueError("estate sale after bankruptcy extinguishment or missing dated event")
             if primary_event:
                 kind, key, identity = primary_event
                 dated = store.query(
@@ -380,6 +388,8 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         etick, event_id, payload = observed
         if bankrupt_tick == r["tick"] and bankruptcy_events and event_id >= bankruptcy_events[0]["id"]:
             raise ValueError("trade after bankruptcy extinguishment")
+        if merger and event_id >= receipt["id"]:
+            raise ValueError("trade event after merger closing")
         amount = r["qty"] * r["price_cents"]
         if etick != r["tick"] or any(payload.get(a) != r[b] for a, b in (("qty", "qty"), ("price_cents", "price_cents"), ("buyer", "buyer_id"), ("seller", "seller_id"))):
             raise ValueError("share-trade receipt differs from execution")
@@ -625,7 +635,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
                     raise ValueError("duplicate credit charge-off transaction")
                 claims = store.query(
                     "SELECT tick,json_extract(payload_json,'$.loan_id') loan_id FROM events WHERE kind='loan_default' "
-                    "AND tick<=? AND json_extract(payload_json,'$.chargeoff_transaction_id')=?", (validation_tick if r["tick"] > tick else tick, tx))
+                    "AND tick<=? AND json_extract(payload_json,'$.chargeoff_transaction_id')=?", (validation_tick, tx))
                 if [(claim["tick"], claim["loan_id"]) for claim in claims] != [(r["tick"], loan_id)]:
                     raise ValueError("credit charge-off transaction is not uniquely claimed across borrowers")
                 legs = _assert_firm_leg(store, tx, loan["equity_account_id"], r["tick"], "loan_loss_chargeoff", -absorbed)

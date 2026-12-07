@@ -1945,6 +1945,8 @@ def test_retired_merger_target_does_not_block_new_proposal_or_approved_deal(worl
     builder.config.setdefault("entrepreneurship",{}).update(enabled=True,activation_tick=0)
     firm=s.query_one("SELECT * FROM firms WHERE id=1")
     s.update("firms",3,sector=firm["sector"])
+    assert _publish(world,2,e.business_control.operator_at(3),3)["ok"]
+    s.set_meta(tick=2)
     action = builder._autonomous_merger_action(firm,3,{"minimum_merger_age_ticks":0,"maximum_merger_cash_share_bps":10000})
     assert action and action["target_firm_id"] == 3
     valid=e.startups.propose_merger(3,owner,action)["merger_id"]
@@ -2271,3 +2273,116 @@ def test_receipt_rejects_untracked_outer_write_savepoint(world):
         with pytest.raises(ValueError,match="tracked committed boundary"):
             firm_finance_receipt(s,1,1)
     assert firm_finance_receipt(s,1,1)["terminal_reconciled"]
+
+
+def test_prepared_merger_terms_use_only_prior_public_target_cash(world):
+    e,s=world.economy,world.store
+    acquirer=e.firms.get(1)
+    target_owner=e.business_control.operator_at(2)
+    s.update("firms",2,sector=acquirer["sector"])
+    e.firms.list_firm(0,2,None,1000)
+    builder=world.runtime.ctx
+    settings={"minimum_merger_age_ticks":0,"maximum_merger_cash_share_bps":10000,"merger_premium_bps":1000}
+    assert builder._autonomous_merger_action(acquirer,1,settings) is None
+    assert _publish(world,1,target_owner,2)["ok"]
+    s.set_meta(tick=1)
+    first=builder._autonomous_merger_action(acquirer,2,settings)
+    assert first and first["target_firm_id"]==2
+    target_account=e.firms.get(2)["account_id"]
+    published=e.ledger.balance(target_account)
+    assert first["price_cents"]==published*11000//10000
+    e.ledger.transfer(2,target_account,e.ledger.system_account(SYS_EXTERNAL),10000,kind="private_cash_change")
+    assert builder._autonomous_merger_action(acquirer,2,settings)==first
+    assert _publish(world,2,target_owner,2)["ok"]
+    assert builder._autonomous_merger_action(acquirer,2,settings)==first
+    s.set_meta(tick=2)
+    later=builder._autonomous_merger_action(acquirer,3,settings)
+    assert later["price_cents"]==(published-10000)*11000//10000
+
+
+def test_trade_event_must_precede_same_day_merger_closing(world):
+    import json
+    e,s=world.economy,world.store
+    owner,buyer,_=_actors(world)
+    acquirer=e.business_control.operator_at(2)
+    e.exchange.place_order(2,owner,1,"sell",1,100)
+    e.exchange.place_order(2,buyer,1,"buy",1,100)
+    assert e.exchange.match_firm(2,1)
+    merger=e.startups.propose_merger(1,acquirer,{"acquirer_firm_id":2,"target_firm_id":1,"price_cents":10000})["merger_id"]
+    assert e.startups.approve_merger(1,owner,merger)["ok"]
+    s.update("mergers",merger,status="approved")
+    assert e.startups.close_merger(2,acquirer,merger)["ok"]
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s,1,2)["status"]=="acquired"
+    trade=s.query_one("SELECT id,payload_json FROM events WHERE kind='trade'")
+    s.log_event(2,"trade",json.loads(trade["payload_json"]),phase="MARKET")
+    s.execute("DELETE FROM events WHERE id=?", (trade["id"],))
+    with pytest.raises(ValueError,match="trade event after merger closing"):
+        firm_finance_receipt(s,1,2)
+
+
+def test_later_borrower_cannot_claim_historical_chargeoff_transaction(world):
+    import json
+    e,s=world.economy,world.store
+    _,buyer,_=_actors(world)
+    for firm_id in (1,2):
+        account=e.firms.get(firm_id)["account_id"]
+        e.ledger.transfer(1,e.ledger.agent_checking_id(buyer),account,30000,kind="goods_purchase")
+        bank=s.scalar("SELECT bank_id FROM accounts WHERE id=?", (account,))
+        assert e.bank.disburse_loan(2,bank,"firm",firm_id,LoanTerms(10000,0,30),collateral={"cash":1000})
+        e.ledger.transfer(3,account,e.ledger.system_account(SYS_EXTERNAL),e.ledger.balance(account)-500,kind="production_input")
+    e.firms.bankrupt_firm(4,1)
+    s.set_meta(tick=4)
+    assert firm_finance_receipt(s,1,4)["terminal_reconciled"]
+    e.firms.bankrupt_firm(6,2)
+    s.set_meta(tick=6)
+    assert firm_finance_receipt(s,1,4)["active_principal_cents"]==0
+    first,second=s.query("SELECT id,payload_json FROM events WHERE kind='loan_default' ORDER BY id")
+    a,b=[json.loads(row["payload_json"]) for row in (first,second)]
+    assert a["ledger_charged_off_cents"]>0 and b["ledger_charged_off_cents"]>0
+    b["chargeoff_transaction_id"]=a["chargeoff_transaction_id"]
+    s.update("events",second["id"],payload_json=json.dumps(b))
+    with pytest.raises(ValueError,match="not uniquely claimed across borrowers"):
+        firm_finance_receipt(s,1,4)
+
+
+def test_estate_unlisted_sale_event_must_precede_same_day_bankruptcy(estate_case):
+    import json
+    from tests.test_semantics20_unlisted_sales import sale_case,bid,accept
+    c=sale_case(estate_case)
+    e,s=c.e,c.store
+    placed=bid(c)
+    marker=s.log_event(3,"declared_fixture_marker")
+    assert placed["ok"] and accept(c,placed["bid_id"])["ok"]
+    e.firms.bankrupt_firm(3,c.firm)
+    config=json.loads(s.get_meta()["config_json"]);config["engine_semantics_version"]=26
+    s.set_meta(tick=3,config_json=json.dumps(config))
+    assert firm_finance_receipt(s,c.firm,3)["shares_outstanding"]==0
+    bankruptcy=s.query_one("SELECT id,payload_json,subject_type,subject_id FROM events WHERE kind='bankruptcy' AND json_extract(payload_json,'$.firm_id')=?",(c.firm,))
+    s.update("events",marker,kind="bankruptcy",payload_json=bankruptcy["payload_json"],subject_type=bankruptcy["subject_type"],subject_id=bankruptcy["subject_id"])
+    s.execute("DELETE FROM events WHERE id=?", (bankruptcy["id"],))
+    with pytest.raises(ValueError,match="estate sale after bankruptcy"):
+        firm_finance_receipt(s,c.firm,3)
+
+
+def test_backfill_page_and_envelope_share_selected_boundary(world,monkeypatch):
+    import server.v2_api as api
+    from fastapi.testclient import TestClient
+    from server.app import create_app
+    s=world.store
+    s.set_meta(tick=1)
+    for tick in (1,2):
+        s.execute("INSERT INTO projection_commits(tick,phase,domains_json) VALUES(?,?,?)",
+            (tick,"FINALIZE",'["events"]'))
+    original=api.build_backfill
+    def advance(store,*args,**kwargs):
+        # Model the writer release after the route chose day 1.
+        store.set_meta(tick=2)
+        return original(store,*args,**kwargs)
+    monkeypatch.setattr(api,"build_backfill",advance)
+    with TestClient(create_app(world)) as client:
+        response=client.get("/api/v2/backfill?after=0")
+        assert response.status_code==200
+        result=response.json()
+        assert result["tick"]==1
+        assert [r["tick"] for r in result["data"]["commits"]]==[1]
