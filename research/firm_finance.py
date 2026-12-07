@@ -120,20 +120,22 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     if firm is None:
         raise ValueError("firm does not exist at requested tick")
     account = firm["account_id"]
+    terminal = tick == meta["tick"] and meta["active_tick"] is None
     positions = defaultdict(int)
     daily_deltas = defaultdict(Counter)
     daily_journals = defaultdict(lambda: defaultdict(list))
     closing_positions = defaultdict(int)
-    merger = store.query_one("SELECT id,closed_tick,price_cents,acquirer_firm_id FROM mergers WHERE target_firm_id=? AND closed_tick<=? ORDER BY closed_tick,id LIMIT 1", (firm_id, tick))
+    merger = store.query_one("SELECT id,closed_tick,price_cents,currency_code,acquirer_firm_id FROM mergers WHERE target_firm_id=? AND closed_tick<=? ORDER BY closed_tick,id LIMIT 1", (firm_id, tick))
     merger_payload = None
     frontiers = {}
     if merger:
-        receipt = store.query_one("SELECT id,payload_json FROM events WHERE kind='merger_closed' AND tick=? AND json_extract(payload_json,'$.merger_id')=?", (merger["closed_tick"], merger["id"]))
-        if receipt is None:
-            raise ValueError("merger lacks a closing receipt")
+        receipts = store.query("SELECT id,tick,payload_json FROM events WHERE kind='merger_closed' AND tick<=? AND json_extract(payload_json,'$.merger_id')=?", (tick, merger["id"]))
+        if len(receipts) != 1 or receipts[0]["tick"] != merger["closed_tick"]:
+            raise ValueError("merger requires exactly one dated closing receipt")
+        receipt = receipts[0]
         merger_payload = load_json(receipt["payload_json"], {})
         frontiers = merger_payload.get("ownership_frontiers", {})
-        if not isinstance(frontiers, dict) or set(frontiers) != {"share_movements", "funding_rounds", "trades", "events"} or any(type(x) is not int or x < 0 for x in frontiers.values()) or frontiers["events"] >= receipt["id"]:
+        if not isinstance(frontiers, dict) or set(frontiers) != {"share_movements", "funding_rounds", "trades"} or any(type(x) is not int or x < 0 for x in frontiers.values()):
             raise ValueError("merger lacks valid ownership frontiers")
         for table, frontier in frontiers.items():
             frontier_tick = store.scalar(f"SELECT tick FROM {table} WHERE id=?", (frontier,)) if frontier else 0
@@ -145,7 +147,10 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         for key, delta in updates:
             positions[key] += delta
             daily_deltas[row["tick"]][key] += delta
-            if merger and row["tick"] <= merger["closed_tick"] and row["id"] <= frontiers[table]:
+            # The merger's own closing event orders VC issuance events. No
+            # raw event frontier is persisted (operational events shift IDs).
+            before_close = merger and (row["id"] < receipt["id"] if table == "events" else row["id"] <= frontiers[table])
+            if before_close and row["tick"] <= merger["closed_tick"]:
                 closing_positions[key] += delta
 
     primary_transactions = set()
@@ -213,7 +218,16 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             raise ValueError("missing or duplicate share-trade receipt")
         trade_receipts[trade_id] = (event["tick"], payload)
     transaction_ids = set()
+    orders = {r["id"]: r for r in store.query("SELECT * FROM orders WHERE firm_id=? AND tick<=?", (firm_id, tick))}
+    order_fills = Counter()
     for r in store.query("SELECT * FROM trades WHERE firm_id=? AND tick<=? ORDER BY id", (firm_id, tick)):
+        if r["qty"] <= 0 or r["price_cents"] <= 0:
+            raise ValueError("invalid share-trade execution quantity or price")
+        for side, order_id, actor_id in (("buy", r["buy_order_id"], r["buyer_id"]), ("sell", r["sell_order_id"], r["seller_id"])):
+            order = orders.get(order_id)
+            if order is None or order["tick"] > r["tick"] or (order["side"], order["agent_id"]) != (side, actor_id):
+                raise ValueError("share-trade execution does not match recorded orders")
+            order_fills[order_id] += r["qty"]
         accumulate("trades", r, [(("agent", r["buyer_id"]), r["qty"]), (("agent", r["seller_id"]), -r["qty"])])
         observed = trade_receipts.pop(r["id"], None)
         if observed is None:
@@ -242,6 +256,10 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         actions.append({"source": f"trades:{r['id']}", "tick": r["tick"], "kind": "secondary_trade", "quantity": r["qty"], "amount_cents": amount, "transaction_id": tx})
     if trade_receipts:
         raise ValueError("share-trade receipts have no matching execution")
+    for order_id, order in orders.items():
+        filled = order["qty"] - order["qty_remaining"]
+        if not 0 <= filled <= order["qty"] or order_fills[order_id] > filled or (terminal and order_fills[order_id] != filled):
+            raise ValueError("share-trade journal does not reconcile to recorded order fills")
     ipo = store.query_one("SELECT id,closed_tick,shares_sold,proceeds_cents FROM ipo_offerings WHERE firm_id=? AND closed_tick<=? AND shares_sold>0", (firm_id, tick))
     if (ipo_shares, ipo_cash) != ((ipo["shares_sold"], ipo["proceeds_cents"]) if ipo else (0, 0)):
         raise ValueError("IPO book does not reconcile to issued shares and proceeds")
@@ -297,8 +315,11 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
                              "AND tick<=? AND json_extract(payload_json,'$.transaction_id')=?", (tick, txn))
         if len(claims) != 1 or claims[0]["merger_id"] != merger["id"]:
             raise ValueError("merger settlement transaction claimed by multiple closings")
-        _assert_firm_leg(store, txn, acquirer_account, merger["closed_tick"], "merger_close",
+        legs = _assert_firm_leg(store, txn, acquirer_account, merger["closed_tick"], "merger_close",
                          -merger["price_cents"] + sum(p["amount_cents"] for p in payouts if p["account_id"] == acquirer_account))
+        if (store.scalar("SELECT currency_code FROM accounts WHERE id=?", (account,)) != merger["currency_code"]
+                or any(leg["currency_code"] != merger["currency_code"] for leg in legs)):
+            raise ValueError("merger settlement currency differs from the agreement")
         expected_legs = Counter([(acquirer_account, -merger["price_cents"]), *[(p["account_id"], p["amount_cents"]) for p in payouts]])
         actual_legs = Counter((r["account_id"], r["delta_cents"]) for r in store.query("SELECT account_id,delta_cents FROM ledger_entries WHERE txn_id=?", (txn,)))
         if expected_legs != actual_legs:
@@ -424,7 +445,6 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     actual_credit = {r["txn_id"] for r in store.query("SELECT DISTINCT l.txn_id,t.kind FROM ledger_entries l JOIN transactions t ON t.id=l.txn_id WHERE l.account_id=? AND l.tick<=?", (account, tick)) if r["kind"] in DEBT_KINDS}
     if actual_credit != loan_transactions:
         raise ValueError("credit cash has no matching loan receipt")
-    terminal = tick == meta["tick"] and meta["active_tick"] is None
     if terminal:
         current = {(r["holder_type"], r["holder_id"]): r["qty"] for r in store.query("SELECT * FROM shares WHERE firm_id=? AND qty<>0", (firm_id,))}
         if current != holdings or sum(holdings.values()) != firm["shares_outstanding"]:
@@ -444,7 +464,10 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         "corporate_actions": sorted(actions, key=lambda x: (x["tick"], x["source"])), "disclosures": disclosures,
         "public_listing": next((x for x in public_listings(store, tick + 1) if x["firm_id"] == firm_id), None),
         "terminal_reconciled": terminal, "visibility": "operator_only",
-        "limitations": ["Cash merger preserves recorded target cap table, but target is no longer tradable.", "No dividend, split-adjusted total return, or intrinsic-value inference."]}
+        "limitations": ["Cash merger preserves recorded target cap table, but target is no longer tradable.",
+                        "Cash totals reconcile to the trusted recorded publication frontier; independent intraday ledger/event ordering is not available.",
+                        "Order fill totals are reconciled at the terminal committed day; historical orders expose only current remaining quantity.",
+                        "No dividend, split-adjusted total return, or intrinsic-value inference."]}
 
 
 if __name__ == "__main__":

@@ -458,13 +458,17 @@ class StartupLifecycle:
             return {"ok": False, "reason": "both firms must still be operating"}
         price = int(merger["price_cents"])
         source = int(acquirer["account_id"])
+        target_account = int(target["account_id"])
+        currency = merger["currency_code"]
+        if modern and any(self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (aid,)) != currency
+                          for aid in (source, target_account)):
+            return {"ok": False, "reason": "merger currency must match both firms' settlement accounts"}
         if self.ledger.balance(source) < price:
             return {"ok": False, "reason": "acquirer cannot fund consideration"}
         holders = self.store.query("SELECT * FROM shares WHERE firm_id=? AND qty>0 ORDER BY id", (target_id,))
         total_shares = sum(int(row["qty"]) for row in holders)
         if modern and (total_shares <= 0 or total_shares != target["shares_outstanding"] or not self.cap_table_reconciles(target_id)):
             return {"ok": False, "reason": "target ownership does not reconcile"}
-        target_account = int(target["account_id"])
         legs = [Leg(source, -price, "cash merger consideration")]
         allocated = 0
         payouts = []
@@ -474,6 +478,8 @@ class StartupLifecycle:
             if modern and account is None:
                 return {"ok": False, "reason": "target holder lacks a settlement account"}
             account = account or target_account
+            if modern and self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (account,)) != currency:
+                return {"ok": False, "reason": "merger currency must match holder settlement accounts"}
             payouts.append({"holder_type": holder["holder_type"], "holder_id": holder["holder_id"],
                             "quantity": holder["qty"], "account_id": account, "amount_cents": amount})
             legs.append(Leg(account, amount, f"target shares {holder['qty']}"))
@@ -481,7 +487,7 @@ class StartupLifecycle:
         if not holders:
             legs.append(Leg(target_account, price, "target consideration"))
         frontiers = ({table: int(self.store.scalar(f"SELECT COALESCE(MAX(id),0) FROM {table}"))
-                      for table in ("share_movements", "funding_rounds", "trades", "events")} if modern else {})
+                      for table in ("share_movements", "funding_rounds", "trades")} if modern else {})
         with self.store.savepoint("firm_merger_close") if modern else nullcontext():
             txn_id = self.ledger.post(tick, "merger_close", legs, memo=f"merger {merger_id}")
             self.store.update("firms", target_id, status="acquired", bankrupt_tick=None)

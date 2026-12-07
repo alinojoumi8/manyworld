@@ -46,6 +46,11 @@ issuer cash and active principal. It rejects duplicate cash references,
 unrecognized share movements and settlement accounts belonging to other
 holders. The receipt verifies canonical same-currency transfers including
 required interbank reserve and clearing legs, not just the two wallet legs.
+Executed trade quantities are linked to their recorded buy and sell orders;
+at the terminal committed day they must account for every filled share,
+including partial and cancelled orders. Historical order rows only retain
+their current remainder, so a historical receipt checks a bounded prefix
+rather than asserting that a later fill was already present.
 It rejects negative ownership at completed-day boundaries and impossible
 ordered prefixes within each source journal. It does not invent a common
 intraday order from unrelated journal IDs: other journals' same-day positive
@@ -56,13 +61,21 @@ requires the explicit Semantics 25 bank funding contract inherited by the
 rehearsal profile. The private receipt is not a public API or model input. Read a recorded database
 without writing it using `python -m research.firm_finance --database PATH --firm-id 1 --tick 5`.
 Keep its holder-level records in private evidence storage.
+Disclosure cash is reconciled to the trusted ledger-entry frontier recorded
+at publication. The journals do not independently establish the intraday
+ordering of arbitrary ledger entries against that event; this is a
+reconciliation check, not proof against a coherently falsified frontier.
 
 IPO allocation reconciles issued quantity times clearing price to the issuer's
 ledger proceeds. Bankruptcy extinguishes shares and cancels open orders and unclosed IPO commitments;
 historical snapshots still include the earlier security. The existing cash
 merger closes the target listing, cancels resting orders and open IPO commitments, verifies the target
 cap table and records exact holder-level consideration/rounding and ownership
-journal frontiers with the balanced cash transaction. The private receipt
+journal frontiers with the balanced same-currency cash transaction. Both
+firm settlement accounts and every paid holder account must match the
+agreement currency. The private receipt requires one closing receipt per
+merger and uses the closing event itself to order preceding VC issuances,
+so an intervening operational report does not change exact economic replay. It
 reconstructs the payout owners at closing, even when a later same-day
 succession changes the retained holdings. Missing settlement accounts fail
 closed rather than silently paying a different owner. The underlying target cap table is retained by the

@@ -105,6 +105,48 @@ def test_secondary_trade_changes_ownership_not_issuer_cash_then_delisting(world)
     assert e.ledger.reconcile()[0]
 
 
+@pytest.mark.parametrize("version", [25, 26])
+def test_trade_provenance_uses_recorded_engine_version(tmp_path, version):
+    import json
+    config = load_config("runs/firm-finance-rehearsal.yaml")
+    config["engine_semantics_version"] = version
+    w = _open(tmp_path / "world.db", config)
+    try:
+        e, s = w.economy, w.store
+        owner, buyer, _ = _actors(w)
+        e.exchange.place_order(1, owner, 1, "sell", 1, 100)
+        e.exchange.place_order(1, buyer, 1, "buy", 1, 100)
+        assert e.exchange.match_firm(1, 1)
+        payload = json.loads(s.scalar("SELECT payload_json FROM events WHERE kind='trade'"))
+        private = {"trade_id", "transaction_id", "buyer_account_id", "seller_account_id"}
+        assert private & payload.keys() == (private if version == 26 else set())
+    finally:
+        w.close()
+
+
+def test_missing_round_trip_fills_are_rejected_at_terminal_boundary(world):
+    w = world
+    e, s = w.economy, w.store
+    owner, buyer, _ = _actors(w)
+    sell = e.exchange.place_order(1, owner, 1, "sell", 2, 100)
+    e.exchange.place_order(1, buyer, 1, "buy", 1, 100)
+    assert e.exchange.match_firm(1, 1)
+    assert s.scalar("SELECT qty_remaining FROM orders WHERE id=?", (sell,)) == 1
+    e.exchange._cancel_order(sell)
+    e.exchange.place_order(2, buyer, 1, "sell", 1, 100)
+    e.exchange.place_order(2, owner, 1, "buy", 1, 100)
+    assert e.exchange.match_firm(2, 1)
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s, 1, 1)["holdings"] != firm_finance_receipt(s, 1, 2)["holdings"]
+    assert firm_finance_receipt(s, 1, 2)["terminal_reconciled"]
+    # A disposable contradictory artifact with both missing, offsetting fills
+    # still has a balanced cap table and the original order and cash records.
+    s.execute("DELETE FROM trades WHERE firm_id=1")
+    s.execute("DELETE FROM events WHERE kind='trade' AND json_extract(payload_json,'$.firm_id')=1")
+    with pytest.raises(ValueError, match="recorded order fills"):
+        firm_finance_receipt(s, 1, 2)
+
+
 def test_cash_credit_and_share_receipt_distinguish_operating_and_financing(world):
     w = world
     owner, other, account = _actors(w)
@@ -243,6 +285,106 @@ def test_cash_merger_reconciles_holder_payouts_and_cancels_resting_orders(world)
     assert not e.startups.close_merger(3, acquirer_owner, merger)["ok"]
     assert not e.startups.publish_disclosure(3, target_owner, target)["ok"]
     assert e.ledger.reconcile()[0]
+
+
+def test_merger_currency_must_match_agreement_and_actual_settlements(world):
+    w = world
+    e, s = w.economy, w.store
+    owner, _, _ = _actors(w)
+    acquirer = e.business_control.operator_at(2)
+    proposal = e.startups.propose_merger(1, acquirer, {"acquirer_firm_id":2, "target_firm_id":1,
+        "price_cents":10001, "currency_code":"CAD"})
+    assert proposal["ok"]
+    merger = proposal["merger_id"]
+    assert e.startups.approve_merger(1, owner, merger)["ok"]
+    s.update("mergers", merger, status="approved")
+    assert not e.startups.close_merger(2, acquirer, merger)["ok"]
+    assert s.scalar("SELECT status FROM mergers WHERE id=?", (merger,)) == "approved"
+    assert not s.scalar("SELECT COUNT(*) FROM transactions WHERE kind='merger_close'")
+    s.update("mergers", merger, currency_code="USD")
+    assert e.startups.close_merger(2, acquirer, merger)["ok"]
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s, 1, 2)["terminal_reconciled"]
+    s.update("mergers", merger, currency_code="CAD")
+    with pytest.raises(ValueError, match="currency differs from the agreement"):
+        firm_finance_receipt(s, 1, 2)
+
+
+def test_duplicate_merger_closing_receipts_reject_distinct_balanced_payments(world):
+    import json
+    from engine.ledger import Leg
+    w = world
+    e, s = w.economy, w.store
+    owner, _, _ = _actors(w)
+    acquirer = e.business_control.operator_at(2)
+    merger = e.startups.propose_merger(1, acquirer, {"acquirer_firm_id":2, "target_firm_id":1,
+        "price_cents":10001})["merger_id"]
+    assert e.startups.approve_merger(1, owner, merger)["ok"]
+    s.update("mergers", merger, status="approved")
+    assert e.startups.close_merger(2, acquirer, merger)["ok"]
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s, 1, 2)["terminal_reconciled"]
+    payload = json.loads(s.scalar("SELECT payload_json FROM events WHERE kind='merger_closed'"))
+    legs = [Leg(r["account_id"], r["delta_cents"]) for r in s.query(
+        "SELECT account_id,delta_cents FROM ledger_entries WHERE txn_id=?", (payload["transaction_id"],))]
+    payload["transaction_id"] = e.ledger.post(2, "merger_close", legs)
+    s.log_event(2, "merger_closed", payload)
+    assert e.ledger.reconcile()[0]
+    with pytest.raises(ValueError, match="exactly one dated closing receipt"):
+        firm_finance_receipt(s, 1, 2)
+
+
+def test_merger_replay_ignores_intervening_offline_report(tmp_path):
+    from copy import deepcopy
+    from reports.generate import generate_report
+    from research.firm_finance_experiment import _script
+    from research.production_network_experiment import _advance, _declare
+    from world.replay_verify import verify_replay
+
+    config = load_config("runs/firm-finance-rehearsal.yaml")
+
+    def prepare(w):
+        baseline = _declare(w)
+        e, s = w.economy, w.store
+        owner, acquirer = baseline["owners"][:2]
+        merger = e.startups.propose_merger(0, acquirer, {
+            "acquirer_firm_id":2, "target_firm_id":1, "price_cents":10001})["merger_id"]
+        assert e.startups.approve_merger(0, owner, merger)["ok"]
+        s.update("mergers", merger, status="approved")
+        return baseline, acquirer, merger
+
+    source_path, replay_path = tmp_path / "source.db", tmp_path / "replay.db"
+    source = _open(source_path, deepcopy(config))
+    try:
+        baseline, acquirer, merger = prepare(source)
+        _script(source, baseline, 4)
+
+        def decide(ctx):
+            action = ({"type":"close_merger", "merger_id":merger}
+                      if ctx["tick"] == 2 and ctx["agent"]["id"] == acquirer else {"type":"do_nothing"})
+            return {"reasoning":"Declared merger replay fixture", "actions":[action]}
+
+        for purpose in ("decision", "citizen", "founder"):
+            source.gateway.scripted.register(purpose, decide)
+        _advance(source)
+        generate_report(source.store, out_dir=str(tmp_path / "report"))
+        assert source.store.scalar("SELECT COUNT(*) FROM events WHERE kind='report_generated'") == 1
+        _advance(source)
+        assert source.store.scalar("SELECT status FROM mergers WHERE id=?", (merger,)) == "closed"
+        expected = firm_finance_receipt(source.store, 1, 2)
+    finally:
+        source.close()
+
+    replay = _open(replay_path, {**deepcopy(config), "replay_source_path":str(source_path)}, replay=True)
+    try:
+        assert prepare(replay) == (baseline, acquirer, merger)
+        _advance(replay)
+        _advance(replay)
+        assert not replay.store.scalar("SELECT COUNT(*) FROM events WHERE kind='report_generated'")
+        assert firm_finance_receipt(replay.store, 1, 2) == expected
+    finally:
+        replay.close()
+    assert verify_replay(source_path, replay_path)["exact"]
 
 
 def test_founder_only_publication_choice_and_funding_round(world):
@@ -465,14 +607,18 @@ def test_api_and_live_tick_redact_new_finance_provenance(world, hosted):
         events = {row["id"]:row["payload"] for row in response.json()}
         for row in rows:
             raw = json.loads(row["payload_json"])
-            keys = {"settlement_payouts", "ownership_frontiers", "transaction_id"} if row["kind"] == "merger_closed" else {"buyer_account_id", "seller_account_id"}
+            keys = {"settlement_payouts", "ownership_frontiers", "transaction_id", "closing_shares"} if row["kind"] == "merger_closed" else {"trade_id", "transaction_id", "buyer_account_id", "seller_account_id"}
             assert keys <= raw.keys() and not keys & events[row["id"]].keys()
             causal = client.get(f"/api/v2/causal/{row['id']}")
             if not hosted:
                 assert causal.status_code == 200
-                assert not keys & causal.json()["source_event"]["payload"].keys()
+                event = causal.json()["source_event"]
+                assert "payload_json" not in event and not keys & event["payload"].keys()
         tick = build_tick_payload(w, 1, {})
-        assert "settlement_payouts" not in json.dumps(tick["events"]) and "buyer_account_id" not in json.dumps(tick["events"])
+        live = {event["id"]: event["payload"] for event in tick["events"]}
+        for row in rows:
+            assert row["id"] in live
+            assert live[row["id"]] == events[row["id"]]
 
 
 def test_world_state_effective_version_and_currency_reads_share_hydrated_boundary(world):
