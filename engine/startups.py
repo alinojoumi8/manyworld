@@ -511,6 +511,9 @@ class StartupLifecycle:
         frontiers = ({table: int(self.store.scalar(f"SELECT COALESCE(MAX(id),0) FROM {table}"))
                       for table in ("share_movements", "funding_rounds", "trades")} if modern else {})
         with self.store.savepoint("firm_merger_close") if modern else nullcontext():
+            if modern:
+                legs.extend(self.ledger.deposit_settlement_legs(
+                    source, [(p["account_id"], p["amount_cents"]) for p in payouts]))
             txn_id = self.ledger.post(tick, "merger_close", legs, memo=f"merger {merger_id}")
             self.store.update("firms", target_id, status="acquired", bankrupt_tick=None)
             if modern:

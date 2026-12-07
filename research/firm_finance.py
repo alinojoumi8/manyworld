@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 
 from engine.firm_finance import CASH_FLOW_FIELDS, DEBT_KINDS, EQUITY_FUNDING_KINDS, firm_cash_flow, public_listings
 from engine.store import Store, load_json
-from engine.ledger import Ledger, SYS_GOV, SYS_LOSS
+from engine.ledger import Ledger, LedgerError, SYS_GOV, SYS_LOSS
 from engine.semantics import FIRM_FINANCE_SEMANTICS_VERSION, is_kernel_v2
 
 
@@ -18,7 +18,7 @@ def _assert_firm_leg(store, transaction_id, account_id, tick, kind, amount):
     row = store.query_one("SELECT tick,kind FROM transactions WHERE id=?", (transaction_id,))
     if row is None or (row["tick"], row["kind"]) != (tick, kind):
         raise ValueError(f"missing {kind} transaction {transaction_id}")
-    legs = store.query("SELECT l.account_id,l.delta_cents,l.tick,a.owner_type,a.owner_id,a.currency_code "
+    legs = store.query("SELECT l.txn_id,l.account_id,l.delta_cents,l.tick,a.owner_type,a.owner_id,a.currency_code "
                        "FROM ledger_entries l JOIN accounts a ON a.id=l.account_id WHERE l.txn_id=?", (transaction_id,))
     currency_totals = defaultdict(int)
     for leg in legs:
@@ -87,12 +87,22 @@ def _assert_recorded_transfer(store, legs, source_id, target_id, amount):
     totals = defaultdict(int)
     for leg in legs:
         totals[leg["account_id"]] += leg["delta_cents"]
+    expected = defaultdict(int, {source_id: -amount, target_id: amount})
+    for leg in _recorded_reserve_legs(store, legs[0]["txn_id"], source_id, [(target_id, amount)]):
+        expected[leg.account_id] += leg.delta_cents
+    if dict(totals) != {key: value for key, value in expected.items() if value}:
+        raise ValueError("recorded cash transfer does not reconcile to settlement contract")
+
+
+def _recorded_reserve_legs(store, txn_id, source, payouts):
     config = load_json(store.get_meta()["config_json"], {})
     ledger_config = config.get("ledger") or {}
     validator = Ledger(store, enforce_non_negative_balances=bool(
         ledger_config.get("enforce_non_negative_balances", is_kernel_v2(config))))
-    if not validator.transfer_matches_legs(dict(totals), source, target, amount):
-        raise ValueError("recorded cash transfer does not reconcile to settlement contract")
+    try:
+        return validator.deposit_settlement_legs(source, payouts, before_txn_id=txn_id)
+    except LedgerError as exc:
+        raise ValueError("recorded cash transfer does not reconcile to settlement contract") from exc
 
 
 def _movement_updates(store, r, firm):
@@ -206,6 +216,9 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             if (row["tick"] < merger["closed_tick"] and not before_close
                     or row["tick"] > merger["closed_tick"] and before_close):
                 raise ValueError("merger ownership frontier contradicts journal dates")
+            if not before_close and (table in {"funding_rounds", "events"}
+                    or table == "share_movements" and row["movement_type"] in {"founder_issuance", "ipo_primary_issuance"}):
+                raise ValueError("primary issuance after merger closing frontier")
             if row["tick"] == merger["closed_tick"]:
                 closing_day_journals[before_close][table].append(updates)
         for key, delta in updates:
@@ -322,11 +335,14 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         transaction_ids.add(tx)
         if not _owner_matches(store, buyer, "agent", r["buyer_id"]):
             raise ValueError("trade buyer settlement account ownership mismatch")
-        estate_sale = store.query_one("SELECT o.account_id,o.estate_id,s.transaction_id,s.buyer_account_id,c.deceased_agent_id "
+        estate_order = store.query_one("SELECT id FROM estate_security_orders WHERE order_id=?", (r["sell_order_id"],))
+        estate_sale = store.query_one("SELECT o.id authorization_id,o.account_id,o.estate_id,s.transaction_id,s.buyer_account_id,c.deceased_agent_id "
                                       "FROM estate_security_sales s JOIN estate_security_orders o ON o.id=s.authorization_id "
                                       "JOIN estate_cases c ON c.id=o.estate_id WHERE s.trade_id=?", (r["id"],))
-        if estate_sale:
-            if (estate_sale["account_id"], estate_sale["deceased_agent_id"], estate_sale["transaction_id"], estate_sale["buyer_account_id"]) != (seller, r["seller_id"], tx, buyer):
+        if estate_order or estate_sale:
+            if (estate_order is None or estate_sale is None
+                    or (estate_sale["authorization_id"], estate_sale["account_id"], estate_sale["deceased_agent_id"], estate_sale["transaction_id"], estate_sale["buyer_account_id"])
+                    != (estate_order["id"], seller, r["seller_id"], tx, buyer)):
                 raise ValueError("trade estate settlement authority mismatch")
         elif not _owner_matches(store, seller, "agent", r["seller_id"]):
             raise ValueError("trade seller settlement account ownership mismatch")
@@ -364,7 +380,10 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         closing_shares = payload["closing_shares"]
         recorded = Counter()
         for payout in payouts:
-            recorded[(payout["holder_type"], payout["holder_id"])] += payout["quantity"]
+            key = (payout["holder_type"], payout["holder_id"])
+            if key in recorded:
+                raise ValueError("duplicate merger payout holder")
+            recorded[key] = payout["quantity"]
             system = (payout["holder_type"], payout["holder_id"]) == ("system", 0)
             valid = (store.scalar("SELECT 1 FROM accounts WHERE id=? AND owner_type='system' AND label=? AND currency_code=?",
                                   (payout["account_id"], SYS_GOV, merger["currency_code"])) if system else
@@ -391,6 +410,9 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
                 or any(leg["currency_code"] != merger["currency_code"] for leg in legs)):
             raise ValueError("merger settlement currency differs from the agreement")
         expected_legs = Counter([(acquirer_account, -merger["price_cents"]), *[(p["account_id"], p["amount_cents"]) for p in payouts]])
+        reserve_legs = _recorded_reserve_legs(store, txn, acquirer_account,
+                                             [(p["account_id"], p["amount_cents"]) for p in payouts])
+        expected_legs.update((leg.account_id, leg.delta_cents) for leg in reserve_legs)
         actual_legs = Counter((r["account_id"], r["delta_cents"]) for r in store.query("SELECT account_id,delta_cents FROM ledger_entries WHERE txn_id=?", (txn,)))
         if expected_legs != actual_legs:
             raise ValueError("merger consideration legs do not reconcile")

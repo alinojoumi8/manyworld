@@ -27,10 +27,19 @@ def _housing_private_node(store, kind, object_id):
     return False
 
 
+def _firm_finance_private_node(store, kind, object_id):
+    if kind != "ledger_transaction":
+        return False
+    return bool(store.scalar(
+        "SELECT 1 FROM events WHERE kind='merger_closed' "
+        "AND json_extract(payload_json,'$.transaction_id')=? "
+        "AND json_type(payload_json,'$.ownership_frontiers') IS NOT NULL", (object_id,)))
+
+
 def _node_allowed(store, policy, principal, node: dict, as_of_tick: int) -> bool:
     kind = str(node["kind"])
     object_id = int(node["id"])
-    if _housing_private_node(store, kind, object_id):
+    if _housing_private_node(store, kind, object_id) or _firm_finance_private_node(store, kind, object_id):
         return False
     if kind == "message":
         return policy.can_read_field(
@@ -209,8 +218,8 @@ def build_causal_projection(
     authorities: tuple[str, ...] = (),
     truth_audit=None,
 ) -> dict:
-    if _housing_private_node(store, kind, object_id):
-        # A denied housing root must not disclose its adjacent actor or contract.
+    if _housing_private_node(store, kind, object_id) or _firm_finance_private_node(store, kind, object_id):
+        # A denied private root must not disclose adjacent evidence.
         return {"root": None, "nodes": [], "edges": [], "semantic_rows": [], "cycles": [], "truncated": False}
     raw = CausalLinkService(store).neighborhood(kind, object_id, depth=int(depth))
     policy = CommunicationPolicy(store, truth_audit=truth_audit)
@@ -292,6 +301,10 @@ def build_causal_projection(
             continue
         if authorities and str(row["authority"]) not in authorities:
             continue
+        provenance = load_json(row["provenance_json"], {}) or {}
+        if isinstance(provenance, dict) and "action_result" in provenance:
+            provenance = {**provenance, "action_result": redact_firm_finance_action_result(
+                store, provenance.get("action_type"), provenance["action_result"])}
         edge = {
             "id": int(row["id"]),
             "source": {"kind": str(row["source_kind"]), "id": str(row["source_id"])},
@@ -300,7 +313,7 @@ def build_causal_projection(
             "authority": str(row["authority"]),
             "confidence": float(row["confidence"]),
             "method": row["method"],
-            "provenance": load_json(row["provenance_json"], {}) or {},
+            "provenance": provenance,
             "evidence": load_json(row["evidence_json"], {}) or {},
         }
         edges.append(edge)

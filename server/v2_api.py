@@ -544,16 +544,30 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         definition = table_and_fields.get(kind)
         if definition is None:
             raise HTTPException(status_code=404, detail="entity not found")
-        if as_of_tick != store.tick:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"historical entity detail for '{kind}' at tick {as_of_tick} is "
-                    f"unavailable from mutable live tables (current tick is {store.tick})"
-                ),
-            )
-        row = store.query_one(
-            f"SELECT {definition[1]} FROM {definition[0]} WHERE id=?", (int(object_id),))
+        sql = f"SELECT {definition[1]} FROM {definition[0]} WHERE id=?"
+        with store.transaction_lock():
+            if tick == "live":
+                as_of_tick = store.committed_tick
+            if as_of_tick == store.committed_tick and store.conn.in_transaction:
+                # A separate WAL reader sees the actual committed tables,
+                # including when the final day marker has advanced but the
+                # outer batch has not released yet.
+                if store.path == ":memory:":
+                    raise HTTPException(status_code=409, detail="entity detail available after the day commits")
+                from contextlib import closing
+                from engine.store import open_read_only_connection
+                with closing(open_read_only_connection(store.path)) as reader:
+                    row = reader.execute(sql, (int(object_id),)).fetchone()
+            elif as_of_tick != store.tick:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"historical entity detail for '{kind}' at tick {as_of_tick} is "
+                        f"unavailable from mutable live tables (current tick is {store.tick})"
+                    ),
+                )
+            else:
+                row = store.query_one(sql, (int(object_id),))
         if row is None:
             raise HTTPException(status_code=404, detail="entity not found")
         return build_envelope(

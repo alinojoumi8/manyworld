@@ -26,7 +26,10 @@ behavior. There is no new schema or change to the hash-contract-v14 table set.
   signed operating inflow/outflow, primary-equity proceeds, debt proceeds,
   debt settlement and other net legs equals closing cash. Operating categories
   reuse the Semantics 25 definition. Transfers/other unknown categories remain
-  separate; financing is not earned revenue. Published aggregates contain no
+  separate; financing is not earned revenue. The legacy `revenue_cents` and
+  sale-event references cover recorded retail `goods_sale` totals, not total
+  accrual revenue or wholesale supplier sales. Fulfilled supplier sales are
+  included in settled operating cash inflow. Published aggregates contain no
   loan counterparties, private cap table, term-sheet contents, or entry IDs.
 - The public catalog and Jev observation expose only allowed published fields.
   Raw live cash, wallet/debt balances, inventories and hidden books do not enter
@@ -86,7 +89,12 @@ dated ownership movements after extinguishment are rejected.
 historical snapshots still include the earlier security. The existing cash
 merger closes the target listing, cancels resting orders and open IPO commitments, verifies the target
 cap table and records exact holder-level consideration/rounding and ownership
-journal frontiers with the balanced same-currency cash transaction. The
+journal frontiers with the balanced same-currency cash transaction. Cross-bank
+deposit payouts settle reserves and, if required by the ledger guard, clearing
+payables in that same transaction. The receipt reconstructs available reserves
+immediately before the recorded settlement; it does not accept an arbitrary
+clearing split. Primary issuance and ordinary trades after closing are invalid;
+later estate succession remains a distinct recorded movement. The
 proposal defaults to the acquirer's settlement currency and rejects
 mismatched firm currencies; closing rechecks both firms and every holder,
 using an existing same-currency wallet when a holder's primary account

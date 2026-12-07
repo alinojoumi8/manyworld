@@ -656,6 +656,52 @@ class Ledger:
                              Leg(to_reserve, amount_cents, "reserve settlement")]
         return self.post(tick, kind, legs, memo=memo)
 
+    def deposit_settlement_legs(
+        self, source_id: int, payouts: list[tuple[int, int]], *, before_txn_id: int | None = None,
+    ) -> list[Leg]:
+        """Canonical reserve legs for one atomic multi-recipient deposit payment.
+
+        Historical verification reconstructs available reserves before the
+        recorded transaction and never creates a clearing account.
+        """
+        source = self.store.query_one("SELECT bank_id,kind,currency_code FROM accounts WHERE id=?", (source_id,))
+        if source is None or not source["bank_id"] or source["kind"] not in ("checking", "savings"):
+            return []
+        source_bank = int(source["bank_id"])
+        from_reserve = self._bank_reserve(source_bank)
+        if from_reserve is None:
+            return []
+        available = None
+        legs = []
+        for target_id, amount in payouts:
+            if amount <= 0:
+                continue
+            target = self.store.query_one("SELECT bank_id,kind,currency_code FROM accounts WHERE id=?", (target_id,))
+            if (target is None or not target["bank_id"] or target["bank_id"] == source_bank
+                    or target["kind"] not in ("checking", "savings")):
+                continue
+            to_reserve = self._bank_reserve(int(target["bank_id"]))
+            if to_reserve is None:
+                continue
+            reserve_part = amount
+            if self.enforce_non_negative_balances:
+                if available is None:
+                    available = max(0, self.balance(from_reserve) if before_txn_id is None else int(self.store.scalar(
+                        "SELECT COALESCE(SUM(delta_cents),0) FROM ledger_entries WHERE account_id=? AND txn_id<?",
+                        (from_reserve, before_txn_id))))
+                reserve_part = min(available, amount)
+                available -= reserve_part
+            if reserve_part:
+                legs.append(Leg(from_reserve, -reserve_part, "reserve settlement"))
+            if reserve_part < amount:
+                clearing = (self._ensure_bank_clearing_payable(source_bank, source["currency_code"])
+                            if before_txn_id is None else self._bank_clearing_payable(source_bank, source["currency_code"]))
+                if clearing is None:
+                    raise LedgerError("recorded interbank settlement lacks clearing account")
+                legs.append(Leg(clearing, reserve_part - amount, "interbank clearing overdraft"))
+            legs.append(Leg(to_reserve, amount, "reserve settlement"))
+        return legs
+
     def _bank_clearing_payable(self, bank_id: int, currency_code: str) -> Optional[int]:
         currency = str(currency_code or "USD").upper()
         row = self.store.query_one(

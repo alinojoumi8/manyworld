@@ -1066,9 +1066,17 @@ def test_linked_merger_action_result_redacts_new_private_provenance(world, hoste
         assert row["result"] == safe
         response = c.get(f"/api/v2/causal/action_proposal/{proposal['id']}")
         assert response.status_code == 200
-        row = next(item for item in response.json()["data"]["semantic_rows"]
+        neighborhood = response.json()["data"]
+        row = next(item for item in neighborhood["semantic_rows"]
                    if item["kind"] == "action_proposal" and str(item["id"]) == str(proposal["id"]))
         assert row["result"] == safe
+        assert not any(n["kind"] == "ledger_transaction" for n in neighborhood["nodes"])
+        assert not any("transaction_id" in edge["evidence"] or "entry_ids" in edge["evidence"]
+                       for edge in neighborhood["edges"])
+        results = [edge["provenance"]["action_result"] for edge in neighborhood["edges"]
+                   if edge["provenance"].get("action_type") == "close_merger" and "action_result" in edge["provenance"]]
+        assert results and all("transaction_id" not in r for r in results)
+        assert c.get(f"/api/v2/causal/ledger_transaction/{raw['transaction_id']}").status_code == 404
     assert json.loads(s.scalar("SELECT result_json FROM action_proposals WHERE id=?", (proposal["id"],))) == raw
     # The recorded event, not a mutable configuration label, determines
     # whether this modern result carries private settlement identity.
@@ -1140,6 +1148,10 @@ def test_publication_facts_only_enter_observer_events_after_commit(world, hosted
         public = next(v for v in client.get("/api/events?limit=500").json() if v["id"]==event_id)
         assert public["payload"]["facts"] == result["facts"] and "ledger_entry_frontier" not in public["payload"]
         assert client.get(f"/api/v2/causal/{event_id}").json()["source_event"]["payload"] == public["payload"]
+        neighborhood = client.get(f"/api/v2/causal/action_proposal/{proposal}").json()["data"]
+        results = [edge["provenance"]["action_result"] for edge in neighborhood["edges"]
+                   if edge["provenance"].get("action_type") == "publish_disclosure" and "action_result" in edge["provenance"]]
+        assert results and all("facts" not in receipt for receipt in results)
         assert _listing(w,2)["disclosure"]["facts"] == result["facts"]
 
 
@@ -1655,3 +1667,186 @@ def test_disclosure_waits_for_outer_day_batch_commit(world, hosted, rollback):
         assert [v["id"] for v in page] == ([] if rollback else [event_id])
         assert (client.get(f"/api/v2/causal/{event_id}").status_code == 200) is not rollback
         assert (client.get(f"/api/v2/causal/event/{event_id}").status_code == 200) is not rollback
+
+
+@pytest.mark.parametrize("drain_reserves", [False, True])
+def test_merger_settles_cross_bank_holder_in_same_transaction(guarded_world, drain_reserves):
+    import json
+    from tests.conftest import make_bank, make_agent
+    e, s = guarded_world.economy, guarded_world.store
+    owner = e.business_control.operator_at(1)
+    acquirer = e.business_control.operator_at(2)
+    source = e.firms.get(2)["account_id"]
+    source_bank = s.scalar("SELECT bank_id FROM accounts WHERE id=?", (source,))
+    source_reserve = e.bank.get(source_bank)["reserve_account_id"]
+    bank = make_bank(e,name="Foreign shareholder bank")
+    buyer, wallet = make_agent(e,bank,name="Foreign shareholder",cash=100000,
+        region_id=s.scalar("SELECT region_id FROM agents WHERE id=?", (owner,)))
+    e.households.register_person(0,buyer,"genesis")
+    e.exchange.place_order(1,owner,1,"sell",2,200)
+    e.exchange.place_order(1,buyer,1,"buy",2,200)
+    assert e.exchange.match_firm(1,1)
+    if drain_reserves:
+        balance = e.ledger.balance(source_reserve)
+        e.ledger.transfer(1,source_reserve,e.ledger.system_account(SYS_EXTERNAL),balance-5,kind="declared_reserve_stress")
+    available = e.ledger.balance(source_reserve)
+    target_reserve = e.bank.get(bank)["reserve_account_id"]
+    before = e.ledger.balance(target_reserve)
+    merger = e.startups.propose_merger(1,acquirer,{
+        "acquirer_firm_id":2,"target_firm_id":1,"price_cents":10000})["merger_id"]
+    assert e.startups.approve_merger(1,owner,merger)["ok"]
+    s.update("mergers",merger,status="approved")
+    result = e.startups.close_merger(2,acquirer,merger)
+    assert result["ok"]
+    event = json.loads(s.scalar("SELECT payload_json FROM events WHERE kind='merger_closed'"))
+    payout = next(p["amount_cents"] for p in event["settlement_payouts"] if p["account_id"] == wallet)
+    assert payout > 5
+    assert e.ledger.balance(target_reserve)-before == payout
+    reserve_debit = min(available,payout)
+    assert available-e.ledger.balance(source_reserve) == reserve_debit
+    if drain_reserves:
+        assert s.scalar("SELECT SUM(l.delta_cents) FROM ledger_entries l JOIN accounts a ON a.id=l.account_id WHERE l.txn_id=? AND a.kind='clearing_payable'",(result["transaction_id"],)) == -(payout-reserve_debit)
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s,1,2)["status"] == "acquired"
+    assert e.ledger.reconcile()[0]
+
+
+def test_valid_reserve_balance_cannot_be_replaced_by_clearing_debt(guarded_world):
+    from tests.conftest import make_bank, make_agent
+    e,s = guarded_world.economy,guarded_world.store
+    owner,_,_ = _actors(guarded_world)
+    bank = make_bank(e,name="Reserve evidence buyer")
+    buyer,_ = make_agent(e,bank,name="Reserve evidence",cash=100000,region_id=1)
+    e.households.register_person(0,buyer,"genesis")
+    e.exchange.place_order(1,owner,1,"sell",2,200)
+    e.exchange.place_order(1,buyer,1,"buy",2,200)
+    assert e.exchange.match_firm(1,1)
+    s.set_meta(tick=1)
+    assert firm_finance_receipt(s,1,1)["terminal_reconciled"]
+    reserve = e.bank.get(bank)["reserve_account_id"]
+    clearing = e.ledger._ensure_bank_clearing_payable(bank,"USD")
+    txn = s.scalar("SELECT id FROM transactions WHERE kind='equity_trade'")
+    leg = s.query_one("SELECT id,delta_cents FROM ledger_entries WHERE txn_id=? AND account_id=?", (txn,reserve))
+    assert leg["delta_cents"] == -400
+    s.update("ledger_entries",leg["id"],account_id=clearing)
+    with pytest.raises(ValueError,match="settlement contract"):
+        firm_finance_receipt(s,1,1)
+
+
+@pytest.mark.parametrize("kind", ["vc", "startup", "ipo"])
+def test_merger_receipt_rejects_primary_issuance_after_close(world, kind):
+    e,s = world.economy,world.store
+    owner = e.business_control.operator_at(2)
+    acquirer = e.business_control.operator_at(1)
+    investor = s.scalar("SELECT id FROM agents WHERE role='vc_partner'")
+    merger = e.startups.propose_merger(1,acquirer,{"acquirer_firm_id":1,"target_firm_id":2,"price_cents":10000})["merger_id"]
+    assert e.startups.approve_merger(1,owner,merger)["ok"]
+    s.update("mergers",merger,status="approved")
+    assert e.startups.close_merger(2,acquirer,merger)["ok"]
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s,2,2)["status"] == "acquired"
+    # Contradictory disposable artifact with actual post-close financing.
+    s.update("firms",2,status="private")
+    if kind == "vc":
+        pitch = e.vc.pitch(2,owner,2,10000,"Declared invalid reactivation")
+        assert e.vc.fund(2,pitch,investor,10000,2000)["ok"]
+    elif kind == "startup":
+        sheet = e.startups.propose_term_sheet(2,investor,{"firm_id":2,"instrument_type":"common_equity",
+            "amount_cents":10000,"equity_bps":2000,"pre_money_cents":40000})["term_sheet_id"]
+        assert e.startups.accept_term_sheet(2,owner,sheet)["ok"]
+        lawyer = s.scalar("SELECT id FROM agents WHERE role='lawyer'")
+        assert e.startups.run_due_diligence(2,lawyer,sheet)["ok"]
+        assert e.startups.close_funding_round(2,investor,sheet)["ok"]
+    else:
+        offer = e.firms.open_ipo(30,owner,2,100,100)["offering_id"]
+        assert e.firms.place_ipo_bid(31,investor,offer,100,120)["ok"]
+        assert e.firms.close_ipo(32,owner,offer)["ok"]
+        s.set_meta(tick=32)
+    s.update("firms",2,status="acquired")
+    with pytest.raises(ValueError,match="primary issuance after merger"):
+        firm_finance_receipt(s,2,s.tick)
+
+
+def test_merger_rejects_split_duplicate_holder_rows(world):
+    import json
+    e,s = world.economy,world.store
+    owner = e.business_control.operator_at(1)
+    acquirer = e.business_control.operator_at(2)
+    merger = e.startups.propose_merger(1,acquirer,{"acquirer_firm_id":2,"target_firm_id":1,"price_cents":10000})["merger_id"]
+    assert e.startups.approve_merger(1,owner,merger)["ok"]
+    s.update("mergers",merger,status="approved")
+    assert e.startups.close_merger(2,acquirer,merger)["ok"]
+    s.set_meta(tick=2)
+    firm_finance_receipt(s,1,2)
+    row = s.query_one("SELECT id,payload_json FROM events WHERE kind='merger_closed'")
+    payload = json.loads(row["payload_json"])
+    original = payload["settlement_payouts"][0]
+    assert original["quantity"] > 1
+    total = original["amount_cents"]
+    per_share = total // original["quantity"]
+    split = dict(original,quantity=1,amount_cents=per_share)
+    original["quantity"] -= 1
+    original["amount_cents"] -= per_share
+    payload["settlement_payouts"].insert(0,split)
+    s.update("events",row["id"],payload_json=json.dumps(payload))
+    leg = dict(s.query_one("SELECT * FROM ledger_entries WHERE txn_id=? AND account_id=? AND delta_cents=?",
+        (payload["transaction_id"],original["account_id"],total)))
+    leg_id = leg.pop("id")
+    s.update("ledger_entries",leg_id,delta_cents=original["amount_cents"])
+    s.insert("ledger_entries",**{**leg,"delta_cents":per_share})
+    with pytest.raises(ValueError,match="duplicate merger payout holder"):
+        firm_finance_receipt(s,1,2)
+
+
+def test_estate_authorized_fill_requires_sale_evidence(estate_case, monkeypatch):
+    import json
+    from tests.test_semantics20_estate_securities import indebted_security_estate
+    e,_,person,_,heir,_,_,firm,buyer,_ = indebted_security_estate(estate_case)
+    s=e.store
+    # Actual supported versioned exchange provenance on the legacy
+    # succession fixture; its recorded issuance and estate authorization
+    # journals are unchanged by the new finance semantics.
+    e.exchange.engine_semantics_version = 26
+    config = json.loads(s.get_meta()["config_json"])
+    config["engine_semantics_version"] = 26
+    s.set_meta(config_json=json.dumps(config))
+    s.update("firms",firm,listed_tick=0)
+    e.lifecycle.settle_death(1,person)
+    estate = s.scalar("SELECT id FROM estate_cases WHERE deceased_agent_id=?", (person,))
+    actions = ActionExecutor(e)
+    assert actions.execute_action(2,heir,{"type":"place_order","estate_id":estate,"firm_id":firm,"side":"sell","qty":10,"limit_price":20})["ok"]
+    assert actions.execute_action(2,buyer,{"type":"place_order","firm_id":firm,"side":"buy","qty":10,"limit_price":20})["ok"]
+    assert e.exchange.match_firm(2,firm)
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s,firm,2)["terminal_reconciled"]
+    assert s.scalar("SELECT id FROM estate_security_sales")
+    # Permanent estate journals cannot be deleted through the supported
+    # writer. Simulate a missing receipt at read time, keeping the authentic
+    # authorization, trade, cash and remaining ownership rows.
+    query_one = s.query_one
+    def missing_sale(sql, *args):
+        if "FROM estate_security_sales s JOIN estate_security_orders" in sql:
+            return None
+        return query_one(sql, *args)
+    monkeypatch.setattr(s,"query_one",missing_sale)
+    with pytest.raises(ValueError,match="estate settlement authority"):
+        firm_finance_receipt(s,firm,2)
+
+
+def test_live_entity_detail_uses_committed_snapshot_during_day_batch(world):
+    from fastapi.testclient import TestClient
+    from server.app import create_app
+    s=world.store
+    prior=s.scalar("SELECT inventory FROM firms WHERE id=1")
+    with TestClient(create_app(world)) as client:
+        batch=s.begin_write_batch("live_entity_day")
+        try:
+            s.update("firms",1,inventory=prior+1)
+            for marker in (0,1):
+                s.set_meta(tick=marker)
+                response=client.get("/api/v2/entities/firm/1")
+                assert response.status_code == 200
+                assert response.json()["data"]["inventory"] == prior
+        finally:
+            s.end_write_batch(batch)
+        assert client.get("/api/v2/entities/firm/1").json()["data"]["inventory"] == prior+1
