@@ -692,6 +692,33 @@ def test_founder_only_publication_choice_and_funding_round(world):
     assert receipt["cash_flow"]["operating_inflow_cents"] == before["cash_flow"]["operating_inflow_cents"]
     assert receipt["public_listing"] is None
     assert e.ledger.reconcile()[0]
+    s.update("funding_rounds", close["funding_round_id"], currency_code="EUR")
+    with pytest.raises(ValueError, match="primary funding currency"):
+        firm_finance_receipt(s, 2, 2)
+
+
+def test_term_sheet_currency_is_checked_before_proposal_and_settlement(world):
+    w = world
+    e, s = w.economy, w.store
+    issuer = e.business_control.operator_at(2)
+    investor = s.scalar("SELECT id FROM agents WHERE role='vc_partner'")
+    lawyer = s.scalar("SELECT id FROM agents WHERE role='lawyer'")
+    terms = {"firm_id":2, "instrument_type":"common_equity", "amount_cents":10000,
+             "equity_bps":2000, "pre_money_cents":40000}
+    assert not e.startups.propose_term_sheet(1, investor, {**terms, "currency_code":"EUR"})["ok"]
+    sheet = e.startups.propose_term_sheet(1, investor, terms)["term_sheet_id"]
+    assert e.startups.accept_term_sheet(1, issuer, sheet)["ok"]
+    assert e.startups.run_due_diligence(1, lawyer, sheet)["ok"]
+    s.update("term_sheets", sheet, currency_code="EUR")
+    before = dict(e.firms.get(2))
+    balance = e.ledger.balance(before["account_id"])
+    assert not e.startups.close_funding_round(2, investor, sheet)["ok"]
+    assert dict(e.firms.get(2)) == before and e.ledger.balance(before["account_id"]) == balance
+    assert not s.scalar("SELECT COUNT(*) FROM funding_rounds WHERE term_sheet_id=?", (sheet,))
+    s.update("term_sheets", sheet, currency_code="USD")
+    assert e.startups.close_funding_round(2, investor, sheet)["ok"]
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s, 2, 2)["terminal_reconciled"]
 
 
 @pytest.mark.parametrize("retirement", ["acquired","bankrupt"])
@@ -733,15 +760,18 @@ def test_new_accounting_provenance_is_not_an_observer_payload(world):
     e.exchange.place_order(1, other, 1, "buy", 2, 200)
     assert e.exchange.match_firm(1, 1)
     s.set_meta(tick=1)
+    page = build_events(s, as_of_tick=1, after_id=0, limit=500, kinds=("firm_disclosure_published", "trade"))
+    items = {item["id"]: item for item in page["items"]}
     for kind, fields in (("firm_disclosure_published", {"ledger_entry_frontier"}),
                          ("trade", {"trade_id", "transaction_id", "buyer_account_id", "seller_account_id"})):
         from engine.store import load_json
-        raw = load_json(s.scalar("SELECT payload_json FROM events WHERE kind=? ORDER BY id DESC LIMIT 1", (kind,)), {})
+        row = s.query_one("SELECT id,payload_json FROM events WHERE kind=? ORDER BY id DESC LIMIT 1", (kind,))
+        raw = load_json(row["payload_json"], {})
         assert fields <= raw.keys() and is_private_firm_finance_event(kind, raw)
         projected = observer_event_payload(kind, raw)
         assert not fields & projected.keys()
-    page = build_events(s, as_of_tick=1, after_id=0, limit=500, kinds=("firm_disclosure_published", "trade"))
-    assert "ledger_entry_frontier" not in str(page) and "buyer_account_id" not in str(page)
+        assert items[row["id"]]["payload"] == projected
+        assert projected["firm_id"] == raw["firm_id"] and not fields & items[row["id"]]["payload"].keys()
 
 
 def test_active_tick_does_not_compare_uncommitted_cap_table(world):
@@ -819,6 +849,31 @@ def test_loan_chargeoff_cannot_credit_government_instead_of_loss_sink(world):
     assert e.ledger.reconcile()[0]
     with pytest.raises(ValueError, match="bank charge-off does not reconcile"):
         firm_finance_receipt(s, 1, 4)
+
+
+def test_equal_chargeoffs_at_same_bank_need_distinct_default_transaction_claims(world):
+    import json
+    w = world
+    e, s = w.economy, w.store
+    _, other, _ = _actors(w)
+    for firm_id in (1,2):
+        account = e.firms.get(firm_id)["account_id"]
+        e.ledger.transfer(1, e.ledger.agent_checking_id(other), account, 30000, kind="goods_purchase")
+        bank_id = s.scalar("SELECT bank_id FROM accounts WHERE id=?", (account,))
+        assert e.bank.disburse_loan(2, bank_id, "firm", firm_id, LoanTerms(10000, 0, 30), collateral={"cash":1000})
+        e.ledger.transfer(3, account, e.ledger.system_account(SYS_EXTERNAL), e.ledger.balance(account)-500, kind="production_input")
+    for firm_id in (1,2):
+        e.firms.bankrupt_firm(4, firm_id)
+    s.set_meta(tick=4)
+    assert all(firm_finance_receipt(s, fid, 4)["terminal_reconciled"] for fid in (1,2))
+    first,second = s.query("SELECT id,payload_json FROM events WHERE kind='loan_default' ORDER BY id")
+    a,b = [json.loads(row["payload_json"]) for row in (first,second)]
+    assert a["bank_id"] == b["bank_id"] and a["ledger_charged_off_cents"] == b["ledger_charged_off_cents"] > 0
+    b["chargeoff_transaction_id"] = a["chargeoff_transaction_id"]
+    s.update("events", second["id"], payload_json=json.dumps(b))
+    for firm_id in (1,2):
+        with pytest.raises(ValueError, match="not uniquely claimed across borrowers"):
+            firm_finance_receipt(s, firm_id, 4)
 
 
 def test_legacy_vc_receipt_and_founder_paid_issuance(world):
@@ -923,15 +978,63 @@ def test_api_and_live_tick_redact_new_finance_provenance(world, hosted):
             keys = {"settlement_payouts", "ownership_frontiers", "transaction_id", "closing_shares"} if row["kind"] == "merger_closed" else {"trade_id", "transaction_id", "buyer_account_id", "seller_account_id"}
             assert keys <= raw.keys() and not keys & events[row["id"]].keys()
             causal = client.get(f"/api/v2/causal/{row['id']}")
-            if not hosted:
-                assert causal.status_code == 200
-                event = causal.json()["source_event"]
-                assert "payload_json" not in event and not keys & event["payload"].keys()
+            assert causal.status_code == 200
+            event = causal.json()["source_event"]
+            assert "payload_json" not in event and not keys & event["payload"].keys()
         tick = build_tick_payload(w, 1, {})
         live = {event["id"]: event["payload"] for event in tick["events"]}
         for row in rows:
             assert row["id"] in live
             assert live[row["id"]] == events[row["id"]]
+
+
+@pytest.mark.parametrize("hosted", [False,True])
+def test_linked_merger_action_result_redacts_new_private_provenance(world, hosted):
+    import json
+    from fastapi.testclient import TestClient
+    from server.app import create_app
+    w = world
+    e,s = w.economy,w.store
+    acquirer = e.business_control.operator_at(2)
+    source_event = None
+    for target, tick in ((1,1),(3,2)):
+        owner = e.business_control.operator_at(target)
+        merger = e.startups.propose_merger(tick, acquirer, {"acquirer_firm_id":2,"target_firm_id":target,"price_cents":1000})["merger_id"]
+        assert e.startups.approve_merger(tick, owner, merger)["ok"]
+        s.update("mergers", merger, status="approved")
+        action = {"type":"close_merger", "merger_id":merger}
+        if source_event is not None:
+            action["evidence_event_ids"] = [source_event]
+        result = ActionExecutor(e).execute_action(tick, acquirer, action)
+        assert result["ok"]
+        if source_event is None:
+            source_event = s.scalar("SELECT id FROM events WHERE kind='merger_closed'")
+    s.set_meta(tick=2)
+    proposal = s.query_one("SELECT id,result_json FROM action_proposals WHERE action_type='close_merger' ORDER BY id DESC LIMIT 1")
+    raw = json.loads(proposal["result_json"])
+    assert raw["transaction_id"] == result["transaction_id"]
+    with TestClient(create_app(w, hosted_safe=hosted)) as c:
+        response = c.get(f"/api/v2/causal/{source_event}")
+        assert response.status_code == 200
+        linked = next(row for row in response.json()["actions"] if row["id"] == proposal["id"])
+        safe = json.loads(linked["result_json"])
+        assert safe["ok"] and safe["merger_id"] == merger and "transaction_id" not in safe
+        response = c.get(f"/api/agents/{acquirer}/outputs?kind=action&limit=20")
+        assert response.status_code == 200
+        row = next(item for item in response.json()["items"] if item["id"] == proposal["id"])
+        assert row["result"] == safe
+        response = c.get(f"/api/v2/causal/action_proposal/{proposal['id']}")
+        assert response.status_code == 200
+        row = next(item for item in response.json()["data"]["semantic_rows"]
+                   if item["kind"] == "action_proposal" and str(item["id"]) == str(proposal["id"]))
+        assert row["result"] == safe
+    assert json.loads(s.scalar("SELECT result_json FROM action_proposals WHERE id=?", (proposal["id"],))) == raw
+    # Legacy stored action results retain their existing transaction identity.
+    from server.projections.decisions import redact_firm_finance_action_result
+    config = json.loads(s.get_meta()["config_json"])
+    config["engine_semantics_version"] = 25
+    s.set_meta(config_json=json.dumps(config))
+    assert redact_firm_finance_action_result(s, "close_merger", raw) == raw
 
 
 def test_world_state_effective_version_and_currency_reads_share_hydrated_boundary(world):

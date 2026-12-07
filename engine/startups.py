@@ -52,6 +52,14 @@ class StartupLifecycle:
             return {"ok": False, "reason": "investor must propose its own term sheet"}
         if (actor["role"] or "") not in {"vc_partner", "investor"}:
             return {"ok": False, "reason": "only an investor may propose a term sheet"}
+        currency = str(proposal.get("currency_code", "USD")).upper()
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+            source = self.ledger.agent_checking_id(investor)
+            units = [self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (aid,))
+                     for aid in (source, firm["account_id"])]
+            currency = str(proposal.get("currency_code", units[1])).upper()
+            if any(unit != currency for unit in units):
+                return {"ok": False, "reason": "funding currency must match investor and issuer settlement accounts"}
         instrument = str(proposal.get("instrument_type", "preferred_equity"))
         amount = int(proposal.get("amount_cents", 0))
         equity_bps = proposal.get("equity_bps")
@@ -64,7 +72,7 @@ class StartupLifecycle:
         sheet_id = self.store.insert(
             "term_sheets", tick=tick, firm_id=firm_id, proposer_agent_id=actor_id,
             investor_agent_id=investor, instrument_type=instrument, amount_cents=amount,
-            currency_code=str(proposal.get("currency_code", "USD")).upper(),
+            currency_code=currency,
             pre_money_cents=proposal.get("pre_money_cents"),
             valuation_cap_cents=proposal.get("valuation_cap_cents"),
             discount_bps=proposal.get("discount_bps"), equity_bps=equity_bps,
@@ -179,6 +187,10 @@ class StartupLifecycle:
         amount = int(sheet["amount_cents"])
         if investor_acct is None or self.ledger.balance(investor_acct) < amount:
             return {"ok": False, "reason": "investor has insufficient funds"}
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION and any(
+                self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (aid,)) != sheet["currency_code"]
+                for aid in (investor_acct, firm["account_id"])):
+            return {"ok": False, "reason": "funding currency must match investor and issuer settlement accounts"}
         outstanding = int(firm["shares_outstanding"])
         equity_bps = int(sheet["equity_bps"] or 0)
         if sheet["instrument_type"] == "convertible":

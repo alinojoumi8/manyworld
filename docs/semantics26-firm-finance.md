@@ -32,6 +32,8 @@ behavior. There is no new schema or change to the hash-contract-v14 table set.
   Raw live cash, wallet/debt balances, inventories and hidden books do not enter
   the listed-equity catalog. Public goods offers are still public offers;
   the operator/controller's existing private context does not become public.
+  Observer event pages, live tick, causal views and agent action results
+  omit new private accounting links, including modern merger settlement IDs.
 
 ## Corporate actions and private research receipt
 
@@ -61,7 +63,8 @@ IDs establish the actual intraday ordering.
 A missing or contradictory receipt is an
 error rather than a made-up historical balance. Historical debt reconciliation
 requires the explicit Semantics 25 bank funding contract inherited by the
-rehearsal profile, including bank charge-offs to the currency's loss sink.
+rehearsal profile, including uniquely claimed bank charge-offs to the
+currency's loss sink.
 The private receipt is not a public API or model input. Read a recorded database
 without writing it using `python -m research.firm_finance --database PATH --firm-id 1 --tick 5`.
 Keep its holder-level records in private evidence storage.
@@ -72,7 +75,8 @@ ordering of arbitrary ledger entries against that event; this is a
 reconciliation check, not proof against a coherently falsified frontier.
 
 IPO allocation reconciles issued quantity times clearing price to the issuer's
-ledger proceeds. A retired issuer cannot close an accepted funding round.
+ledger proceeds. Startup funding terms and recorded settlement must agree
+on currency; a retired issuer cannot close an accepted funding round.
 Bankruptcy extinguishes shares and cancels open orders and unclosed IPO commitments;
 dated ownership movements after extinguishment are rejected.
 historical snapshots still include the earlier security. The existing cash

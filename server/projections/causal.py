@@ -4,7 +4,7 @@ from __future__ import annotations
 from causal import CausalLinkService
 from communications.policy import CommunicationPolicy, MessageField, Principal
 from engine.store import load_json
-from .decisions import observer_event_payload
+from .decisions import observer_event_payload, redact_firm_finance_action_result
 from .education import (PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES, HOUSING_PRIVATE_ACTION_TYPES,
                         is_private_housing_event, private_action_receipt)
 
@@ -73,6 +73,7 @@ def _semantic_row(
             "FROM action_proposals WHERE id=?", (object_id,))
         if row:
             result = load_json(row["result_json"], None)
+            result = redact_firm_finance_action_result(store, row["action_type"], result)
             if row["action_type"] in PRIVATE_ACTION_TYPES:
                 _, result = private_action_receipt(row["action_type"], result)
             base.update({

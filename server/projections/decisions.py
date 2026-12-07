@@ -1,5 +1,7 @@
 """Read-only decision telemetry; never expose observations or private menus."""
 import json
+from engine.semantics import FIRM_FINANCE_SEMANTICS_VERSION
+from engine.store import load_json
 
 from .education import PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES, HOUSING_PRIVATE_ACTION_TYPES, housing_private_action_type, is_private_housing_event, private_action_receipt
 
@@ -62,6 +64,17 @@ def redact_firm_finance_provenance(kind, payload):
     if is_private_firm_finance_event(kind, payload):
         return {k: v for k, v in payload.items() if k not in _FIRM_FINANCE_PROVENANCE[kind]}
     return payload
+
+
+def redact_firm_finance_action_result(store, action_type, result):
+    """Do not reintroduce private merger identifiers via observer actions."""
+    if action_type != "close_merger" or not isinstance(result, dict):
+        return result
+    config = load_json(store.get_meta()["config_json"], {})
+    if int(config.get("engine_semantics_version", 1)) >= FIRM_FINANCE_SEMANTICS_VERSION:
+        return {key: value for key, value in result.items()
+                if key not in _FIRM_FINANCE_PROVENANCE["merger_closed"]}
+    return result
 
 
 def observer_event_payload(kind, payload):

@@ -1310,7 +1310,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         from .projections.education import (PRIVATE_EVENT_TYPES, PRIVATE_ACTION_TYPES,
                                             is_private_education_event, is_private_housing_event, HOUSING_PRIVATE_ACTION_TYPES, private_action_receipt)
         from .projections.decisions import (observer_event_payload, is_private_bank_funding_event,
-                                             is_private_firm_finance_event)
+                                             is_private_firm_finance_event, redact_firm_finance_action_result)
         private_housing_source = is_private_housing_event(source["kind"], source_payload)
         private_bank_source = is_private_bank_funding_event(source["kind"], source_payload)
         if (source["kind"] == "typed_decision"
@@ -1328,6 +1328,11 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
             if outcome["kind"] in PRIVATE_EVENT_TYPES or is_private_housing_event(outcome["kind"], outcome_payload):
                 outcome.update(subject_id=None,subject_type=None)
         for proposal in proposals:
+            if proposal["action_type"] == "close_merger":
+                raw_result = load_json(proposal["result_json"], None)
+                result = redact_firm_finance_action_result(store, proposal["action_type"], raw_result)
+                if result is not raw_result:
+                    proposal["result_json"] = json.dumps(result)
             if proposal["action_type"] in PRIVATE_ACTION_TYPES:
                 _, result = private_action_receipt(proposal["action_type"], load_json(proposal["result_json"], None))
                 proposal.update(result_json=json.dumps(result), rationale_summary=None)

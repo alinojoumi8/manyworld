@@ -213,10 +213,12 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
 
     primary_transactions = set()
 
-    def claim_primary(tx, at, kind, amount, investor):
+    def claim_primary(tx, at, kind, amount, investor, currency=None):
         if tx in primary_transactions or amount <= 0:
             raise ValueError("duplicate or invalid primary funding transaction")
         legs = _assert_firm_leg(store, tx, account, at, kind, amount)
+        if currency is not None and any(leg["currency_code"] != currency for leg in legs):
+            raise ValueError("primary funding currency differs from recorded settlement")
         payers = {r["account_id"] for r in legs if r["owner_type"] == "agent" and r["owner_id"] == investor and r["delta_cents"] == -amount}
         if len(payers) != 1:
             raise ValueError("primary funding investor cash mismatch")
@@ -250,7 +252,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     if founder_issuance != 1:
         raise ValueError("exactly one recorded founder issuance is required")
     for r in store.query("SELECT * FROM funding_rounds WHERE firm_id=? AND tick<=? ORDER BY id", (firm_id, tick)):
-        claim_primary(r["transaction_id"], r["tick"], "startup_funding", r["amount_cents"], r["investor_agent_id"])
+        claim_primary(r["transaction_id"], r["tick"], "startup_funding", r["amount_cents"], r["investor_agent_id"], r["currency_code"])
         if r["shares_issued"] <= 0:
             raise ValueError("funding round must issue positive shares")
         accumulate("funding_rounds", r, [(("agent", r["investor_agent_id"]), r["shares_issued"])])
@@ -516,6 +518,11 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
                 tx = p["chargeoff_transaction_id"]
                 if tx in loss_transactions:
                     raise ValueError("duplicate credit charge-off transaction")
+                claims = store.query(
+                    "SELECT tick,json_extract(payload_json,'$.loan_id') loan_id FROM events WHERE kind='loan_default' "
+                    "AND tick<=? AND json_extract(payload_json,'$.chargeoff_transaction_id')=?", (tick, tx))
+                if [(claim["tick"], claim["loan_id"]) for claim in claims] != [(r["tick"], loan_id)]:
+                    raise ValueError("credit charge-off transaction is not uniquely claimed across borrowers")
                 legs = _assert_firm_leg(store, tx, loan["equity_account_id"], r["tick"], "loan_loss_chargeoff", -absorbed)
                 loss_currency = loan["bank_currency_code"]
                 if len(legs) != 2 or not any(

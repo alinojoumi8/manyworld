@@ -826,6 +826,8 @@ def create_app(world: World, *, served_ticks: int | None = None,
             for row in rows[:limit]:
                 payload = load_json(row["payload_json"], {})
                 result = load_json(row["result_json"], None)
+                from server.projections.decisions import redact_firm_finance_action_result
+                result = redact_firm_finance_action_result(store, row["action_type"], result)
                 rationale = None if hosted_safe else row["rationale_summary"]
                 from server.projections.education import PRIVATE_ACTION_TYPES, private_action_receipt
                 if row["action_type"] in PRIVATE_ACTION_TYPES:
