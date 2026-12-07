@@ -220,6 +220,27 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     def accumulate(table, row, updates):
         if firm["bankrupt_tick"] is not None and row["tick"] > firm["bankrupt_tick"]:
             raise ValueError("ownership movement after bankruptcy extinguishment")
+        if row["tick"] == bankrupt_tick and bankruptcy_events:
+            bankruptcy_id = bankruptcy_events[0]["id"]
+            if table == "events" and row["id"] >= bankruptcy_id:
+                raise ValueError("VC issuance after bankruptcy extinguishment")
+            # Same-journal event IDs also order the other primary issuance
+            # receipts; do not infer a cross-journal order for estate moves.
+            primary_event = None
+            if table == "funding_rounds":
+                primary_event = ("funding_round_closed", "$.funding_round_id", row["id"])
+            elif table == "share_movements" and row["movement_type"] == "founder_issuance":
+                primary_event = ("company_founded", "$.firm_id", firm_id)
+            elif table == "share_movements" and row["movement_type"] == "ipo_primary_issuance":
+                offering = store.scalar("SELECT offering_id FROM ipo_bids WHERE id=?", (row["reference_id"],))
+                primary_event = ("ipo", "$.offering_id", offering)
+            if primary_event:
+                kind, key, identity = primary_event
+                dated = store.query(
+                    "SELECT id FROM events WHERE tick=? AND kind=? AND json_extract(payload_json,'$.firm_id')=? "
+                    "AND json_extract(payload_json,?)=?", (row["tick"], kind, firm_id, key, identity))
+                if len(dated) != 1 or dated[0]["id"] >= bankruptcy_id:
+                    raise ValueError("primary issuance after bankruptcy extinguishment or missing dated event")
         daily_journals[row["tick"]][table].append(updates)
         before_close = False
         if merger:
@@ -320,6 +341,8 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     for r in store.query("SELECT * FROM trades WHERE firm_id=? AND tick<=? ORDER BY id", (firm_id, tick)):
         if merger and r["id"] > frontiers["trades"]:
             raise ValueError("trade after merger closing frontier")
+        if firm["listed_tick"] is None or r["tick"] < firm["listed_tick"]:
+            raise ValueError("trade before issuer listing")
         if r["qty"] <= 0 or r["price_cents"] <= 0:
             raise ValueError("invalid share-trade execution quantity or price")
         for side, order_id, actor_id in (("buy", r["buy_order_id"], r["buyer_id"]), ("sell", r["sell_order_id"], r["seller_id"])):

@@ -2188,8 +2188,9 @@ class ContextBuilder:
                 "f.founded_tick AS founded_tick, fa.currency_code AS firm_currency "
                 "FROM pitches p JOIN firms f ON f.id=p.firm_id "
                 "JOIN accounts fa ON fa.id=f.account_id "
-                "WHERE p.status='pending' AND fa.currency_code=? ORDER BY p.id",
-                (fund_currency,)):
+                "WHERE p.status='pending' AND fa.currency_code=? "
+                + ("AND f.status='private' " if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION else "")
+                + "ORDER BY p.id", (fund_currency,)):
             firm_id = int(p["firm_id"])
             revenue_30 = int(self.store.scalar(
                 "SELECT COALESCE(SUM(json_extract(payload_json,'$.total_cents')),0) FROM events "

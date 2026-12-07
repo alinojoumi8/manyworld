@@ -1172,6 +1172,8 @@ def test_publication_facts_only_enter_observer_events_after_commit(world, hosted
         s.set_meta(tick=1,active_tick=None)
         public = next(v for v in client.get("/api/events?limit=500").json() if v["id"]==event_id)
         assert public["payload"]["facts"] == result["facts"] and "ledger_entry_frontier" not in public["payload"]
+        live = next(v for v in build_tick_payload(w,1,{})["events"] if v["id"]==event_id)
+        assert live["payload"] == public["payload"]
         assert client.get(f"/api/v2/causal/{event_id}").json()["source_event"]["payload"] == public["payload"]
         neighborhood = client.get(f"/api/v2/causal/action_proposal/{proposal}").json()["data"]
         results = [edge["provenance"]["action_result"] for edge in neighborhood["edges"]
@@ -2144,3 +2146,94 @@ def test_vc_causal_settlement_refs_follow_originating_version(tmp_path,version,h
             assert client.get(f"/api/v2/causal/ledger_transaction/{txn}").status_code==(404 if version==26 else 200)
     finally:
         w.close()
+
+
+def test_stale_retired_pitch_cannot_block_viable_vc_pitch(world):
+    import json
+    e,s=world.economy,world.store
+    investor=s.scalar("SELECT id FROM agents WHERE role='vc_partner'")
+    builder=world.runtime.ctx
+    builder.config.setdefault("entrepreneurship",{}).update(enabled=True,activation_tick=0)
+    pitches=[]
+    for fid in (2,3):
+        owner=e.business_control.operator_at(fid)
+        product=json.loads(e.firms.get(fid)["product_json"])
+        product["business_idea"]={"title":"declared native startup"}
+        s.update("firms",fid,product_json=json.dumps(product))
+        pitch=e.vc.pitch(1,owner,fid,10000,"Declared native startup")
+        assert pitch
+        pitches.append(pitch)
+    e.firms.bankrupt_firm(2,2)
+    assert s.scalar("SELECT status FROM pitches WHERE id=?", (pitches[0],))=="pending"
+    context=builder._vc_partner_context(s.query_one("SELECT * FROM agents WHERE id=?", (investor,)),3)
+    assert [p["pitch_id"] for p in context["pending_pitches"]]==[pitches[1]]
+    action=context["startup_work"]["eligible_actions"][0]
+    assert action["type"]=="propose_term_sheet" and action["firm_id"]==3
+    assert e.startups.propose_term_sheet(3,investor,action)["ok"]
+
+
+def test_same_day_vc_issuance_must_precede_bankruptcy_event(world):
+    import json
+    e,s=world.economy,world.store
+    owner=e.business_control.operator_at(2)
+    investor=s.scalar("SELECT id FROM agents WHERE role='vc_partner'")
+    pitch=e.vc.pitch(1,owner,2,10000,"Declared financing")
+    assert e.vc.fund(2,pitch,investor,10000,2000)["ok"]
+    e.firms.bankrupt_firm(2,2)
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s,2,2)["shares_outstanding"]==0
+    event=s.query_one("SELECT id,payload_json FROM events WHERE kind='vc_funded'")
+    s.log_event(2,"vc_funded",json.loads(event["payload_json"]),phase="EXECUTION")
+    s.execute("DELETE FROM events WHERE id=?", (event["id"],))
+    with pytest.raises(ValueError,match="VC issuance after bankruptcy"):
+        firm_finance_receipt(s,2,2)
+
+
+@pytest.mark.parametrize("listed_tick",[None,2])
+def test_secondary_trade_requires_listing_on_or_before_trade_day(world,listed_tick):
+    e,s=world.economy,world.store
+    owner,buyer,_=_actors(world)
+    e.exchange.place_order(1,owner,1,"sell",1,100)
+    e.exchange.place_order(1,buyer,1,"buy",1,100)
+    assert e.exchange.match_firm(1,1)
+    s.set_meta(tick=2)
+    s.update("firms",1,listed_tick=1)
+    assert firm_finance_receipt(s,1,1)["status"]=="listed"
+    s.update("firms",1,listed_tick=listed_tick)
+    with pytest.raises(ValueError,match="trade before issuer listing"):
+        firm_finance_receipt(s,1,1)
+
+
+@pytest.mark.parametrize("kind",["founder","startup","ipo"])
+def test_other_same_day_primary_issuance_must_precede_bankruptcy(world,kind):
+    import json
+    e,s=world.economy,world.store
+    owner=e.business_control.operator_at(2)
+    investor=s.scalar("SELECT id FROM agents WHERE role='vc_partner'")
+    firm, day = 2, 2
+    if kind=="founder":
+        firm=e.firms.found_firm(day,owner,"Declared same-day venture","services")
+        event_kind="company_founded"
+    elif kind=="startup":
+        sheet=e.startups.propose_term_sheet(1,investor,{"firm_id":firm,"instrument_type":"common_equity",
+            "amount_cents":10000,"equity_bps":2000,"pre_money_cents":40000})["term_sheet_id"]
+        assert e.startups.accept_term_sheet(1,owner,sheet)["ok"]
+        lawyer=s.scalar("SELECT id FROM agents WHERE role='lawyer'")
+        assert e.startups.run_due_diligence(1,lawyer,sheet)["ok"]
+        assert e.startups.close_funding_round(day,investor,sheet)["ok"]
+        event_kind="funding_round_closed"
+    else:
+        offer=e.firms.open_ipo(30,owner,firm,100,100)["offering_id"]
+        assert e.firms.place_ipo_bid(31,investor,offer,100,120)["ok"]
+        day=32
+        assert e.firms.close_ipo(day,owner,offer)["ok"]
+        event_kind="ipo"
+    e.firms.bankrupt_firm(day,firm)
+    s.set_meta(tick=day)
+    assert firm_finance_receipt(s,firm,day)["shares_outstanding"]==0
+    event=s.query_one("SELECT id,payload_json FROM events WHERE kind=? AND tick=? AND json_extract(payload_json,'$.firm_id')=?",
+        (event_kind,day,firm))
+    s.log_event(day,event_kind,json.loads(event["payload_json"]))
+    s.execute("DELETE FROM events WHERE id=?", (event["id"],))
+    with pytest.raises(ValueError,match="primary issuance after bankruptcy"):
+        firm_finance_receipt(s,firm,day)
