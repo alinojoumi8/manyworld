@@ -314,15 +314,16 @@ class StartupLifecycle:
                                         ledger_frontier=frontier))
             facts["cash_cents"] = facts["closing_cash_cents"]
             provenance["ledger_entry_frontier"] = frontier
+        stored_type = str(disclosure_type)[:60]
         disclosure_id = self.store.insert(
             "firm_disclosures", tick=tick, firm_id=firm_id,
-            disclosure_type=str(disclosure_type)[:60], period_start_tick=start, period_end_tick=tick,
+            disclosure_type=stored_type, period_start_tick=start, period_end_tick=tick,
             facts_json=json.dumps(facts, sort_keys=True),
             source_event_ids_json=json.dumps([int(row["id"]) for row in sales]),
             published_by_agent_id=actor_id)
         self.store.log_event(tick, "firm_disclosure_published", {
             "disclosure_id": disclosure_id, "firm_id": firm_id,
-            "disclosure_type": disclosure_type, "facts": facts,
+            "disclosure_type": stored_type if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION else disclosure_type, "facts": facts,
             "source_event_ids": [int(row["id"]) for row in sales], **provenance}, phase="EXECUTION",
             subject_type="firm", subject_id=firm_id, importance=2.5)
         return {"ok": True, "disclosure_id": disclosure_id, "facts": facts}

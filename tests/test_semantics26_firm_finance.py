@@ -883,8 +883,11 @@ def test_historical_zero_recovery_default_requires_dated_closure_evidence(world)
     bank_id = s.scalar("SELECT bank_id FROM accounts WHERE id=?", (account,))
     assert e.bank.disburse_loan(2, bank_id, "firm", 1, LoanTerms(10000,0,30), collateral={"cash":1000})
     e.ledger.transfer(3, account, e.ledger.system_account(SYS_EXTERNAL), e.ledger.balance(account), kind="production_input")
+    s.set_meta(tick=3,active_tick=4)
     e.firms.bankrupt_firm(4, 1)
-    s.set_meta(tick=5)
+    with pytest.raises(ValueError,match="closed loan lacks matching dated closure evidence"):
+        firm_finance_receipt(s,1,3)
+    s.set_meta(tick=5,active_tick=None)
     row = s.query_one("SELECT id,payload_json FROM events WHERE kind='loan_default'")
     assert json.loads(row["payload_json"])["recovered_cents"] == 0
     assert firm_finance_receipt(s, 1, 3)["active_principal_cents"] == 10000
@@ -895,7 +898,13 @@ def test_historical_zero_recovery_default_requires_dated_closure_evidence(world)
         firm_finance_receipt(s,1,3)
     s.update("events",row["id"],payload_json=row["payload_json"])
     assert firm_finance_receipt(s,1,3)["active_principal_cents"] == 10000
+    s.set_meta(active_tick=6)
+    assert firm_finance_receipt(s,1,3)["active_principal_cents"] == 10000
+    assert firm_finance_receipt(s,1,4)["active_principal_cents"] == 0
     s.execute("DELETE FROM events WHERE id=?", (row["id"],))
+    with pytest.raises(ValueError, match="closed loan lacks matching dated closure evidence"):
+        firm_finance_receipt(s, 1, 4)
+    s.set_meta(active_tick=None)
     with pytest.raises(ValueError, match="closed loan lacks matching dated closure evidence"):
         firm_finance_receipt(s, 1, 4)
 
@@ -1126,6 +1135,8 @@ def test_upgraded_fork_preserves_legacy_merger_action_result(tmp_path):
         assert json.loads(s.get_meta()["config_json"])["engine_semantics_version"] == 26
         raw = json.loads(s.scalar("SELECT result_json FROM action_proposals WHERE action_type='close_merger'"))
         assert raw == result and redact_firm_finance_action_result(s, "close_merger", raw) == raw
+        with pytest.raises(ValueError,match="valid ownership frontiers"):
+            firm_finance_receipt(s,1,1)
     finally:
         s.close()
     assert hashlib.sha256(source.read_bytes()).hexdigest() == before
@@ -1956,3 +1967,72 @@ def test_merger_target_cannot_have_extra_closing_event_for_unclosed_agreement(wo
     assert e.ledger.reconcile()[0]
     with pytest.raises(ValueError,match="exactly one dated closing receipt"):
         firm_finance_receipt(s,target,2)
+
+
+@pytest.mark.parametrize("version",[25,26])
+def test_disclosure_type_matches_versioned_stored_contract(tmp_path,version):
+    import json
+    config=load_config("runs/firm-finance-rehearsal.yaml")
+    config["engine_semantics_version"]=version
+    w=_open(tmp_path/"world.db",config)
+    try:
+        e,s=w.economy,w.store
+        owner,_,_=_actors(w)
+        s.set_meta(active_tick=1)
+        action={"type":"publish_disclosure","firm_id":1,"disclosure_type":"x"*61}
+        if version==26:
+            assert not ActionExecutor(e).execute_action(0,owner,action,phase="EXECUTION")["ok"]
+            assert not ActionExecutor(e).execute_action(2,owner,action,phase="EXECUTION")["ok"]
+        assert ActionExecutor(e).execute_action(1,owner,action,phase="EXECUTION")["ok"]
+        row=s.query_one("SELECT id,payload_json FROM events WHERE kind='firm_disclosure_published'")
+        payload=json.loads(row["payload_json"])
+        assert s.scalar("SELECT disclosure_type FROM firm_disclosures")=="x"*60
+        assert payload["disclosure_type"]=="x"*(60 if version==26 else 61)
+        if version==26:
+            s.set_meta(tick=1,active_tick=None)
+            assert firm_finance_receipt(s,1,1)["terminal_reconciled"]
+            payload["disclosure_type"]="contradictory"
+            s.update("events",row["id"],payload_json=json.dumps(payload))
+            with pytest.raises(ValueError,match="matching publication"):
+                firm_finance_receipt(s,1,1)
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("hosted",[False,True])
+def test_participant_publication_completion_reports_status_not_facts(world,hosted):
+    import json
+    from fastapi.testclient import TestClient
+    from agents.participant import ParticipantService
+    from server.app import create_app
+    e,s=world.economy,world.store
+    owner,_,_=_actors(world)
+    config={**world.config,"participant_mode":{"enabled":True}}
+    config.pop("acceptance",None)
+    service=ParticipantService(s,world.runtime.ctx,config)
+    service.acquire(owner,0,running=False)
+    descriptor=next(v for v in service.action_catalog(owner) if v["type"]=="publish_disclosure")
+    service.queue_action(0,descriptor["action"],running=False)
+    row=s.query_one("SELECT id,action_json FROM participant_actions WHERE status='queued'")
+    with TestClient(create_app(world,hosted_safe=hosted)) as client:
+        batch=s.begin_write_batch("participant_publication")
+        try:
+            s.set_meta(active_tick=1)
+            action=json.loads(row["action_json"])
+            result=ActionExecutor(e).execute_action(1,owner,action)
+            assert result["ok"] and result["facts"]
+            service.complete(row["id"],[result],1)
+            assert json.loads(s.scalar("SELECT result_json FROM participant_actions WHERE id=?",(row["id"],)))==[result]
+            event=s.scalar("SELECT id FROM events WHERE kind='participant_action_executed'")
+            publication=s.scalar("SELECT id FROM events WHERE kind='firm_disclosure_published'")
+            s.set_meta(tick=1,active_tick=None)
+            def visible():
+                return {v["id"]:v for v in client.get("/api/events?limit=500").json()}
+            receipts=visible()
+            assert publication not in receipts
+            assert receipts[event]["payload"]["results"]==[{"ok":True,"disclosure_id":result["disclosure_id"]}]
+            assert "facts" not in client.get(f"/api/v2/causal/{event}").json()["source_event"]["payload"]["results"][0]
+        finally:
+            s.end_write_batch(batch)
+        assert visible()[publication]["payload"]["facts"]==result["facts"]
+        assert "facts" not in visible()[event]["payload"]["results"][0]

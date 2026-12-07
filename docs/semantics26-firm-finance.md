@@ -72,6 +72,12 @@ error rather than a made-up historical balance. Historical debt reconciliation
 requires the explicit Semantics 25 bank funding contract inherited by the
 rehearsal profile, including uniquely claimed bank charge-offs to the
 currency's loss sink and dated closure evidence for historical noncash defaults.
+A currently closed loan without a committed closure receipt fails closed,
+including during an active day; retry after commit if its closure is pending.
+An upgraded fork retains its original historical payloads. The private receipt
+requires complete versioned finance evidence for the issuer and will reject
+inherited records that lack it (for example, pre-26 merger ownership frontiers);
+it does not fabricate missing history. Replay of those legacy records is unchanged.
 The private receipt is not a public API or model input. Read a recorded database
 without writing it using `python -m research.firm_finance --database PATH --firm-id 1 --tick 5`.
 Keep its holder-level records in private evidence storage.

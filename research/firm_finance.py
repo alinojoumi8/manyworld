@@ -460,7 +460,8 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         event, payload = publication
         facts = load_json(row["facts_json"], {})
         frontier = payload.get("ledger_entry_frontier")
-        if type(frontier) is not int or frontier < 0 or payload.get("facts") != facts:
+        if (type(frontier) is not int or frontier < 0 or payload.get("facts") != facts
+                or payload.get("disclosure_type") != row["disclosure_type"]):
             raise ValueError("disclosure lacks matching publication and ledger frontier")
         frontier_tick = store.scalar("SELECT tick FROM ledger_entries WHERE id=? AND account_id=?", (frontier, account)) if frontier else 0
         if row["period_end_tick"] != row["tick"] or frontier_tick is None or frontier_tick > row["tick"]:
@@ -522,11 +523,11 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     loss_transactions = set()
     closed_loans = {}
     historical_credit = None
-    # Mutable loan status is reliable only when the actual day is committed.
-    # Validate later closure of already-open loans without including it in the
-    # requested historical outstanding principal or cash totals.
-    verify_current_closure = meta["active_tick"] is None and meta["tick"] == store.committed_tick
-    validation_tick = store.committed_tick if verify_current_closure else tick
+    # Validate committed closure receipts even while a later day is active.
+    # A closed mutable loan without committed closure evidence cannot establish
+    # a dated principal (it may have closed in the active day); fail closed
+    # until that evidence is committed rather than silently certify it.
+    validation_tick = store.committed_tick
     settlement_events = store.query(
         "SELECT id,tick,kind,payload_json FROM events WHERE kind IN ('bank_loan_payment','loan_default') AND tick<=?"
         + loan_filter + "ORDER BY tick,id", (validation_tick, firm_id, tick)) if loans else []
@@ -599,10 +600,9 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     actual_credit = {r["txn_id"] for r in store.query("SELECT DISTINCT l.txn_id,t.kind FROM ledger_entries l JOIN transactions t ON t.id=l.txn_id WHERE l.account_id=? AND l.tick<=?", (account, tick)) if r["kind"] in DEBT_KINDS}
     if actual_credit != historical_loan_transactions:
         raise ValueError("credit cash has no matching loan receipt")
-    if verify_current_closure:
-        for loan_id, loan in loans.items():
-            if loan["status"] in {"paid", "default"} and closed_loans.get(loan_id) != loan["status"]:
-                raise ValueError("closed loan lacks matching dated closure evidence")
+    for loan_id, loan in loans.items():
+        if loan["status"] in {"paid", "default"} and closed_loans.get(loan_id) != loan["status"]:
+            raise ValueError("closed loan lacks matching dated closure evidence")
     if historical_credit is not None:
         principal, closed_loans = historical_credit
     if terminal:
