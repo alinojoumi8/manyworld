@@ -46,6 +46,10 @@ issuer cash and active principal. It rejects duplicate cash references,
 unrecognized share movements and settlement accounts belonging to other
 holders. The receipt verifies canonical same-currency transfers including
 required interbank reserve and clearing legs, not just the two wallet legs.
+It rejects negative ownership at completed-day boundaries and impossible
+ordered prefixes within each source journal. It does not invent a common
+intraday order from unrelated journal IDs: other journals' same-day positive
+receipts are allowed when checking each ordered prefix.
 A missing or contradictory receipt is an
 error rather than a made-up historical balance. Historical debt reconciliation
 requires the explicit Semantics 25 bank funding contract inherited by the
@@ -87,7 +91,8 @@ settlement transaction; only the declared observing investor and issuer
 controller place orders. Observers submit the same two-share order rule **only**
 when the completed-day disclosure is visible. Check actual market fill timing and linked accepted order participants/limits,
 committed issuer cash, financing and share records, exact source/replay
-comparison, PRNG state and zero paid provider cost. The experiment is a local
+comparison, PRNG state, identical disclosed facts and order anchor across arms,
+and exclusively scripted source calls with zero paid provider cost. The experiment is a local
 wiring/known-answer rehearsal, not statistical evidence that disclosure has a
 particular magnitude or direction of market impact.
 

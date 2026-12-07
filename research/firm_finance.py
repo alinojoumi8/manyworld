@@ -122,6 +122,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     account = firm["account_id"]
     positions = defaultdict(int)
     daily_deltas = defaultdict(Counter)
+    daily_journals = defaultdict(lambda: defaultdict(list))
     closing_positions = defaultdict(int)
     merger = store.query_one("SELECT id,closed_tick,price_cents,acquirer_firm_id FROM mergers WHERE target_firm_id=? AND closed_tick<=? ORDER BY closed_tick,id LIMIT 1", (firm_id, tick))
     merger_payload = None
@@ -140,6 +141,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
                 raise ValueError("invalid merger ownership frontier")
 
     def accumulate(table, row, updates):
+        daily_journals[row["tick"]][table].append(updates)
         for key, delta in updates:
             positions[key] += delta
             daily_deltas[row["tick"]][key] += delta
@@ -245,9 +247,31 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         raise ValueError("IPO book does not reconcile to issued shares and proceeds")
     daily_positions = Counter()
     for day in sorted(daily_deltas):
+        opening = daily_positions.copy()
         daily_positions.update(daily_deltas[day])
         if any(qty < 0 for qty in daily_positions.values()):
             raise ValueError(f"share journal reconstructed negative ownership at tick {day}")
+        # Each journal is ordered by its own row IDs. Across journals the IDs
+        # are incomparable: allow all other journals' same-day receipts before
+        # this stream, then reject even that most favorable impossible prefix.
+        journals = daily_journals[day]
+        inflows = Counter()
+        for rows in journals.values():
+            for updates in rows:
+                for key, delta in updates:
+                    if delta > 0:
+                        inflows[key] += delta
+        for rows in journals.values():
+            available = opening + inflows
+            for updates in rows:
+                for key, delta in updates:
+                    if delta > 0:
+                        available[key] -= delta
+            for updates in rows:
+                for key, delta in updates:
+                    available[key] += delta
+                if any(available[key] < 0 for key, _ in updates):
+                    raise ValueError(f"ordered share journal reconstructed negative ownership at tick {day}")
     if merger:
         payload = merger_payload
         payouts = payload.get("settlement_payouts")

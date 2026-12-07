@@ -103,7 +103,7 @@ def run(output: Path) -> dict:
             if any(snapshot["public_listing"]["disclosure"] for snapshot in snapshots[:publication_tick]):
                 raise RuntimeError("future disclosure leaked")
             paid = store.scalar("SELECT COALESCE(SUM(cost_usd),0.0) FROM llm_calls", default=0)
-            if paid:
+            if paid or store.scalar("SELECT COUNT(*) FROM llm_calls WHERE provider<>'scripted'"):
                 raise RuntimeError("provider-free contract breached")
             report = {"baseline":baseline, "publication_tick":publication_tick, "trades":list(map(dict,actual)),
                       "snapshots":snapshots, "supplier_purchase":sale, "canonical_hashes":canonical_hashes(store), "provider_cost_usd":paid}
@@ -133,6 +133,10 @@ def run(output: Path) -> dict:
         arms[name] = report
     if arms["early"]["baseline"] != arms["late"]["baseline"]:
         raise RuntimeError("paired declaration differs")
+    published = [arm["snapshots"][arm["publication_tick"]]["public_listing"] for arm in arms.values()]
+    if (valuation_anchor(published[0]) != valuation_anchor(published[1])
+            or published[0]["disclosure"]["facts"] != published[1]["disclosure"]["facts"]):
+        raise RuntimeError("paired publication changed the disclosed signal")
     result = {"claim":"publication timing changes when a declared observer may place an order",
               "seed":config["seed"], "days":DAYS, "arms":arms,
               "background_policy":"non-observer economic seats decline all actions; identical editorial and conversation policies",

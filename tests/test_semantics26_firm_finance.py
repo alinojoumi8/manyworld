@@ -246,8 +246,16 @@ def test_cash_merger_reconciles_holder_payouts_and_cancels_resting_orders(world)
 
 
 def test_founder_only_publication_choice_and_funding_round(world):
+    from copy import deepcopy
+    from agents.decision_candidates import compile_candidates
+    from agents.domain_options import options_for
+    from agents.memory import Memory
     from agents.participant import ParticipantService
     from agents.policies import founder_decision
+    from agents.prompts import ContextBuilder
+    from llm.decision_config import decision_policy
+    from tests.test_jev_candidates import observation
+    from tests.test_jev_domains import domain_config
 
     w = world
     e, s = w.economy, w.store
@@ -259,8 +267,28 @@ def test_founder_only_publication_choice_and_funding_round(world):
     assert not other_context.get("firm_disclosure_action")
     assert any(a["type"] == "publish_disclosure" for a in founder_decision(context)["actions"])
     participant = ParticipantService(s, builder, w.config)
-    assert any(a["type"] == "publish_disclosure" and a["enabled"] for a in participant.action_catalog(listed_owner))
+    descriptor = next(a for a in participant.action_catalog(listed_owner) if a["type"] == "publish_disclosure")
+    assert descriptor["enabled"]
+    assert participant.normalize_action(listed_owner, descriptor["action"]) == context["firm_disclosure_action"]
     assert not any(a["type"] == "publish_disclosure" for a in participant.action_catalog(outsider))
+    typed_config = deepcopy(w.config)
+    typed_config["llm"]["decision_policy"] = domain_config("mergers_ip")["llm"]["decision_policy"]
+    typed_config["llm"]["decision_policy"]["strategic_review_interval_ticks"] = 0
+    typed_builder = ContextBuilder(e, Memory(s, typed_config), typed_config)
+    menu_context = typed_builder.build(s.query_one("SELECT * FROM agents WHERE id=?", (listed_owner,)), 1, read_only=True)
+    policy = decision_policy(typed_config)
+    options, _ = options_for(menu_context, policy)
+    assert any(a == context["firm_disclosure_action"] for c in options for a in c["actions"])
+    # A production decision correctly retains its existing route. Isolate the
+    # prepared disclosure to verify it can also compile in a delegated menu.
+    isolated = observation()
+    isolated["firm_disclosure_action"] = context["firm_disclosure_action"]
+    isolated["prepared_decision_options"] = [
+        option for option in menu_context["prepared_decision_options"]
+        if option["action"] == context["firm_disclosure_action"]
+    ]
+    menu = compile_candidates(isolated, isolated["tick"], policy)
+    assert any(a == context["firm_disclosure_action"] for c in menu.candidates for a in c["actions"])
 
     issuer = e.business_control.operator_at(2)
     investor = s.scalar("SELECT id FROM agents WHERE role='vc_partner'")
@@ -620,6 +648,60 @@ def test_negative_prior_day_ownership_cannot_be_hidden_by_later_transfer(world):
     s.set_meta(tick=2)
     with pytest.raises(ValueError,match="negative ownership at tick 1"):
         firm_finance_receipt(s,1,2)
+
+
+def test_ordered_same_day_inheritance_accepts_valid_chain(world):
+    w = world
+    e, s = w.economy, w.store
+    owner, beneficiary, _ = _actors(w)
+    intermediary = s.scalar(
+        "SELECT id FROM agents WHERE kind='citizen' AND id NOT IN (?,?) "
+        "AND id NOT IN (SELECT holder_id FROM shares WHERE firm_id=1 AND holder_type='agent') ORDER BY id LIMIT 1",
+        (owner, beneficiary),
+    )
+    assert intermediary is not None
+    e.business_control.distribute_shares(1, owner, [(intermediary, 1)], firm_id=1)
+    e.business_control.distribute_shares(1, intermediary, [(beneficiary, 1)], firm_id=1)
+    s.set_meta(tick=1)
+    assert firm_finance_receipt(s, 1, 1)["terminal_reconciled"]
+
+
+def test_ordered_same_day_inheritance_rejects_missing_opening_position(world):
+    w = world
+    e, s = w.economy, w.store
+    owner, beneficiary, _ = _actors(w)
+    intermediary = s.scalar(
+        "SELECT id FROM agents WHERE kind='citizen' AND id NOT IN (?,?) "
+        "AND id NOT IN (SELECT holder_id FROM shares WHERE firm_id=1 AND holder_type='agent') ORDER BY id LIMIT 1",
+        (owner, beneficiary),
+    )
+    qty = s.scalar("SELECT qty FROM shares WHERE firm_id=1 AND holder_type='agent' AND holder_id=?", (owner,))
+    # Contradictory disposable fixture: recorded outbound movement precedes
+    # inheritance from the founder; only the mutable holdings supply the first.
+    e.exchange._adjust_shares(1, "agent", intermediary, qty)
+    e.business_control.distribute_shares(1, intermediary, [(beneficiary, 1)], firm_id=1)
+    e.business_control.distribute_shares(1, owner, [(intermediary, 1)], firm_id=1)
+    e.exchange._adjust_shares(1, "agent", intermediary, -qty)
+    s.set_meta(tick=1)
+    with pytest.raises(ValueError, match="ordered share journal reconstructed negative ownership"):
+        firm_finance_receipt(s, 1, 1)
+
+
+def test_same_day_trade_and_inheritance_do_not_assume_cross_journal_id_order(world):
+    w = world
+    e, s = w.economy, w.store
+    owner, beneficiary, _ = _actors(w)
+    intermediary = s.scalar(
+        "SELECT id FROM agents WHERE kind='citizen' AND id NOT IN (?,?) "
+        "AND id NOT IN (SELECT holder_id FROM shares WHERE firm_id=1 AND holder_type='agent') ORDER BY id LIMIT 1",
+        (owner, beneficiary),
+    )
+    e.exchange.place_order(1, owner, 1, "sell", 1, 100)
+    e.exchange.place_order(1, intermediary, 1, "buy", 1, 100)
+    assert e.exchange.match_firm(1, 1)
+    e.business_control.distribute_shares(1, intermediary, [(beneficiary, 1)], firm_id=1)
+    s.set_meta(tick=1)
+    assert firm_finance_receipt(s, 1, 1)["terminal_reconciled"]
 
 
 @pytest.fixture
