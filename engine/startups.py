@@ -173,6 +173,8 @@ class StartupLifecycle:
         if not diligence or diligence["status"] not in {"pass", "qualified"}:
             return {"ok": False, "reason": "completed due diligence required"}
         firm = self.store.query_one("SELECT * FROM firms WHERE id=?", (sheet["firm_id"],))
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION and (not firm or firm["status"] not in {"private", "listed"}):
+            return {"ok": False, "reason": "firm is no longer operating"}
         investor_acct = self.ledger.agent_checking_id(actor_id)
         amount = int(sheet["amount_cents"])
         if investor_acct is None or self.ledger.balance(investor_acct) < amount:

@@ -193,6 +193,8 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         raise ValueError("target closing event lacks a matching merger")
 
     def accumulate(table, row, updates):
+        if firm["bankrupt_tick"] is not None and row["tick"] > firm["bankrupt_tick"]:
+            raise ValueError("ownership movement after bankruptcy extinguishment")
         daily_journals[row["tick"]][table].append(updates)
         before_close = False
         if merger:
@@ -274,6 +276,15 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             raise ValueError("missing or duplicate share-trade receipt")
         trade_receipts[trade_id] = (event["tick"], payload)
     transaction_ids = set()
+    claims = defaultdict(list)
+    if trade_receipts:
+        for row in store.query(
+                "SELECT tick,json_extract(payload_json,'$.transaction_id') tx,"
+                "json_extract(payload_json,'$.firm_id') firm_id,json_extract(payload_json,'$.trade_id') trade_id "
+                "FROM events WHERE kind='trade' AND tick<=? AND json_extract(payload_json,'$.transaction_id') IN "
+                "(SELECT json_extract(payload_json,'$.transaction_id') FROM events WHERE kind='trade' AND tick<=? "
+                "AND json_extract(payload_json,'$.firm_id')=?)", (tick, tick, firm_id)):
+            claims[row["tx"]].append((row["tick"], row["firm_id"], row["trade_id"]))
     orders = {r["id"]: r for r in store.query("SELECT * FROM orders WHERE firm_id=? AND tick<=?", (firm_id, tick))}
     order_fills = Counter()
     for r in store.query("SELECT * FROM trades WHERE firm_id=? AND tick<=? ORDER BY id", (firm_id, tick)):
@@ -299,6 +310,8 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         buyer, seller = payload.get("buyer_account_id"), payload.get("seller_account_id")
         if tx in transaction_ids or account in (buyer, seller):
             raise ValueError("duplicate settlement or issuer cash in secondary trade")
+        if claims[tx] != [(r["tick"], firm_id, r["id"])]:
+            raise ValueError("trade settlement transaction is not uniquely claimed across issuers")
         transaction_ids.add(tx)
         if not _owner_matches(store, buyer, "agent", r["buyer_id"]):
             raise ValueError("trade buyer settlement account ownership mismatch")

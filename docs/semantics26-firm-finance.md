@@ -46,7 +46,8 @@ issuer cash and active principal. It rejects duplicate cash references,
 unrecognized share movements and settlement accounts belonging to other
 holders. The receipt verifies canonical same-currency transfers including
 required interbank reserve and clearing legs, not just the two wallet legs;
-secondary trade settlement must also use the issuer's currency.
+secondary trade settlement must also use the issuer's currency and each
+trade transaction must have exactly one claim across all issuers.
 Executed trade quantities are linked to their recorded buy and sell orders;
 at the terminal committed day they must account for every filled share,
 including partial and cancelled orders. Historical order rows only retain
@@ -71,7 +72,9 @@ ordering of arbitrary ledger entries against that event; this is a
 reconciliation check, not proof against a coherently falsified frontier.
 
 IPO allocation reconciles issued quantity times clearing price to the issuer's
-ledger proceeds. Bankruptcy extinguishes shares and cancels open orders and unclosed IPO commitments;
+ledger proceeds. A retired issuer cannot close an accepted funding round.
+Bankruptcy extinguishes shares and cancels open orders and unclosed IPO commitments;
+dated ownership movements after extinguishment are rejected.
 historical snapshots still include the earlier security. The existing cash
 merger closes the target listing, cancels resting orders and open IPO commitments, verifies the target
 cap table and records exact holder-level consideration/rounding and ownership

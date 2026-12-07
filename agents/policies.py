@@ -1268,6 +1268,8 @@ def founder_decision(context: dict, *, consumption_probe: dict | None = None) ->
     estate_sale = _public_estate_sale(context)
     if estate_sale is not None:
         return estate_sale
+    if (context.get("firm_finance_rules") or context.get("firm_disclosure_action")) and isinstance(context.get("civic_required_action"), dict):
+        return citizen_decision(context, consumption_probe=consumption_probe)
     firm = context.get("my_firm")
     if not firm:
         return citizen_decision(context, consumption_probe=consumption_probe)
@@ -1480,8 +1482,6 @@ def founder_decision(context: dict, *, consumption_probe: dict | None = None) ->
             reasons.append("shipping against a funded cross-border contract")
 
     disclosure = context.get("firm_disclosure_action")
-    if disclosure and isinstance(context.get("civic_required_action"), dict):
-        return citizen_decision(context, consumption_probe=consumption_probe)
     if not actions:
         # Founder still consumes as a household, including on disclosure days.
         decision = citizen_decision(context, consumption_probe=consumption_probe)

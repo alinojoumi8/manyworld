@@ -212,6 +212,29 @@ def test_trade_receipt_rejects_other_currency_even_with_same_owners_and_amount(w
         firm_finance_receipt(s, 1, 1)
 
 
+def test_identical_trades_across_issuers_need_distinct_settlement_transactions(world):
+    import json
+    w = world
+    e, s = w.economy, w.store
+    owner, buyer, _ = _actors(w)
+    issuer2 = e.business_control.operator_at(2)
+    e.business_control.distribute_shares(0, issuer2, [(owner,1)], firm_id=2)
+    e.firms.list_firm(0, 2, None, 10)
+    for firm_id in (1,2):
+        e.exchange.place_order(1, owner, firm_id, "sell", 1, 100)
+        e.exchange.place_order(1, buyer, firm_id, "buy", 1, 100)
+        assert e.exchange.match_firm(1, firm_id)
+    s.set_meta(tick=1)
+    assert all(firm_finance_receipt(s, fid, 1)["terminal_reconciled"] for fid in (1,2))
+    first, second = s.query("SELECT id,payload_json FROM events WHERE kind='trade' ORDER BY id")
+    payload = json.loads(second["payload_json"])
+    payload["transaction_id"] = json.loads(first["payload_json"])["transaction_id"]
+    s.update("events", second["id"], payload_json=json.dumps(payload))
+    for firm_id in (1,2):
+        with pytest.raises(ValueError, match="not uniquely claimed across issuers"):
+            firm_finance_receipt(s, firm_id, 1)
+
+
 def test_cash_credit_and_share_receipt_distinguish_operating_and_financing(world):
     w = world
     owner, other, account = _actors(w)
@@ -406,8 +429,9 @@ def test_merger_defaults_to_eur_and_pays_escheated_treasury_shares(world):
     # One share goes to a living beneficiary; the other is a real escheat receipt.
     e.business_control.distribute_shares(1, owner, [(acquirer,1),(None,1)], firm_id=target)
     terms = {"acquirer_firm_id":buyer, "target_firm_id":target, "price_cents":1}
-    assert not e.startups.propose_merger(1, acquirer, {**terms, "currency_code":"USD"})["ok"]
-    proposal = e.startups.propose_merger(1, acquirer, terms)
+    executor = ActionExecutor(e)
+    assert not executor.execute_action(1, acquirer, {"type":"propose_merger", **terms, "currency_code":"USD"})["ok"]
+    proposal = executor.execute_action(1, acquirer, {"type":"propose_merger", **terms})
     assert proposal["ok"]
     merger = proposal["merger_id"]
     assert s.scalar("SELECT currency_code FROM mergers WHERE id=?", (merger,)) == "EUR"
@@ -620,6 +644,7 @@ def test_founder_only_publication_choice_and_funding_round(world):
     listed_owner, outsider, _ = _actors(w)
     builder = w.runtime.ctx
     context = builder.build(s.query_one("SELECT * FROM agents WHERE id=?", (listed_owner,)), 1, read_only=True)
+    assert context["firm_finance_rules"] is True
     assert context["firm_disclosure_action"]["firm_id"] == 1
     other_context = builder.build(s.query_one("SELECT * FROM agents WHERE id=?", (outsider,)), 1, read_only=True)
     assert not other_context.get("firm_disclosure_action")
@@ -667,6 +692,33 @@ def test_founder_only_publication_choice_and_funding_round(world):
     assert receipt["cash_flow"]["operating_inflow_cents"] == before["cash_flow"]["operating_inflow_cents"]
     assert receipt["public_listing"] is None
     assert e.ledger.reconcile()[0]
+
+
+@pytest.mark.parametrize("retirement", ["acquired","bankrupt"])
+def test_accepted_funding_cannot_close_after_issuer_retires(world, retirement):
+    w = world
+    e, s = w.economy, w.store
+    issuer = e.business_control.operator_at(2)
+    investor = s.scalar("SELECT id FROM agents WHERE role='vc_partner'")
+    lawyer = s.scalar("SELECT id FROM agents WHERE role='lawyer'")
+    sheet = e.startups.propose_term_sheet(1, investor, {"firm_id":2, "instrument_type":"common_equity",
+        "amount_cents":10000, "equity_bps":2000, "pre_money_cents":40000})["term_sheet_id"]
+    assert e.startups.accept_term_sheet(1, issuer, sheet)["ok"]
+    assert e.startups.run_due_diligence(1, lawyer, sheet)["ok"]
+    if retirement == "acquired":
+        acquirer = e.business_control.operator_at(3)
+        merger = e.startups.propose_merger(1, acquirer, {"acquirer_firm_id":3,"target_firm_id":2,"price_cents":1000})["merger_id"]
+        assert e.startups.approve_merger(1, issuer, merger)["ok"]
+        s.update("mergers", merger, status="approved")
+        assert e.startups.close_merger(2, acquirer, merger)["ok"]
+    else:
+        e.firms.bankrupt_firm(2, 2)
+    before = dict(e.firms.get(2))
+    balance = e.ledger.balance(before["account_id"])
+    result = ActionExecutor(e).execute_action(3, investor, {"type":"close_funding_round", "term_sheet_id":sheet})
+    assert not result["ok"] and "no longer operating" in result["reason"]
+    assert dict(e.firms.get(2)) == before and e.ledger.balance(before["account_id"]) == balance
+    assert not s.scalar("SELECT COUNT(*) FROM funding_rounds WHERE term_sheet_id=?", (sheet,))
 
 
 def test_new_accounting_provenance_is_not_an_observer_payload(world):
@@ -722,6 +774,24 @@ def test_bankruptcy_credit_recovery_is_dated_and_reconciled(world):
     assert receipt["shares_outstanding"] == 0 and receipt["public_listing"] is None
     assert firm_finance_receipt(s, 1, 3)["active_principal_cents"] == 10000
     assert e.ledger.reconcile()[0]
+
+
+def test_post_bankruptcy_ownership_cannot_use_extinguished_shares(world):
+    w = world
+    e, s = w.economy, w.store
+    owner, other, _ = _actors(w)
+    e.firms.bankrupt_firm(2, 1)
+    s.set_meta(tick=2)
+    closed = firm_finance_receipt(s, 1, 2)
+    assert closed["shares_outstanding"] == 0 and closed["status"] == "bankrupt"
+    # Disposable contradictory artifact, only mutable holdings temporarily
+    # supply the later estate share movement.
+    e.exchange._adjust_shares(1, "agent", owner, 1)
+    e.business_control.distribute_shares(3, owner, [(other,1)], firm_id=1)
+    e.exchange._adjust_shares(1, "agent", other, -1)
+    s.set_meta(tick=3)
+    with pytest.raises(ValueError, match="after bankruptcy extinguishment"):
+        firm_finance_receipt(s, 1, 3)
 
 
 def test_loan_chargeoff_cannot_credit_government_instead_of_loss_sink(world):
@@ -1226,6 +1296,10 @@ def test_civic_attendance_excludes_optional_publication():
              "firm_disclosure_action":{"type":"publish_disclosure","firm_id":1},
              "civic_required_action":required}
     assert founder_decision(context)["actions"]==[required]
+    del context["firm_disclosure_action"]
+    context["firm_finance_rules"] = True
+    context["my_firm"]["price"] = 100
+    assert founder_decision(context)["actions"] == [required]
 
 
 def test_positive_public_anchor_and_cached_cutoff_after_later_private_cash(world):

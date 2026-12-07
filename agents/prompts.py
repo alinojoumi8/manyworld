@@ -264,6 +264,8 @@ class ContextBuilder:
             if firm:
                 ctx["my_firm"] = self._firm_view(
                     firm, tick, recovery_settings_at_tick=recovery)
+                if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+                    ctx["firm_finance_rules"] = True
                 if (self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION
                         and firm["status"] == "listed" and self.e.legal.controls(int(agent_row["id"]), "firm", int(firm["id"]))):
                     last = self.store.scalar("SELECT MAX(tick) FROM firm_disclosures WHERE firm_id=? AND tick<?", (firm["id"], tick))
