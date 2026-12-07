@@ -388,7 +388,7 @@ def test_cash_merger_reconciles_holder_payouts_and_cancels_resting_orders(world)
     later = firm_finance_receipt(s, target, 2)
     assert later["holdings"] != after["holdings"]
     assert not e.startups.close_merger(3, acquirer_owner, merger)["ok"]
-    assert not e.startups.publish_disclosure(3, target_owner, target)["ok"]
+    assert _publish(w,3,target_owner,target) == {"ok":False,"reason":"firm is no longer operating"}
     assert e.ledger.reconcile()[0]
 
 
@@ -2386,3 +2386,115 @@ def test_backfill_page_and_envelope_share_selected_boundary(world,monkeypatch):
         result=response.json()
         assert result["tick"]==1
         assert [r["tick"] for r in result["data"]["commits"]]==[1]
+
+
+@pytest.mark.parametrize("rollback",[False,True])
+def test_tracked_day_batch_receipt_uses_committed_loan_rows(world,rollback):
+    e,s=world.economy,world.store
+    _,buyer,account=_actors(world)
+    e.ledger.transfer(1,e.ledger.agent_checking_id(buyer),account,30000,kind="goods_purchase")
+    bank=s.scalar("SELECT bank_id FROM accounts WHERE id=?", (account,))
+    loan=e.bank.disburse_loan(2,bank,"firm",1,LoanTerms(10000,0,30),collateral={"cash":1000})
+    assert loan
+    s.set_meta(tick=2)
+    prior=firm_finance_receipt(s,1,2)
+    assert prior["terminal_reconciled"] and prior["active_principal_cents"]==10000
+    batch=s.begin_write_batch("payment_day")
+    try:
+        s.set_meta(active_tick=32)
+        e.bank.process_due_loans(32)
+        assert s.scalar("SELECT status FROM loans WHERE id=?", (loan,))=="paid"
+        s.set_meta(tick=32,active_tick=None)
+        assert s.tick==32 and s.committed_tick==2
+        assert firm_finance_receipt(s,1,2)==prior
+        with pytest.raises(ValueError,match="committed tick"):
+            firm_finance_receipt(s,1,32)
+    finally:
+        s.end_write_batch(batch,rollback=rollback)
+    if rollback:
+        assert firm_finance_receipt(s,1,2)==prior
+    else:
+        assert firm_finance_receipt(s,1,32)["active_principal_cents"]==0
+        assert firm_finance_receipt(s,1,2)["active_principal_cents"]==10000
+
+
+@pytest.mark.parametrize("kind",["founder","vc","startup","ipo"])
+def test_common_event_order_rejects_sale_before_same_day_primary_issuance(world,kind):
+    import json
+    e,s=world.economy,world.store
+    owner=e.business_control.operator_at(2)
+    investor=s.scalar("SELECT id FROM agents WHERE role='vc_partner'")
+    buyer=e.business_control.operator_at(1)
+    firm,day=2,2
+    seller=investor
+    if kind=="founder":
+        seller=owner
+        firm=e.firms.found_firm(day,owner,"Same-day trade issuer","services")
+        event_kind="company_founded"
+    elif kind=="vc":
+        pitch=e.vc.pitch(1,owner,firm,10000,"Declared financing")
+        assert e.vc.fund(day,pitch,investor,10000,2000)["ok"]
+        event_kind="vc_funded"
+    elif kind=="startup":
+        sheet=e.startups.propose_term_sheet(1,investor,{"firm_id":firm,"instrument_type":"common_equity",
+            "amount_cents":10000,"equity_bps":2000,"pre_money_cents":40000})["term_sheet_id"]
+        assert e.startups.accept_term_sheet(1,owner,sheet)["ok"]
+        lawyer=s.scalar("SELECT id FROM agents WHERE role='lawyer'")
+        assert e.startups.run_due_diligence(1,lawyer,sheet)["ok"]
+        assert e.startups.close_funding_round(day,investor,sheet)["ok"]
+        event_kind="funding_round_closed"
+    else:
+        offer=e.firms.open_ipo(30,owner,firm,100,100)["offering_id"]
+        assert e.firms.place_ipo_bid(31,investor,offer,100,120)["ok"]
+        day=32
+        assert e.firms.close_ipo(day,owner,offer)["ok"]
+        event_kind="ipo"
+    if kind!="ipo":
+        e.firms.list_firm(day,firm,None,1000)
+    assert e.exchange.shares_held(firm,"agent",seller)>0
+    e.exchange.place_order(day,seller,firm,"sell",1,100)
+    e.exchange.place_order(day,buyer,firm,"buy",1,100)
+    assert e.exchange.match_firm(day,firm)
+    s.set_meta(tick=day)
+    assert firm_finance_receipt(s,firm,day)["terminal_reconciled"]
+    event=s.query_one("SELECT id,payload_json FROM events WHERE kind=? AND tick=? AND json_extract(payload_json,'$.firm_id')=?",
+        (event_kind,day,firm))
+    s.log_event(day,event_kind,json.loads(event["payload_json"]))
+    s.execute("DELETE FROM events WHERE id=?", (event["id"],))
+    with pytest.raises(ValueError,match="ordered share journal reconstructed negative ownership"):
+        firm_finance_receipt(s,firm,day)
+
+
+def test_eur_term_sheet_action_without_explicit_currency_uses_issuer_wallet(world):
+    from tests.test_credit_semantics7 import _make_bank,_make_agent
+    e,s=world.economy,world.store
+    bank,_,_=_make_bank(e,"EUR")
+    owner,wallet=_make_agent(e,bank,"EUR","EUR founder")
+    investor,investor_wallet=_make_agent(e,bank,"EUR","EUR investor")
+    for actor,account in ((owner,wallet),(investor,investor_wallet)):
+        e.households.register_person(0,actor,"genesis")
+        e.ledger.transfer(1,e.ledger.system_account(SYS_EXTERNAL,currency_code="EUR"),account,100000)
+    s.update("agents",investor,role="vc_partner")
+    firm=e.firms.found_firm(1,owner,"EUR startup","services")
+    result=ActionExecutor(e).execute_action(1,investor,{"type":"propose_term_sheet","firm_id":firm,
+        "instrument_type":"common_equity","amount_cents":10000,"equity_bps":2000,"pre_money_cents":40000})
+    assert result["ok"],result
+    assert s.scalar("SELECT currency_code FROM term_sheets WHERE id=?", (result["term_sheet_id"],))=="EUR"
+
+
+def test_receipt_requires_explicit_underwriting_contract_not_legacy_cash_loan(tmp_path):
+    config=load_config("runs/firm-finance-rehearsal.yaml")
+    config.pop("bank_funding")
+    w=_open(tmp_path/"legacy-credit.db",config)
+    try:
+        e,s=w.economy,w.store
+        _,_,account=_actors(w)
+        bank=s.scalar("SELECT bank_id FROM accounts WHERE id=?", (account,))
+        assert e.bank.funding_policy is None
+        assert e.bank.disburse_loan(1,bank,"firm",1,LoanTerms(100,0,30))
+        assert not s.scalar("SELECT COUNT(*) FROM events WHERE kind='bank_underwriting'")
+        s.set_meta(tick=1)
+        with pytest.raises(ValueError,match="recorded bank funding contract"):
+            firm_finance_receipt(s,1,1)
+    finally:
+        w.close()

@@ -32,13 +32,17 @@ def _owner_matches(store, account, holder_type, holder_id):
     return bool(store.scalar("SELECT 1 FROM accounts WHERE id=? AND owner_type=? AND owner_id=?", (account, holder_type, holder_id)))
 
 
-def _feasible_ordered_journals(opening, journals):
-    """Check existence of a nonnegative interleaving, not a fabricated order."""
+def _feasible_ordered_journals(opening, journals, event_order=None):
+    """Check a feasible interleaving respecting source and common event order."""
+    event_order = event_order or {}
     available = opening.copy()
     streams = []
-    for rows in journals.values():
-        if any(delta < 0 for updates in rows for _, delta in updates):
-            # Net each atomic row; preserve every source journal's ID order.
+    event_tags = []
+    suffix_minima = []
+    infinity = float("inf")
+    for table, rows in journals.items():
+        tags = [event_order.get((table, index)) for index in range(len(rows))]
+        if any(tag is not None for tag in tags) or any(delta < 0 for updates in rows for _, delta in updates):
             stream = []
             for updates in rows:
                 net = Counter()
@@ -46,6 +50,11 @@ def _feasible_ordered_journals(opening, journals):
                     net[key] += delta
                 stream.append(net)
             streams.append(stream)
+            event_tags.append(tags)
+            suffix = [infinity] * (len(tags) + 1)
+            for index in range(len(tags) - 1, -1, -1):
+                suffix[index] = min(suffix[index + 1], tags[index] if tags[index] is not None else infinity)
+            suffix_minima.append(suffix)
         else:
             for updates in rows:
                 for key, delta in updates:
@@ -58,11 +67,14 @@ def _feasible_ordered_journals(opening, journals):
         offsets, balances = stack.pop()
         if offsets == end:
             return True
-        # Different interleavings of the same prefixes imply the same holdings.
-        # Only movements and trades can debit shares, so at most two streams
-        # need searching; memoization avoids revisiting equivalent prefixes.
+        # Same prefixes imply the same balances. Tagged rows must respect
+        # common event IDs even when another positive journal issues shares.
+        next_event = min(suffix[offset] for suffix, offset in zip(suffix_minima, offsets))
         for i, stream in enumerate(streams):
             if offsets[i] == end[i]:
+                continue
+            tag = event_tags[i][offsets[i]]
+            if tag is not None and tag != next_event:
                 continue
             updates = stream[offsets[i]]
             if any(balances[key] + delta < 0 for key, delta in updates.items()):
@@ -158,9 +170,19 @@ def _movement_updates(store, r, firm):
 def firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     """Read one consistent SQLite snapshot; never commit or alter the source."""
     with store.transaction_lock():
-        if (store.conn.in_transaction and not store.read_only
-                and getattr(store, "_batch_start_tick", None) is None):
-            raise ValueError("firm receipt requires a tracked committed boundary")
+        if store.conn.in_transaction and not store.read_only:
+            if getattr(store, "_batch_start_tick", None) is None:
+                raise ValueError("firm receipt requires a tracked committed boundary")
+            if store.path != ":memory:":
+                # A tracked writer batch can contain later mutable balances.
+                # Read the actual committed WAL snapshot, not the writer's
+                # tentative loan/cap-table/order rows.
+                reader = Store(store.path, read_only=True)
+                try:
+                    with reader.savepoint("read_firm_finance_receipt"):
+                        return _firm_finance_receipt(reader, firm_id, tick)
+                finally:
+                    reader.close()
         with store.savepoint("read_firm_finance_receipt"):
             return _firm_finance_receipt(store, firm_id, tick)
 
@@ -180,7 +202,9 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     positions = defaultdict(int)
     daily_deltas = defaultdict(Counter)
     daily_journals = defaultdict(lambda: defaultdict(list))
+    daily_event_order = defaultdict(dict)
     closing_day_journals = {True: defaultdict(list), False: defaultdict(list)}
+    closing_event_order = {True: {}, False: {}}
     closing_positions = defaultdict(int)
     mergers = store.query("SELECT id,closed_tick,price_cents,currency_code,acquirer_firm_id FROM mergers WHERE target_firm_id=? AND closed_tick<=? ORDER BY closed_tick,id", (firm_id, tick))
     if len(mergers) > 1:
@@ -221,42 +245,55 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     elif bankruptcy_events:
         raise ValueError("bankruptcy event lacks matching dated firm closure")
 
-    def accumulate(table, row, updates):
-        if firm["bankrupt_tick"] is not None and row["tick"] > firm["bankrupt_tick"]:
-            raise ValueError("ownership movement after bankruptcy extinguishment")
-        if row["tick"] == bankrupt_tick and bankruptcy_events:
-            bankruptcy_id = bankruptcy_events[0]["id"]
-            if table == "events" and row["id"] >= bankruptcy_id:
-                raise ValueError("VC issuance after bankruptcy extinguishment")
-            # Same-journal event IDs also order the other primary issuance
-            # receipts; do not infer a cross-journal order for estate moves.
-            primary_event = None
-            if table == "funding_rounds":
-                primary_event = ("funding_round_closed", "$.funding_round_id", row["id"])
-            elif table == "share_movements" and row["movement_type"] == "founder_issuance":
+    def linked_ownership_event(table, row):
+        if table == "events":
+            return row["id"]
+        primary_event = None
+        if table == "funding_rounds":
+            primary_event = ("funding_round_closed", "$.funding_round_id", row["id"])
+        elif table == "share_movements":
+            if row["movement_type"] == "founder_issuance":
                 primary_event = ("company_founded", "$.firm_id", firm_id)
-            elif table == "share_movements" and row["movement_type"] == "ipo_primary_issuance":
+            elif row["movement_type"] == "ipo_primary_issuance":
                 offering = store.scalar("SELECT offering_id FROM ipo_bids WHERE id=?", (row["reference_id"],))
                 primary_event = ("ipo", "$.offering_id", offering)
-            if table == "share_movements" and row["movement_type"] == "estate_unlisted_sale":
+            elif row["movement_type"] == "estate_unlisted_sale":
                 sale_event = store.query_one(
                     "SELECT e.id,e.tick,e.kind FROM estate_unlisted_sales s JOIN events e ON e.id=s.event_id "
                     "WHERE s.movement_id=? AND json_extract(e.payload_json,'$.movement_id')=?",
                     (row["id"], row["id"]))
-                if (sale_event is None or (sale_event["tick"], sale_event["kind"]) != (row["tick"], "estate_unlisted_sold")
-                        or sale_event["id"] >= bankruptcy_id):
-                    raise ValueError("estate sale after bankruptcy extinguishment or missing dated event")
-            if primary_event:
-                kind, key, identity = primary_event
-                dated = store.query(
-                    "SELECT id FROM events WHERE tick=? AND kind=? AND json_extract(payload_json,'$.firm_id')=? "
-                    "AND json_extract(payload_json,?)=?", (row["tick"], kind, firm_id, key, identity))
-                if len(dated) != 1 or dated[0]["id"] >= bankruptcy_id:
-                    raise ValueError("primary issuance after bankruptcy extinguishment or missing dated event")
-        daily_journals[row["tick"]][table].append(updates)
+                if sale_event is None or (sale_event["tick"], sale_event["kind"]) != (row["tick"], "estate_unlisted_sold"):
+                    raise ValueError("estate sale lacks matching dated event")
+                return sale_event["id"]
+        if primary_event:
+            kind, key, identity = primary_event
+            dated = store.query(
+                "SELECT id FROM events WHERE tick=? AND kind=? AND json_extract(payload_json,'$.firm_id')=? "
+                "AND json_extract(payload_json,?)=?", (row["tick"], kind, firm_id, key, identity))
+            if len(dated) != 1:
+                raise ValueError("primary issuance lacks matching dated event")
+            return dated[0]["id"]
+        return None
+
+    def append_journal(journals, order, table, updates, event_id):
+        if event_id is not None:
+            order[(table, len(journals[table]))] = event_id
+        journals[table].append(updates)
+
+    def accumulate(table, row, updates, event_id=None):
+        if firm["bankrupt_tick"] is not None and row["tick"] > firm["bankrupt_tick"]:
+            raise ValueError("ownership movement after bankruptcy extinguishment")
+        if event_id is None:
+            event_id = linked_ownership_event(table, row)
+        if (row["tick"] == bankrupt_tick and bankruptcy_events and event_id is not None
+                and event_id >= bankruptcy_events[0]["id"]):
+            label = ("VC issuance" if table == "events" else "trade" if table == "trades"
+                     else "estate sale" if table == "share_movements" and row["movement_type"] == "estate_unlisted_sale"
+                     else "primary issuance")
+            raise ValueError(f"{label} after bankruptcy extinguishment")
+        append_journal(daily_journals[row["tick"]], daily_event_order[row["tick"]], table, updates, event_id)
         before_close = False
         if merger:
-            # The merger's own closing event orders VC issuance events.
             before_close = row["id"] < receipt["id"] if table == "events" else row["id"] <= frontiers[table]
             if (row["tick"] < merger["closed_tick"] and not before_close
                     or row["tick"] > merger["closed_tick"] and before_close):
@@ -264,8 +301,13 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             if not before_close and (table in {"funding_rounds", "events"}
                     or table == "share_movements" and row["movement_type"] in {"founder_issuance", "ipo_primary_issuance"}):
                 raise ValueError("primary issuance after merger closing frontier")
+            if not before_close and table == "share_movements" and row["movement_type"] == "estate_unlisted_sale":
+                raise ValueError("estate sale after merger closing frontier")
+            if event_id is not None and (event_id < receipt["id"]) != before_close:
+                raise ValueError("merger ownership frontier contradicts recorded event order")
             if row["tick"] == merger["closed_tick"]:
-                closing_day_journals[before_close][table].append(updates)
+                append_journal(closing_day_journals[before_close], closing_event_order[before_close],
+                               table, updates, event_id)
         for key, delta in updates:
             positions[key] += delta
             daily_deltas[row["tick"]][key] += delta
@@ -381,7 +423,6 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             if limit is not None and (side == "buy" and r["price_cents"] > limit or side == "sell" and r["price_cents"] < limit):
                 raise ValueError("share-trade execution exceeds recorded order limits")
             order_fills[order_id] += r["qty"]
-        accumulate("trades", r, [(("agent", r["buyer_id"]), r["qty"]), (("agent", r["seller_id"]), -r["qty"])])
         observed = trade_receipts.pop(r["id"], None)
         if observed is None:
             raise ValueError("missing share-trade cash receipt")
@@ -390,6 +431,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             raise ValueError("trade after bankruptcy extinguishment")
         if merger and event_id >= receipt["id"]:
             raise ValueError("trade event after merger closing")
+        accumulate("trades", r, [(("agent", r["buyer_id"]), r["qty"]), (("agent", r["seller_id"]), -r["qty"])], event_id)
         amount = r["qty"] * r["price_cents"]
         if etick != r["tick"] or any(payload.get(a) != r[b] for a, b in (("qty", "qty"), ("price_cents", "price_cents"), ("buyer", "buyer_id"), ("seller", "seller_id"))):
             raise ValueError("share-trade receipt differs from execution")
@@ -434,10 +476,10 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         if any(qty < 0 for qty in daily_positions.values()):
             raise ValueError(f"share journal reconstructed negative ownership at tick {day}")
         if merger and day == merger["closed_tick"]:
-            if (not _feasible_ordered_journals(opening, closing_day_journals[True])
-                    or not _feasible_ordered_journals(Counter(closing_positions), closing_day_journals[False])):
+            if (not _feasible_ordered_journals(opening, closing_day_journals[True], closing_event_order[True])
+                    or not _feasible_ordered_journals(Counter(closing_positions), closing_day_journals[False], closing_event_order[False])):
                 raise ValueError("ordered share journal has impossible ownership at merger frontier")
-        elif not _feasible_ordered_journals(opening, daily_journals[day]):
+        elif not _feasible_ordered_journals(opening, daily_journals[day], daily_event_order[day]):
             raise ValueError(f"ordered share journal reconstructed negative ownership at tick {day}")
     if merger:
         payload = merger_payload

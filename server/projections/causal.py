@@ -30,14 +30,24 @@ def _housing_private_node(store, kind, object_id):
 def _firm_finance_private_node(store, kind, object_id):
     if kind != "ledger_transaction":
         return False
-    return bool(store.scalar(
-        "SELECT 1 FROM events WHERE kind IN ('vc_funded','trade','merger_closed') "
-        "AND json_extract(payload_json,'$.transaction_id')=? "
+    transaction = store.query_one("SELECT kind,tick FROM transactions WHERE id=?", (object_id,))
+    if transaction is None or transaction["kind"] not in {"vc_investment", "equity_trade", "merger_close"}:
+        return False
+    event_kind = {"vc_investment": "vc_funded", "equity_trade": "trade",
+                  "merger_close": "merger_closed"}[transaction["kind"]]
+    predicate = (
+        "kind=? AND json_extract(payload_json,'$.transaction_id')=? "
         "AND (kind='vc_funded' OR (kind='trade' AND json_type(payload_json,'$.trade_id') IS NOT NULL) "
         "OR (kind='merger_closed' AND (json_type(payload_json,'$.ownership_frontiers') IS NOT NULL "
         "OR json_type(payload_json,'$.settlement_payouts') IS NOT NULL "
-        "OR json_type(payload_json,'$.closing_shares') IS NOT NULL))) LIMIT 1",
-        (object_id,)))
+        "OR json_type(payload_json,'$.closing_shares') IS NOT NULL)))")
+    # Normal receipts share the settlement tick. A damaged finance receipt
+    # can still carry a private marker; retain the conservative fallback only
+    # for these three kinds, never search the journal for unrelated ledger legs.
+    return bool(store.scalar(
+        f"SELECT 1 FROM events WHERE tick=? AND {predicate} LIMIT 1",
+        (transaction["tick"], event_kind, object_id)) or store.scalar(
+        f"SELECT 1 FROM events WHERE {predicate} LIMIT 1", (event_kind, object_id)))
 
 
 def _node_allowed(store, policy, principal, node: dict, as_of_tick: int) -> bool:

@@ -71,23 +71,26 @@ their current remainder, so a historical receipt checks a bounded prefix
 rather than asserting that a later fill was already present.
 It rejects negative ownership at completed-day boundaries and requires
 at least one feasible nonnegative ordering of that day's ownership movements,
-preserving each source journal's recorded sequence. It detects circular
-transfers without opening shares, but does not claim that unrelated journal
-IDs establish the actual intraday ordering.
+preserving each source journal's recorded sequence and any common event
+order explicitly linked to a primary issuance, trade or estate sale. It
+detects circular transfers and sales before recorded issuance without opening
+shares, but does not claim that unrelated journal IDs establish intraday order.
 A missing or contradictory receipt is an
 error rather than a made-up historical balance. Historical debt reconciliation
 requires the explicit Semantics 25 bank funding contract inherited by the
 rehearsal profile, including uniquely claimed bank charge-offs to the
 currency's loss sink and dated closure evidence for historical noncash defaults.
-A currently closed loan without a committed closure receipt fails closed,
-including during an active day; retry after commit if its closure is pending.
+A loan marked closed in the selected snapshot without its committed closure
+receipt fails closed. If only partially persisted active-day state is
+available, retry after commit rather than certify a pending closure.
 An upgraded fork retains its original historical payloads. The private receipt
 requires complete versioned finance evidence for the issuer and will reject
 inherited records that lack it (for example, pre-26 merger ownership frontiers);
 it does not fabricate missing history. Replay of those legacy records is unchanged.
-A writer-backed historical diagnostic during an active day does not certify
-mutable terminal balances: acceptance requires a committed snapshot with
-`terminal_reconciled=True`. The private receipt is not a public API or model
+A tracked day batch reads its actual committed database snapshot, not
+tentative writer rows. A partially persisted active-day diagnostic without a
+separate completed-day snapshot does not certify mutable terminal balances:
+acceptance requires a committed snapshot with `terminal_reconciled=True`. The private receipt is not a public API or model
 input. Read a recorded database
 without writing it using `python -m research.firm_finance --database PATH --firm-id 1 --tick 5`.
 Keep its holder-level records in private evidence storage.
