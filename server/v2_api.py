@@ -507,7 +507,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
     ):
         as_of_tick = projection_tick("live", fork_id)
         principal, _ = projection_principal(agent_id=agent_id)
-        data = build_backfill(store, after_cursor=after, limit=limit)
+        data = build_backfill(store, after_cursor=after, limit=limit, as_of_tick=as_of_tick)
         return build_envelope(
             store, principal, "projection.backfill", data, as_of_tick=as_of_tick)
 
@@ -544,16 +544,35 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         definition = table_and_fields.get(kind)
         if definition is None:
             raise HTTPException(status_code=404, detail="entity not found")
-        if as_of_tick != store.tick:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"historical entity detail for '{kind}' at tick {as_of_tick} is "
-                    f"unavailable from mutable live tables (current tick is {store.tick})"
-                ),
-            )
-        row = store.query_one(
-            f"SELECT {definition[1]} FROM {definition[0]} WHERE id=?", (int(object_id),))
+        sql = f"SELECT {definition[1]} FROM {definition[0]} WHERE id=?"
+        with store.transaction_lock():
+            if tick == "live":
+                as_of_tick = store.committed_tick
+            if as_of_tick == store.committed_tick and store.conn.in_transaction:
+                # A separate WAL reader sees the actual committed tables,
+                # including when the final day marker has advanced but the
+                # outer batch has not released yet.
+                if store.path == ":memory:":
+                    raise HTTPException(status_code=409, detail="entity detail available after the day commits")
+                from contextlib import closing
+                from engine.store import open_read_only_connection
+                with closing(open_read_only_connection(store.path)) as reader:
+                    reader.execute("BEGIN")
+                    if reader.execute("SELECT active_tick FROM run_meta WHERE id=1").fetchone()[0] is not None:
+                        raise HTTPException(status_code=409, detail="entity detail available after the day commits")
+                    row = reader.execute(sql, (int(object_id),)).fetchone()
+            elif store.active_tick is not None:
+                raise HTTPException(status_code=409, detail="entity detail available after the day commits")
+            elif as_of_tick != store.tick:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"historical entity detail for '{kind}' at tick {as_of_tick} is "
+                        f"unavailable from mutable live tables (current tick is {store.tick})"
+                    ),
+                )
+            else:
+                row = store.query_one(sql, (int(object_id),))
         if row is None:
             raise HTTPException(status_code=404, detail="entity not found")
         return build_envelope(
@@ -1281,7 +1300,11 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
 
     @router.get("/causal/{event_id}")
     async def causal_trace(event_id: int):
-        source = store.query_one("SELECT * FROM events WHERE id=?", (event_id,))
+        from .projections.decisions import VISIBLE_FIRM_FINANCE_EVENT
+        with store.transaction_lock():
+            source = store.query_one(
+                f"SELECT * FROM events WHERE id=? AND {VISIBLE_FIRM_FINANCE_EVENT}",
+                (event_id, store.committed_tick))
         if not source:
             raise HTTPException(status_code=404, detail="event not found")
         claims = []
@@ -1302,18 +1325,22 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
                 item = dict(row)
                 item.pop("payload_json", None)
                 proposals.append(item)
-        outcomes = [dict(row) for row in store.query(
-            "SELECT id,tick,phase,kind,subject_type,subject_id,importance,payload_json FROM events "
-            "WHERE id>? AND tick<=? ORDER BY id LIMIT 100", (event_id, int(source["tick"]) + 30))]
+        with store.transaction_lock():
+            outcomes = [dict(row) for row in store.query(
+                "SELECT id,tick,phase,kind,subject_type,subject_id,importance,payload_json FROM events "
+                f"WHERE id>? AND tick<=? AND {VISIBLE_FIRM_FINANCE_EVENT} ORDER BY id LIMIT 100",
+                (event_id, int(source["tick"]) + 30, store.committed_tick))]
         source_item = dict(source)
         source_payload = load_json(source["payload_json"], {})
         from .projections.education import (PRIVATE_EVENT_TYPES, PRIVATE_ACTION_TYPES,
                                             is_private_education_event, is_private_housing_event, HOUSING_PRIVATE_ACTION_TYPES, private_action_receipt)
-        from .projections.decisions import observer_event_payload, is_private_bank_funding_event
+        from .projections.decisions import (observer_event_payload, is_private_bank_funding_event,
+                                             is_private_firm_finance_event, redact_firm_finance_action_result)
         private_housing_source = is_private_housing_event(source["kind"], source_payload)
         private_bank_source = is_private_bank_funding_event(source["kind"], source_payload)
         if (source["kind"] == "typed_decision"
-                or is_private_education_event(source["kind"], source_payload) or private_housing_source or private_bank_source):
+                or is_private_education_event(source["kind"], source_payload) or private_housing_source or private_bank_source
+                or is_private_firm_finance_event(source["kind"], source_payload)):
             source_payload = observer_event_payload(source["kind"], source_payload)
             source_item.pop("payload_json", None)
         if source["kind"] in PRIVATE_EVENT_TYPES or private_housing_source:
@@ -1326,6 +1353,11 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
             if outcome["kind"] in PRIVATE_EVENT_TYPES or is_private_housing_event(outcome["kind"], outcome_payload):
                 outcome.update(subject_id=None,subject_type=None)
         for proposal in proposals:
+            if proposal["action_type"] in {"close_merger", "publish_disclosure"}:
+                raw_result = load_json(proposal["result_json"], None)
+                result = redact_firm_finance_action_result(store, proposal["action_type"], raw_result)
+                if result is not raw_result:
+                    proposal["result_json"] = json.dumps(result)
             if proposal["action_type"] in PRIVATE_ACTION_TYPES:
                 _, result = private_action_receipt(proposal["action_type"], load_json(proposal["result_json"], None))
                 proposal.update(result_json=json.dumps(result), rationale_summary=None)

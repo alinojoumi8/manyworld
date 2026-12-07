@@ -3,11 +3,28 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+from engine.firm_finance import DISCLOSED_FIELDS
 from llm.decisions import canonical_json, decision_hash, validate_evaluation
 from .decision_candidates import DecisionMenu, _integer
 from .decision_domains import ACTION_DOMAIN
 from .domain_options import options_for
 from .decision_references import normalize_references, BINDINGS_KEY
+
+
+def _public_listing(item: dict) -> dict:
+    # Nested facts are an explicit publication contract, not arbitrary extensions.
+    projected = {key: deepcopy(item[key]) for key in ("firm_id", "name", "currency_code", "last_price",
+                 "information_boundary_tick", "disclosed_cash_per_share_cents") if key in item}
+    price = item.get("price_observation")
+    projected["price_observation"] = {k: price[k] for k in ("tick", "kind", "id") if k in price} if isinstance(price, dict) else None
+    disclosure = item.get("disclosure")
+    if isinstance(disclosure, dict):
+        raw = disclosure.get("facts") or {}
+        projected["disclosure"] = {k: disclosure[k] for k in ("id", "published_tick", "period_start_tick", "period_end_tick") if k in disclosure}
+        projected["disclosure"]["facts"] = {k: raw[k] for k in DISCLOSED_FIELDS if isinstance(raw, dict) and type(raw.get(k)) is int}
+    else:
+        projected["disclosure"] = None
+    return projected
 
 
 def compile_domain_candidates(context: dict, tick: int, policy: dict) -> DecisionMenu:
@@ -36,6 +53,8 @@ def compile_domain_candidates(context: dict, tick: int, policy: dict) -> Decisio
         unsupported = "household_response_not_delegated"
     if context.get("study_skill_options") and "learning_compute" not in enabled:
         unsupported = "study_review_not_delegated"
+    if context.get("firm_disclosure_action") and "mergers_ip" not in enabled:
+        unsupported = "public_disclosure_not_delegated"
     if context.get("my_firm") and "founder_operations" not in enabled:
         unsupported = "founder_operations_not_delegated"
     if context.get("entrepreneurship_opportunity") and "entrepreneurship" not in enabled:
@@ -100,6 +119,7 @@ def compile_domain_candidates(context: dict, tick: int, policy: dict) -> Decisio
             "open_equity_orders": {"firm_id", "side", "qty_remaining", "limit_price_cents", "currency_code"},
         }
         projection["investment_market"] = {name: [
+            _public_listing(item) if name == "listed_firms" and "information_boundary_tick" in item else
             {key: deepcopy(value) for key, value in item.items() if key in fields}
             for item in context.get(name, [])] for name, fields in market_fields.items()}
     evaluation = validate_evaluation({"state": projection, "questions": {"action": {

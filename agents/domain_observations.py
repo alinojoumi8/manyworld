@@ -105,6 +105,9 @@ def enrich_decision_context(builder, actor, tick: int, context: dict) -> None:
                        "reserve_price": max(1, firm["cash"] // outstanding), "minimum_subscription_bps": 5000},
                       {"valuation_basis": "issuer_book_cash", "qualification": qualification})
 
+    if context.get("firm_disclosure_action"):
+        offer(context["firm_disclosure_action"], {"publishes_recorded_firm_facts": True}, rank=60)
+
     # Current loan catalogs are prepared here to exclude recent applications
     # and prevent personal funds from being confused with corporate borrowing.
     funding = economy.bank.funding_policy

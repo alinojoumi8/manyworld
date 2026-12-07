@@ -462,6 +462,26 @@ jobs:
       - name: Verify paired credit funding, interruption, and exact replay
         run: python -m research.bank_funding_experiment --output "${{ runner.temp }}/mw30-banking"
 
+  semantics26-firm-finance:
+    name: Semantics 26 firm cash flow, disclosures, and securities
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.lock
+      - name: Install locked dependencies
+        run: python -m pip install --require-hashes -r requirements.lock
+      - name: Verify recorded public boundary, ownership, credit and corporate actions
+        run: python -m pytest -q tests/test_semantics26_firm_finance.py tests/test_v2_startups.py tests/test_labor_ipo.py
+      - name: Verify paired publication timing and exact replay
+        run: python -m research.firm_finance_experiment --output "${{ runner.temp }}/mw31-finance"
+
   core-replay-and-commons:
     name: Core replay, exports, and commons
     runs-on: ubuntu-latest

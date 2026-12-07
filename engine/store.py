@@ -410,6 +410,8 @@ class Store:
         if not safe:
             raise ValueError("batch name must contain an alphanumeric character")
         with self._op_lock():
+            if not self.conn.in_transaction:
+                self._batch_start_tick = self.tick
             self.conn.execute(f"SAVEPOINT {safe}")
             self._savepoint_depth = getattr(self, "_savepoint_depth", 0) + 1
         return safe
@@ -422,6 +424,8 @@ class Store:
                 self._rollback_generation += 1
                 self.conn.execute(f"ROLLBACK TO {safe_name}")
             self.conn.execute(f"RELEASE {safe_name}")
+            if not self.conn.in_transaction:
+                self._batch_start_tick = None
 
     def close(self) -> None:
         with self._op_lock():
@@ -468,6 +472,15 @@ class Store:
     @property
     def tick(self) -> int:
         return int(self.scalar("SELECT tick FROM run_meta WHERE id=1", default=0))
+
+    @property
+    def committed_tick(self) -> int:
+        """Observer boundary during an outer day batch spanning awaits."""
+        with self._op_lock():
+            start = getattr(self, "_batch_start_tick", None)
+            if self.conn.in_transaction and start is not None:
+                return int(start)
+            return self.tick
 
     @property
     def active_tick(self) -> Optional[int]:

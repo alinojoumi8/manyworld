@@ -631,9 +631,20 @@ def create_app(world: World, *, served_ticks: int | None = None,
     def participant_error(exc: ParticipantError):
         raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
+    def participant_public_receipt(item):
+        if not item or not isinstance(item.get("result"), list):
+            return item
+        from server.projections.decisions import redact_firm_finance_action_result
+        action_type = (item.get("action") or {}).get("type")
+        return {**item, "result": [redact_firm_finance_action_result(store, action_type, result)
+                                    for result in item["result"]]}
+
     @app.get("/api/participant")
     async def participant_status():
-        return controller.participant.status(running=controller.is_running())
+        status = controller.participant.status(running=controller.is_running())
+        if status.get("last_result"):
+            status = {**status, "last_result": participant_public_receipt(status["last_result"])}
+        return status
 
     @app.get("/api/participant/history")
     async def participant_history(
@@ -642,8 +653,9 @@ def create_app(world: World, *, served_ticks: int | None = None,
         before_id: Optional[int] = Query(default=None, ge=1),
     ):
         try:
-            return controller.participant.history(
+            history = controller.participant.history(
                 agent_id, limit=limit, before_id=before_id)
+            return {**history, "items": [participant_public_receipt(item) for item in history["items"]]}
         except ParticipantError as exc:
             participant_error(exc)
 
@@ -826,6 +838,8 @@ def create_app(world: World, *, served_ticks: int | None = None,
             for row in rows[:limit]:
                 payload = load_json(row["payload_json"], {})
                 result = load_json(row["result_json"], None)
+                from server.projections.decisions import redact_firm_finance_action_result
+                result = redact_firm_finance_action_result(store, row["action_type"], result)
                 rationale = None if hosted_safe else row["rationale_summary"]
                 from server.projections.education import PRIVATE_ACTION_TYPES, private_action_receipt
                 if row["action_type"] in PRIVATE_ACTION_TYPES:
@@ -1116,15 +1130,20 @@ def create_app(world: World, *, served_ticks: int | None = None,
         limit: int = Query(default=80, ge=1, le=500),
         min_importance: float = Query(default=0.0, ge=0.0, le=1.0),
     ):
-        from server.projections.decisions import observer_event_payload, is_private_bank_funding_event
+        from server.projections.decisions import (observer_event_payload, is_private_bank_funding_event,
+                                                   is_private_firm_finance_event, VISIBLE_FIRM_FINANCE_EVENT)
         from server.projections.education import is_private_education_event
-        rows = store.recent_events(limit=limit, min_importance=min_importance)
+        with store.transaction_lock():
+            rows = store.query(
+                f"SELECT * FROM events WHERE importance>=? AND {VISIBLE_FIRM_FINANCE_EVENT} ORDER BY id DESC LIMIT ?",
+                (min_importance, store.committed_tick, limit))
         out = []
         for r in rows:
             raw_payload = load_json(r["payload_json"], {})
             payload = (
                 observer_event_payload(r["kind"], raw_payload if isinstance(raw_payload, dict) else {})
                 if hosted_safe or is_private_education_event(r["kind"],raw_payload) or is_private_bank_funding_event(r["kind"],raw_payload)
+                or is_private_firm_finance_event(r["kind"],raw_payload)
                 else raw_payload
             )
             out.append({

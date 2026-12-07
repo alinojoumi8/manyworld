@@ -16,6 +16,8 @@ from collections import defaultdict
 from typing import Any, Iterable, Optional
 
 from .store import Store, load_json
+from .firm_finance import public_listings
+from .semantics import FIRM_FINANCE_SEMANTICS_VERSION
 
 
 class WorldState:
@@ -80,6 +82,8 @@ class WorldState:
         self._goods_offers_cache: dict[tuple[int, Optional[str]], list[dict[str, Any]]] = {}
         self._open_jobs_base_cache: dict[Optional[str], list[dict[str, Any]]] = {}
         self._listed_firms_cache: dict[tuple[int, Optional[str]], list[dict[str, Any]]] = {}
+        self._public_listings_snapshot: list[dict[str, Any]] | None = None
+        self._public_firm_finance = int(self.config.get("engine_semantics_version") or 2) >= FIRM_FINANCE_SEMANTICS_VERSION
         self._bank_views_cache: dict[tuple[str, Optional[int], Optional[str]], list[dict[str, Any]]] = {}
         self._metrics_snapshot_cache: dict[int, dict[str, Any]] = {}
         self._insurance_offer_cache: dict[Optional[str], Optional[dict[str, Any]]] = {}
@@ -125,6 +129,7 @@ class WorldState:
         self._goods_offers_cache.clear()
         self._open_jobs_base_cache.clear()
         self._listed_firms_cache.clear()
+        self._public_listings_snapshot = None
         self._bank_views_cache.clear()
         self._metrics_snapshot_cache.clear()
         self._insurance_offer_cache.clear()
@@ -150,12 +155,16 @@ class WorldState:
         cohort_ids: Optional[Iterable[int]] = None,
         business_control_table: str = "firms",
         business_control_column: str = "founder_agent_id",
-        semantics_version: int = 2,
+        semantics_version: int | None = None,
         include_memories: bool = True,
     ) -> None:
         """Bulk-load the tick's shared and per-agent state in one SQL pass."""
+        if semantics_version is None:
+            configured = int(self.config.get("engine_semantics_version") or 2)
+            semantics_version = configured if configured >= FIRM_FINANCE_SEMANTICS_VERSION else 2
         if not self.enabled:
             self.invalidate()
+            self._public_firm_finance = semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION
             return
         tick = int(tick)
         self.invalidate()
@@ -167,6 +176,9 @@ class WorldState:
         narrow_cohort = cohort_list is not None and 0 < len(cohort_list) <= 400
         self.cohort_agent_ids = set(cohort_list) if narrow_cohort else None
         with s.transaction_lock():
+            self._public_firm_finance = semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION
+            if self._public_firm_finance:
+                self._public_listings_snapshot = public_listings(s, tick)
             # 1. Latest metric per name (SQLite bare-column MAX() avoids sorting all rows)
             self.latest_metrics = {
                 str(name): float(value)
@@ -990,6 +1002,12 @@ class WorldState:
         cached = self._listed_firms_cache.get(key)
         if cached is not None:
             return cached
+        if self._public_firm_finance:
+            snapshots = (self._public_listings_snapshot if self.tick == int(tick) and self._public_listings_snapshot is not None
+                         else public_listings(self.store, tick))
+            out = [row for row in snapshots if currency_code is None or row["currency_code"] == currency_code]
+            self._listed_firms_cache[key] = self.pin_shared_section(out)
+            return out
         out = []
         for f in self.firms_ordered:
             if f["status"] != "listed":

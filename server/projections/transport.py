@@ -91,7 +91,8 @@ def projection_delta_message(
 
 
 def recovery_messages(store, *, after_cursor: int, limit: int = 250) -> list[dict]:
-    current = current_cursor(store)
+    as_of_tick = store.committed_tick
+    current = current_cursor(store, as_of_tick)
     if int(after_cursor) > current:
         return [{
             "type": "error", "code": "cursor_ahead",
@@ -99,9 +100,9 @@ def recovery_messages(store, *, after_cursor: int, limit: int = 250) -> list[dic
         }]
     if int(after_cursor) == current:
         return [{
-            "type": "heartbeat", "tick": int(store.tick), "event_cursor": current,
+            "type": "heartbeat", "tick": as_of_tick, "event_cursor": current,
         }]
-    data = build_backfill(store, after_cursor=int(after_cursor), limit=limit)
+    data = build_backfill(store, after_cursor=int(after_cursor), limit=limit, as_of_tick=as_of_tick)
     if data["truncated"]:
         return [{
             "type": "projection_invalidated", "reason": "backfill_truncated",

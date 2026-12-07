@@ -1,0 +1,3 @@
+# Opt-in public disclosure and recorded securities information contract.
+extends: bank-funding-rehearsal.yaml
+engine_semantics_version: 26

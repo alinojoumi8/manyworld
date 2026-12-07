@@ -80,6 +80,7 @@ def wire_core_institutions(
         store,
         economy.ledger,
         circuit_breaker_drop=float(cb) if cb else None,
+        engine_semantics_version=semantics,
     )
     economy.bank = Bank(
         store,
@@ -115,7 +116,7 @@ def wire_core_institutions(
         config.get("government"),
         engine_semantics_version=semantics,
     )
-    economy.vc = VentureCapital(store, economy.ledger)
+    economy.vc = VentureCapital(store, economy.ledger, engine_semantics_version=semantics)
     economy.legal = LegalInstitution(store, economy.ledger, config.get("legal"))
     economy.regions = RegionalEconomy(
         store,
@@ -128,7 +129,8 @@ def wire_core_institutions(
     )
     economy.regions.world_state = economy.world_state
     economy.startups = StartupLifecycle(
-        store, economy.ledger, economy.legal, config.get("startup")
+        store, economy.ledger, economy.legal, config.get("startup"),
+        engine_semantics_version=semantics,
     )
     economy.information = InformationEconomy(
         store,

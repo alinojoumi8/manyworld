@@ -17,6 +17,8 @@ from dataclasses import asdict
 from typing import Optional
 
 from engine.core import Economy
+from engine.firm_finance import public_listings
+from engine.semantics import FIRM_FINANCE_SEMANTICS_VERSION
 from engine.keyed_random import policy_seed
 from engine.legal import DECISION_ROLES
 from engine.semantics import semantics_version
@@ -262,6 +264,14 @@ class ContextBuilder:
             if firm:
                 ctx["my_firm"] = self._firm_view(
                     firm, tick, recovery_settings_at_tick=recovery)
+                if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+                    ctx["firm_finance_rules"] = True
+                if (self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION
+                        and firm["status"] == "listed" and self.e.legal.controls(int(agent_row["id"]), "firm", int(firm["id"]))):
+                    last = self.store.scalar("SELECT MAX(tick) FROM firm_disclosures WHERE firm_id=? AND tick<?", (firm["id"], tick))
+                    if last is None or tick - last >= 30:
+                        ctx["firm_disclosure_action"] = {"type": "publish_disclosure", "firm_id": int(firm["id"]),
+                                                         "disclosure_type": "earnings", "lookback_ticks": 30}
                 ctx["firm_applications"] = self._firm_applications(
                     int(firm["id"]), include_posted_wage=recovery is not None,
                     actionable_only=recovery is not None,
@@ -1262,6 +1272,8 @@ class ContextBuilder:
         ws = self._ws(tick)
         if ws is not None:
             return ws.listed_firms(tick, currency_code)
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+            return public_listings(self.store, tick, currency_code)
         out = []
         currency_clause = " AND currency_code=?" if currency_code is not None else ""
         params = (currency_code,) if currency_code is not None else ()
@@ -1956,6 +1968,10 @@ class ContextBuilder:
             and tick >= activation_tick
         )
 
+        operating_term = (
+            "AND EXISTS (SELECT 1 FROM firms f WHERE f.id=ts.firm_id AND f.status IN ('private','listed')) "
+            if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION else "")
+        operating_merger = self._operating_merger_filter()
         if role == "vc_partner":
             closeable = self.store.query_one(
                 "SELECT ts.id FROM term_sheets ts WHERE ts.investor_agent_id=? "
@@ -1963,7 +1979,7 @@ class ContextBuilder:
                 "AND EXISTS (SELECT 1 FROM due_diligence_checks dd "
                 "WHERE dd.term_sheet_id=ts.id AND dd.status IN ('pass','qualified')) "
                 "AND NOT EXISTS (SELECT 1 FROM funding_rounds fr WHERE fr.term_sheet_id=ts.id) "
-                "ORDER BY ts.id LIMIT 1",
+                + operating_term + "ORDER BY ts.id LIMIT 1",
                 (actor_id, str(fund_currency or "USD"), int(fund_cash)))
             if closeable:
                 eligible.append({"type": "close_funding_round",
@@ -2017,12 +2033,12 @@ class ContextBuilder:
                                  "term_sheet_id": int(offered["id"])})
             else:
                 target_deal = self.store.query_one(
-                    "SELECT id FROM mergers WHERE target_firm_id=? "
-                    "AND status='proposed' ORDER BY id LIMIT 1", (firm_id,))
+                    "SELECT id FROM mergers m WHERE target_firm_id=? "
+                    "AND status='proposed' " + operating_merger + "ORDER BY id LIMIT 1", (firm_id,))
                 closeable_deal = self.store.query_one(
-                    "SELECT id FROM mergers WHERE acquirer_firm_id=? "
+                    "SELECT id FROM mergers m WHERE acquirer_firm_id=? "
                     "AND status IN ('approved','approved_with_remedy') "
-                    "ORDER BY id LIMIT 1", (firm_id,))
+                    + operating_merger + "ORDER BY id LIMIT 1", (firm_id,))
                 has_closed_financing = bool(self.store.query_one(
                     "SELECT 1 FROM funding_rounds WHERE firm_id=? "
                     "AND status='closed' LIMIT 1", (firm_id,)))
@@ -2093,6 +2109,12 @@ class ContextBuilder:
         return {"eligible_actions": eligible,
                 "rule": "copy at most one supplied action exactly"}
 
+    def _operating_merger_filter(self) -> str:
+        if self.engine_semantics_version < FIRM_FINANCE_SEMANTICS_VERSION:
+            return ""
+        return ("AND EXISTS (SELECT 1 FROM firms a WHERE a.id=m.acquirer_firm_id AND a.status IN ('private','listed')) "
+                "AND EXISTS (SELECT 1 FROM firms t WHERE t.id=m.target_firm_id AND t.status IN ('private','listed')) ")
+
     def _autonomous_merger_action(
         self, firm, tick: int, settings: dict,
     ) -> Optional[dict]:
@@ -2102,11 +2124,42 @@ class ContextBuilder:
         if tick - int(firm["founded_tick"] or 0) < minimum_age:
             return None
         if self.store.query_one(
-            "SELECT 1 FROM mergers WHERE status NOT IN ('closed','challenged') "
-            "AND (acquirer_firm_id=? OR target_firm_id=?) LIMIT 1",
+            "SELECT 1 FROM mergers m WHERE status NOT IN ('closed','challenged') "
+            "AND (acquirer_firm_id=? OR target_firm_id=?) " + self._operating_merger_filter() + "LIMIT 1",
             (firm_id, firm_id),
         ):
             return None
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+            if firm["status"] not in {"private", "listed"}:
+                return None
+            # An acquirer can use its own wallet, but cannot rank or price
+            # another issuer by its private current cash. Use only completed
+            # publication facts for prepared consideration in this version.
+            target = self.store.query_one(
+                "SELECT f.id,f.currency_code,json_extract(d.facts_json,'$.cash_cents') cash_cents "
+                "FROM firms f JOIN agents founder ON founder.id=f.founder_agent_id AND founder.alive=1 "
+                "JOIN firm_disclosures d ON d.id=(SELECT x.id FROM firm_disclosures x WHERE x.firm_id=f.id "
+                "AND x.tick<=? AND x.period_start_tick>=0 AND x.period_end_tick BETWEEN x.period_start_tick AND x.tick "
+                "ORDER BY x.tick DESC,x.id DESC LIMIT 1) "
+                "WHERE f.id<>? AND lower(f.sector)=lower(?) AND f.status IN ('private','listed') "
+                "AND f.currency_code=? AND json_type(d.facts_json,'$.cash_cents')='integer' "
+                "AND json_extract(d.facts_json,'$.cash_cents')>=0 "
+                "AND NOT EXISTS (SELECT 1 FROM mergers m WHERE m.status NOT IN ('closed','challenged') "
+                "AND (m.acquirer_firm_id=f.id OR m.target_firm_id=f.id) " + self._operating_merger_filter() + ") "
+                "ORDER BY cash_cents,f.id LIMIT 1",
+                (min(tick - 1, self.store.committed_tick), firm_id, str(firm["sector"]), str(firm["currency_code"] or "USD")))
+            if target is None:
+                return None
+            own_cash = self.e.ledger.balance(int(firm["account_id"]))
+            maximum_share_bps = max(1, min(10_000, int(settings.get("maximum_merger_cash_share_bps", 4_000))))
+            premium_bps = max(0, int(settings.get("merger_premium_bps", 1_000)))
+            price = max(1, (max(1, int(target["cash_cents"])) * (10_000 + premium_bps)) // 10_000)
+            if price > (own_cash * maximum_share_bps) // 10_000:
+                return None
+            return {"type": "propose_merger", "acquirer_firm_id": firm_id,
+                    "target_firm_id": int(target["id"]), "price_cents": price,
+                    "currency_code": str(target["currency_code"] or "USD"),
+                    "metadata": {"source": "published_cash_consolidation"}}
         leader = self.store.query_one(
             "SELECT f.id,a.balance_cents FROM firms f "
             "JOIN accounts a ON a.id=f.account_id "
@@ -2129,7 +2182,7 @@ class ContextBuilder:
             "AND f.status IN ('private','listed') AND f.currency_code=? "
             "AND NOT EXISTS (SELECT 1 FROM mergers m "
             "WHERE m.status NOT IN ('closed','challenged') "
-            "AND (m.acquirer_firm_id=f.id OR m.target_firm_id=f.id)) "
+            "AND (m.acquirer_firm_id=f.id OR m.target_firm_id=f.id) " + self._operating_merger_filter() + ") "
             "ORDER BY a.balance_cents,f.id LIMIT 1",
             (
                 firm_id,
@@ -2166,8 +2219,9 @@ class ContextBuilder:
                 "f.founded_tick AS founded_tick, fa.currency_code AS firm_currency "
                 "FROM pitches p JOIN firms f ON f.id=p.firm_id "
                 "JOIN accounts fa ON fa.id=f.account_id "
-                "WHERE p.status='pending' AND fa.currency_code=? ORDER BY p.id",
-                (fund_currency,)):
+                "WHERE p.status='pending' AND fa.currency_code=? "
+                + ("AND f.status='private' " if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION else "")
+                + "ORDER BY p.id", (fund_currency,)):
             firm_id = int(p["firm_id"])
             revenue_30 = int(self.store.scalar(
                 "SELECT COALESCE(SUM(json_extract(payload_json,'$.total_cents')),0) FROM events "
@@ -2533,9 +2587,14 @@ class ContextBuilder:
                          + _compact_json(context["ipo_offerings"], 10))
         listed = context.get("listed_firms", [])
         if listed:
-            lines.append("[LISTED FIRMS — COPY firm_id; last_price IS HISTORICAL; "
-                         "VALUE YOUR limit_price FROM FUNDAMENTALS] "
-                         + _compact_json(listed, 12))
+            heading = ("[LISTED FIRMS — PRIOR-DAY PUBLIC DISCLOSURES AND EXECUTIONS ONLY; "
+                       "NULL MEANS UNOBSERVED; CASH PER SHARE IS NOT FAIR VALUE] "
+                       if "information_boundary_tick" in listed[0] else
+                       "[LISTED FIRMS — COPY firm_id; last_price IS HISTORICAL; VALUE YOUR limit_price FROM FUNDAMENTALS] ")
+            lines.append(heading + _compact_json(listed, 12))
+        if context.get("firm_disclosure_action"):
+            lines.append("[OPTIONAL PUBLIC FIRM DISCLOSURE — ENGINE DERIVES FACTS; NO FREE-TEXT CLAIMS] "
+                         + json.dumps(context["firm_disclosure_action"], separators=(",", ":")))
         if context.get("portfolio_day"):
             lines.append("[PORTFOLIO REVIEW DUE] If you hold listed shares, consider a "
                          "sell limit; if you have cash, consider a buy limit. Choose your "

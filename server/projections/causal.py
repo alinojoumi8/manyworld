@@ -4,7 +4,7 @@ from __future__ import annotations
 from causal import CausalLinkService
 from communications.policy import CommunicationPolicy, MessageField, Principal
 from engine.store import load_json
-from .decisions import observer_event_payload
+from .decisions import observer_event_payload, redact_firm_finance_action_result
 from .education import (PRIVATE_ACTION_TYPES, PRIVATE_EVENT_TYPES, HOUSING_PRIVATE_ACTION_TYPES,
                         is_private_housing_event, private_action_receipt)
 
@@ -27,10 +27,33 @@ def _housing_private_node(store, kind, object_id):
     return False
 
 
+def _firm_finance_private_node(store, kind, object_id):
+    if kind != "ledger_transaction":
+        return False
+    transaction = store.query_one("SELECT kind,tick FROM transactions WHERE id=?", (object_id,))
+    if transaction is None or transaction["kind"] not in {"vc_investment", "equity_trade", "merger_close"}:
+        return False
+    event_kind = {"vc_investment": "vc_funded", "equity_trade": "trade",
+                  "merger_close": "merger_closed"}[transaction["kind"]]
+    predicate = (
+        "kind=? AND json_extract(payload_json,'$.transaction_id')=? "
+        "AND (kind='vc_funded' OR (kind='trade' AND json_type(payload_json,'$.trade_id') IS NOT NULL) "
+        "OR (kind='merger_closed' AND (json_type(payload_json,'$.ownership_frontiers') IS NOT NULL "
+        "OR json_type(payload_json,'$.settlement_payouts') IS NOT NULL "
+        "OR json_type(payload_json,'$.closing_shares') IS NOT NULL)))")
+    # Normal receipts share the settlement tick. A damaged finance receipt
+    # can still carry a private marker; retain the conservative fallback only
+    # for these three kinds, never search the journal for unrelated ledger legs.
+    return bool(store.scalar(
+        f"SELECT 1 FROM events WHERE tick=? AND {predicate} LIMIT 1",
+        (transaction["tick"], event_kind, object_id)) or store.scalar(
+        f"SELECT 1 FROM events WHERE {predicate} LIMIT 1", (event_kind, object_id)))
+
+
 def _node_allowed(store, policy, principal, node: dict, as_of_tick: int) -> bool:
     kind = str(node["kind"])
     object_id = int(node["id"])
-    if _housing_private_node(store, kind, object_id):
+    if _housing_private_node(store, kind, object_id) or _firm_finance_private_node(store, kind, object_id):
         return False
     if kind == "message":
         return policy.can_read_field(
@@ -73,6 +96,7 @@ def _semantic_row(
             "FROM action_proposals WHERE id=?", (object_id,))
         if row:
             result = load_json(row["result_json"], None)
+            result = redact_firm_finance_action_result(store, row["action_type"], result)
             if row["action_type"] in PRIVATE_ACTION_TYPES:
                 _, result = private_action_receipt(row["action_type"], result)
             base.update({
@@ -208,8 +232,8 @@ def build_causal_projection(
     authorities: tuple[str, ...] = (),
     truth_audit=None,
 ) -> dict:
-    if _housing_private_node(store, kind, object_id):
-        # A denied housing root must not disclose its adjacent actor or contract.
+    if _housing_private_node(store, kind, object_id) or _firm_finance_private_node(store, kind, object_id):
+        # A denied private root must not disclose adjacent evidence.
         return {"root": None, "nodes": [], "edges": [], "semantic_rows": [], "cycles": [], "truncated": False}
     raw = CausalLinkService(store).neighborhood(kind, object_id, depth=int(depth))
     policy = CommunicationPolicy(store, truth_audit=truth_audit)
@@ -291,6 +315,10 @@ def build_causal_projection(
             continue
         if authorities and str(row["authority"]) not in authorities:
             continue
+        provenance = load_json(row["provenance_json"], {}) or {}
+        if isinstance(provenance, dict) and "action_result" in provenance:
+            provenance = {**provenance, "action_result": redact_firm_finance_action_result(
+                store, provenance.get("action_type"), provenance["action_result"])}
         edge = {
             "id": int(row["id"]),
             "source": {"kind": str(row["source_kind"]), "id": str(row["source_id"])},
@@ -299,7 +327,7 @@ def build_causal_projection(
             "authority": str(row["authority"]),
             "confidence": float(row["confidence"]),
             "method": row["method"],
-            "provenance": load_json(row["provenance_json"], {}) or {},
+            "provenance": provenance,
             "evidence": load_json(row["evidence_json"], {}) or {},
         }
         edges.append(edge)

@@ -14,6 +14,8 @@ from typing import Optional
 
 from .ledger import Ledger, Leg, SYS_COMMODITY, SYS_GOV
 from .store import Store, load_json
+from .semantics import FIRM_FINANCE_SEMANTICS_VERSION
+from .firm_finance import cancel_open_ipo_books
 
 DEFAULT_PRODUCT = {
     "product": "goods",
@@ -146,10 +148,11 @@ class Firms:
             region_id=region_id, currency_code=currency)
         self.store.execute("UPDATE accounts SET owner_id=? WHERE id=?", (firm_id, acct_id))
         # Founder capitalises the firm from personal funds.
+        opening_transaction = None
         if opening_capital_cents > 0:
             founder_acct = self.ledger.agent_checking_id(founder_agent_id)
             if founder_acct and self.ledger.balance(founder_acct) >= opening_capital_cents:
-                self.ledger.transfer(tick, founder_acct, acct_id, opening_capital_cents,
+                opening_transaction = self.ledger.transfer(tick, founder_acct, acct_id, opening_capital_cents,
                                      kind="equity_investment", memo=f"found {name}")
         self.store.insert("shares", firm_id=firm_id, holder_type="agent",
                           holder_id=founder_agent_id, qty=shares)
@@ -157,7 +160,9 @@ class Firms:
             self.store.insert("share_movements", tick=tick, firm_id=firm_id,
                 from_holder_type=None, from_holder_id=None, to_holder_type="agent",
                 to_holder_id=founder_agent_id, qty=shares, movement_type="founder_issuance",
-                reference_type="firm", reference_id=firm_id, amount_cents=0)
+                reference_type="firm", reference_id=firm_id,
+                amount_cents=opening_capital_cents if opening_transaction is not None and self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION else 0,
+                **({"transaction_id": opening_transaction} if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION else {}))
         event_payload = {
             "firm_id": firm_id, "name": name, "sector": sector,
             "founder_agent_id": founder_agent_id}
@@ -597,6 +602,8 @@ class Firms:
         self.store.execute(
             "UPDATE orders SET status='cancelled' WHERE firm_id=? AND status IN ('open','partial')",
             (firm_id,))
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+            cancel_open_ipo_books(self.store, firm_id, tick)
         self.store.update("firms", firm_id, status="bankrupt", bankrupt_tick=tick,
                           shares_outstanding=0)
         self._invalidate_firm_cache(firm_id)

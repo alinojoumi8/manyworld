@@ -24,7 +24,7 @@ def canonical_json(value: Any) -> str:
 
 
 def resolve_tick(store, requested: str | int | None) -> int:
-    current = int(store.tick)
+    current = store.committed_tick
     if requested is None or requested == "live":
         return current
     try:
@@ -38,7 +38,7 @@ def resolve_tick(store, requested: str | int | None) -> int:
 
 def current_cursor(store, as_of_tick: int | None = None) -> int:
     if as_of_tick is None:
-        as_of_tick = int(store.tick)
+        as_of_tick = store.committed_tick
     return int(store.scalar(
         "SELECT COALESCE(MAX(cursor),0) FROM projection_commits WHERE tick<=?",
         (int(as_of_tick),), default=0) or 0)

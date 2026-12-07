@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from engine.actions import ActionExecutor
-from engine.semantics import semantics_version
+from engine.semantics import FIRM_FINANCE_SEMANTICS_VERSION, semantics_version
 from engine.store import Store, load_json, open_read_only_connection
 from engine.local_participation import departed_after, is_local
 from .citizen_actions import action_spec, citizen_world_action_types
@@ -773,6 +773,8 @@ class ParticipantService:
             elif action["type"] == "propose_household_move":
                 label = f"Propose household move to region {action['destination_region_id']}"
             items.append(exact_action(action, label, f"household-{index}"))
+        if ctx.get("firm_disclosure_action"):
+            items.append(exact_action(ctx["firm_disclosure_action"], "Publish recorded firm financials", "earnings"))
         if firm:
             firm_id = int(firm["firm_id"])
             firm_items = [
@@ -1099,9 +1101,18 @@ class ParticipantService:
         self.store.execute(
             "UPDATE participant_actions SET status=?,result_json=?,executed_at=? WHERE id=?",
             (status, json.dumps(results), _utcnow(), int(action_id)))
+        action = load_json(row["action_json"], {})
+        public_results = results
+        if (self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION
+                and action.get("type") in {"publish_disclosure", "close_merger"}):
+            # The participant's private receipt retains the raw executor result.
+            # Its public completion event is status-only, including before commit.
+            public_results = [{k: v for k, v in result.items()
+                               if k in {"ok", "reason", "status", "disclosure_id", "merger_id"}}
+                              for result in results]
         self.store.log_event(
             tick, f"participant_action_{status}",
             {"participant_action_id": int(action_id), "agent_id": int(row["agent_id"]),
-             "action": load_json(row["action_json"], {}), "results": results},
+             "action": action, "results": public_results},
             phase="EXECUTION", subject_type="agent", subject_id=int(row["agent_id"]),
             importance=1.5 if ok else 1.0)

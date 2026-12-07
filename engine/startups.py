@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from typing import Any
 
-from .ledger import Leg, Ledger
+from .firm_finance import firm_cash_flow, cancel_open_ipo_books
+from .semantics import FIRM_FINANCE_SEMANTICS_VERSION
+from .ledger import Leg, Ledger, SYS_GOV
 from .legal import LegalInstitution
 from .store import Store
 
@@ -16,11 +19,12 @@ TRADER_ARCHETYPES = ("retail", "fundamental", "momentum", "institutional", "mark
 
 class StartupLifecycle:
     def __init__(self, store: Store, ledger: Ledger, legal: LegalInstitution,
-                 config: dict | None = None):
+                 config: dict | None = None, *, engine_semantics_version: int = 2):
         self.store = store
         self.ledger = ledger
         self.legal = legal
         self.config = config or {}
+        self.engine_semantics_version = engine_semantics_version
         competition = self.config.get("competition", {})
         self.hhi_threshold = float(competition.get("hhi_threshold", 1800.0))
         self.delta_threshold = float(competition.get("delta_threshold", 100.0))
@@ -48,6 +52,14 @@ class StartupLifecycle:
             return {"ok": False, "reason": "investor must propose its own term sheet"}
         if (actor["role"] or "") not in {"vc_partner", "investor"}:
             return {"ok": False, "reason": "only an investor may propose a term sheet"}
+        currency = str(proposal.get("currency_code", "USD")).upper()
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+            source = self.ledger.agent_checking_id(investor)
+            units = [self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (aid,))
+                     for aid in (source, firm["account_id"])]
+            currency = str(proposal.get("currency_code", units[1])).upper()
+            if any(unit != currency for unit in units):
+                return {"ok": False, "reason": "funding currency must match investor and issuer settlement accounts"}
         instrument = str(proposal.get("instrument_type", "preferred_equity"))
         amount = int(proposal.get("amount_cents", 0))
         equity_bps = proposal.get("equity_bps")
@@ -60,7 +72,7 @@ class StartupLifecycle:
         sheet_id = self.store.insert(
             "term_sheets", tick=tick, firm_id=firm_id, proposer_agent_id=actor_id,
             investor_agent_id=investor, instrument_type=instrument, amount_cents=amount,
-            currency_code=str(proposal.get("currency_code", "USD")).upper(),
+            currency_code=currency,
             pre_money_cents=proposal.get("pre_money_cents"),
             valuation_cap_cents=proposal.get("valuation_cap_cents"),
             discount_bps=proposal.get("discount_bps"), equity_bps=equity_bps,
@@ -169,10 +181,16 @@ class StartupLifecycle:
         if not diligence or diligence["status"] not in {"pass", "qualified"}:
             return {"ok": False, "reason": "completed due diligence required"}
         firm = self.store.query_one("SELECT * FROM firms WHERE id=?", (sheet["firm_id"],))
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION and (not firm or firm["status"] not in {"private", "listed"}):
+            return {"ok": False, "reason": "firm is no longer operating"}
         investor_acct = self.ledger.agent_checking_id(actor_id)
         amount = int(sheet["amount_cents"])
         if investor_acct is None or self.ledger.balance(investor_acct) < amount:
             return {"ok": False, "reason": "investor has insufficient funds"}
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION and any(
+                self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (aid,)) != sheet["currency_code"]
+                for aid in (investor_acct, firm["account_id"])):
+            return {"ok": False, "reason": "funding currency must match investor and issuer settlement accounts"}
         outstanding = int(firm["shares_outstanding"])
         equity_bps = int(sheet["equity_bps"] or 0)
         if sheet["instrument_type"] == "convertible":
@@ -261,6 +279,12 @@ class StartupLifecycle:
         if not self.legal.controls(actor_id, "firm", firm_id):
             return {"ok": False, "reason": "actor does not control firm"}
         firm = self.store.query_one("SELECT * FROM firms WHERE id=?", (firm_id,))
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+            if firm["status"] not in {"private", "listed"}:
+                return {"ok": False, "reason": "firm is no longer operating"}
+            active = self.store.active_tick
+            if active is None or tick != active:
+                return {"ok": False, "reason": "disclosure requires the current execution tick"}
         start = max(0, tick - max(1, lookback_ticks) + 1)
         sales = self.store.query(
             "SELECT id, json_extract(payload_json,'$.total_cents') AS total FROM events "
@@ -283,17 +307,26 @@ class StartupLifecycle:
                 "AND ((claimant_type='firm' AND claimant_id=?) OR (respondent_type='firm' AND respondent_id=?))",
                 (firm_id, firm_id), default=0)),
         }
-        disclosure_id = self.store.insert(
-            "firm_disclosures", tick=tick, firm_id=firm_id,
-            disclosure_type=str(disclosure_type)[:60], period_start_tick=start, period_end_tick=tick,
-            facts_json=json.dumps(facts, sort_keys=True),
-            source_event_ids_json=json.dumps([int(row["id"]) for row in sales]),
-            published_by_agent_id=actor_id)
-        self.store.log_event(tick, "firm_disclosure_published", {
-            "disclosure_id": disclosure_id, "firm_id": firm_id,
-            "disclosure_type": disclosure_type, "facts": facts,
-            "source_event_ids": [int(row["id"]) for row in sales]}, phase="EXECUTION",
-            subject_type="firm", subject_id=firm_id, importance=2.5)
+        provenance = {}
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+            frontier = int(self.store.scalar("SELECT COALESCE(MAX(id),0) FROM ledger_entries WHERE account_id=? AND tick<=?", (firm["account_id"], tick)))
+            facts.update(firm_cash_flow(self.store, int(firm["account_id"]), start, tick,
+                                        ledger_frontier=frontier))
+            facts["cash_cents"] = facts["closing_cash_cents"]
+            provenance["ledger_entry_frontier"] = frontier
+        stored_type = str(disclosure_type)[:60]
+        with self.store.savepoint("firm_disclosure_publish") if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION else nullcontext():
+            disclosure_id = self.store.insert(
+                "firm_disclosures", tick=tick, firm_id=firm_id,
+                disclosure_type=stored_type, period_start_tick=start, period_end_tick=tick,
+                facts_json=json.dumps(facts, sort_keys=True),
+                source_event_ids_json=json.dumps([int(row["id"]) for row in sales]),
+                published_by_agent_id=actor_id)
+            self.store.log_event(tick, "firm_disclosure_published", {
+                "disclosure_id": disclosure_id, "firm_id": firm_id,
+                "disclosure_type": stored_type if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION else disclosure_type, "facts": facts,
+                "source_event_ids": [int(row["id"]) for row in sales], **provenance}, phase="EXECUTION",
+                subject_type="firm", subject_id=firm_id, importance=2.5)
         return {"ok": True, "disclosure_id": disclosure_id, "facts": facts}
 
     def license_ip(self, tick: int, actor_id: int, license_data: dict[str, Any]) -> dict[str, Any]:
@@ -338,10 +371,18 @@ class StartupLifecycle:
             "SELECT id, status FROM firms WHERE id IN (?,?) ORDER BY id", (acquirer, target))
         if len(firms) != 2 or any(row["status"] in {"bankrupt", "acquired"} for row in firms):
             return {"ok": False, "reason": "both firms must be operating"}
+        currency = str(proposal.get("currency_code", "USD")).upper()
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+            currencies = [self.store.scalar("SELECT a.currency_code FROM firms f JOIN accounts a ON a.id=f.account_id WHERE f.id=?", (fid,))
+                          for fid in (acquirer, target)]
+            source_currency = currencies[0]
+            currency = str(proposal.get("currency_code", source_currency)).upper()
+            if any(unit != currency for unit in currencies):
+                return {"ok": False, "reason": "merger currency must match both firms' settlement accounts"}
         merger_id = self.store.insert(
             "mergers", proposed_tick=tick, acquirer_firm_id=acquirer, target_firm_id=target,
             proposer_agent_id=actor_id, consideration_type="cash", price_cents=price,
-            currency_code=str(proposal.get("currency_code", "USD")).upper(), status="proposed",
+            currency_code=currency, status="proposed",
             agreement_contract_id=proposal.get("agreement_contract_id"),
             metadata_json=json.dumps(proposal.get("metadata", {}), sort_keys=True))
         self.store.log_event(tick, "merger_proposed", {"merger_id": merger_id,
@@ -436,38 +477,80 @@ class StartupLifecycle:
             return {"ok": False, "reason": "actor does not control acquirer"}
         acquirer = self.store.query_one("SELECT * FROM firms WHERE id=?", (acquirer_id,))
         target = self.store.query_one("SELECT * FROM firms WHERE id=?", (target_id,))
+        modern = self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION
+        if modern and (acquirer["status"] not in {"private", "listed"} or target["status"] not in {"private", "listed"}):
+            return {"ok": False, "reason": "both firms must still be operating"}
         price = int(merger["price_cents"])
         source = int(acquirer["account_id"])
+        target_account = int(target["account_id"])
+        currency = merger["currency_code"]
+        if modern and any(self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (aid,)) != currency
+                          for aid in (source, target_account)):
+            return {"ok": False, "reason": "merger currency must match both firms' settlement accounts"}
         if self.ledger.balance(source) < price:
             return {"ok": False, "reason": "acquirer cannot fund consideration"}
-        holders = self.store.query("SELECT * FROM shares WHERE firm_id=? AND qty>0 ORDER BY id", (target_id,))
+        holder_order = "holder_type,holder_id" if modern else "id"
+        holders = self.store.query(f"SELECT * FROM shares WHERE firm_id=? AND qty>0 ORDER BY {holder_order}", (target_id,))
         total_shares = sum(int(row["qty"]) for row in holders)
-        target_account = int(target["account_id"])
+        if modern and (total_shares <= 0 or total_shares != target["shares_outstanding"] or not self.cap_table_reconciles(target_id)):
+            return {"ok": False, "reason": "target ownership does not reconcile"}
         legs = [Leg(source, -price, "cash merger consideration")]
         allocated = 0
+        payouts = []
         for index, holder in enumerate(holders):
             amount = price - allocated if index == len(holders) - 1 else price * int(holder["qty"]) // max(1, total_shares)
-            account = self._holder_account(holder) or target_account
+            account = self._holder_account(holder, currency if modern else None)
+            if modern and account is None:
+                return {"ok": False, "reason": "target holder lacks a settlement account"}
+            account = account or target_account
+            if modern and self.store.scalar("SELECT currency_code FROM accounts WHERE id=?", (account,)) != currency:
+                return {"ok": False, "reason": "merger currency must match holder settlement accounts"}
+            payouts.append({"holder_type": holder["holder_type"], "holder_id": holder["holder_id"],
+                            "quantity": holder["qty"], "account_id": account, "amount_cents": amount})
             legs.append(Leg(account, amount, f"target shares {holder['qty']}"))
             allocated += amount
         if not holders:
             legs.append(Leg(target_account, price, "target consideration"))
-        txn_id = self.ledger.post(tick, "merger_close", legs, memo=f"merger {merger_id}")
-        self.store.update("firms", target_id, status="acquired", bankrupt_tick=None)
-        self.store.execute("UPDATE ip_assets SET firm_id=? WHERE firm_id=?", (acquirer_id, target_id))
-        self.store.update("mergers", merger_id, status="closed", closed_tick=tick)
-        self.store.log_event(tick, "merger_closed", {"merger_id": merger_id,
-            "acquirer_firm_id": acquirer_id, "target_firm_id": target_id,
-            "price_cents": price, "transaction_id": txn_id}, phase="EXECUTION",
-            subject_type="merger", subject_id=merger_id, importance=4.5)
-        return {"ok": True, "merger_id": merger_id, "transaction_id": txn_id, "status": "closed"}
+        frontiers = ({table: int(self.store.scalar(f"SELECT COALESCE(MAX(id),0) FROM {table}"))
+                      for table in ("share_movements", "funding_rounds", "trades")} if modern else {})
+        with self.store.savepoint("firm_merger_close") if modern else nullcontext():
+            if modern:
+                legs.extend(self.ledger.deposit_settlement_legs(
+                    source, [(p["account_id"], p["amount_cents"]) for p in payouts]))
+            txn_id = self.ledger.post(tick, "merger_close", legs, memo=f"merger {merger_id}")
+            self.store.update("firms", target_id, status="acquired", bankrupt_tick=None)
+            if modern:
+                self.store.execute("UPDATE orders SET status='cancelled' WHERE firm_id=? AND status IN ('open','partial')", (target_id,))
+                cancel_open_ipo_books(self.store, target_id, tick)
+            self.store.execute("UPDATE ip_assets SET firm_id=? WHERE firm_id=?", (acquirer_id, target_id))
+            self.store.update("mergers", merger_id, status="closed", closed_tick=tick)
+            self.store.log_event(tick, "merger_closed", {"merger_id": merger_id,
+                "acquirer_firm_id": acquirer_id, "target_firm_id": target_id,
+                "price_cents": price, "transaction_id": txn_id,
+                **({"settlement_payouts": payouts, "closing_shares": total_shares,
+                    "ownership_frontiers": frontiers} if modern else {})}, phase="EXECUTION",
+                subject_type="merger", subject_id=merger_id, importance=4.5)
+            return {"ok": True, "merger_id": merger_id, "transaction_id": txn_id, "status": "closed"}
 
-    def _holder_account(self, holder) -> int | None:
+
+    def _holder_account(self, holder, currency: str | None = None) -> int | None:
         if holder["holder_type"] == "agent":
-            return self.ledger.agent_checking_id(int(holder["holder_id"]))
+            agent_id = int(holder["holder_id"])
+            primary = self.ledger.agent_checking_id(agent_id)
+            if currency is None:
+                return primary
+            return self.store.scalar(
+                "SELECT id FROM accounts WHERE owner_type='agent' AND owner_id=? AND currency_code=? "
+                "AND kind IN ('checking','savings','fx') "
+                "ORDER BY CASE WHEN id=? THEN 0 WHEN kind='checking' THEN 1 ELSE 2 END,id LIMIT 1",
+                (agent_id, currency, primary))
         if holder["holder_type"] == "firm":
             value = self.store.scalar("SELECT account_id FROM firms WHERE id=?", (holder["holder_id"],))
             return int(value) if value is not None else None
+        if currency is not None and (holder["holder_type"], holder["holder_id"]) == ("system", 0):
+            # Existing estate escheat beneficiary: the local government treasury.
+            return self.store.scalar("SELECT id FROM accounts WHERE owner_type='system' AND label=? AND currency_code=?",
+                                     (SYS_GOV, currency))
         return None
 
     # ------------------------------------------------------------------ market participants
