@@ -557,7 +557,12 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
                 from contextlib import closing
                 from engine.store import open_read_only_connection
                 with closing(open_read_only_connection(store.path)) as reader:
+                    reader.execute("BEGIN")
+                    if reader.execute("SELECT active_tick FROM run_meta WHERE id=1").fetchone()[0] is not None:
+                        raise HTTPException(status_code=409, detail="entity detail available after the day commits")
                     row = reader.execute(sql, (int(object_id),)).fetchone()
+            elif store.active_tick is not None:
+                raise HTTPException(status_code=409, detail="entity detail available after the day commits")
             elif as_of_tick != store.tick:
                 raise HTTPException(
                     status_code=409,

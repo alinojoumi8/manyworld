@@ -548,6 +548,8 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
                 raise ValueError("merger holder settlement account ownership mismatch")
         if dict(recorded) != {key: qty for key, qty in closing_positions.items() if qty}:
             raise ValueError("merger payouts do not match ownership at closing frontier")
+        if list(recorded) != sorted(key for key, qty in closing_positions.items() if qty):
+            raise ValueError("merger payout order differs from canonical closing holder order")
         allocated = 0
         for index, payout in enumerate(payouts):
             expected = merger["price_cents"] - allocated if index == len(payouts) - 1 else merger["price_cents"] * payout["quantity"] // closing_shares

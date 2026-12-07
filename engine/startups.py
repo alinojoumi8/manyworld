@@ -489,7 +489,8 @@ class StartupLifecycle:
             return {"ok": False, "reason": "merger currency must match both firms' settlement accounts"}
         if self.ledger.balance(source) < price:
             return {"ok": False, "reason": "acquirer cannot fund consideration"}
-        holders = self.store.query("SELECT * FROM shares WHERE firm_id=? AND qty>0 ORDER BY id", (target_id,))
+        holder_order = "holder_type,holder_id" if modern else "id"
+        holders = self.store.query(f"SELECT * FROM shares WHERE firm_id=? AND qty>0 ORDER BY {holder_order}", (target_id,))
         total_shares = sum(int(row["qty"]) for row in holders)
         if modern and (total_shares <= 0 or total_shares != target["shares_outstanding"] or not self.cap_table_reconciles(target_id)):
             return {"ok": False, "reason": "target ownership does not reconcile"}

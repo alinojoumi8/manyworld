@@ -1914,6 +1914,66 @@ def test_live_entity_detail_uses_committed_snapshot_during_day_batch(world):
         assert client.get("/api/v2/entities/firm/1").json()["data"]["inventory"] == prior+1
 
 
+@pytest.mark.parametrize("price", [3, 1000])
+def test_merger_rounding_uses_reconstructible_holder_order(world, price):
+    import json
+    e, s = world.economy, world.store
+    owner = e.business_control.operator_at(1)
+    acquirer = e.business_control.operator_at(2)
+    # Existing float holders were created after the founder, but canonical
+    # holder identity rather than mutable share-row order owns rounding.
+    original = s.query("SELECT holder_type,holder_id,qty FROM shares WHERE firm_id=1 AND qty>0 ORDER BY id")
+    order = sorted((p["holder_type"], p["holder_id"]) for p in original)
+    assert len(order) > 1
+    merger = e.startups.propose_merger(1, acquirer, {"acquirer_firm_id":2,"target_firm_id":1,"price_cents":price})["merger_id"]
+    assert e.startups.approve_merger(1, owner, merger)["ok"]
+    s.update("mergers", merger, status="approved")
+    assert e.startups.close_merger(2, acquirer, merger)["ok"]
+    s.set_meta(tick=2)
+    event = s.query_one("SELECT id,payload_json FROM events WHERE kind='merger_closed'")
+    payload = json.loads(event["payload_json"])
+    payouts = payload["settlement_payouts"]
+    assert [(p["holder_type"],p["holder_id"]) for p in payouts] == order
+    quantities = {(p["holder_type"],p["holder_id"]):p["qty"] for p in original}
+    total = sum(quantities.values())
+    amounts = [price * quantities[key] // total for key in order[:-1]]
+    amounts.append(price - sum(amounts))
+    assert [p["amount_cents"] for p in payouts] == amounts
+    assert firm_finance_receipt(s,1,2)["terminal_reconciled"]
+    # Even a reordering with identical integer payouts must not certify a
+    # different ordering contract for this disposable research fixture.
+    payload["settlement_payouts"] = list(reversed(payouts))
+    s.update("events",event["id"],payload_json=json.dumps(payload))
+    with pytest.raises(ValueError,match="merger payout order"):
+        firm_finance_receipt(s,1,2)
+
+
+def test_phase_committed_entity_is_not_a_completed_day_snapshot(world):
+    import asyncio
+    from fastapi.testclient import TestClient
+    from server.app import create_app
+    s = world.store
+    with TestClient(create_app(world)) as client:
+        result = asyncio.run(world.step(pause_after_phase=world.phases[0]))
+        assert result["paused"] == "phase_boundary"
+        assert s.tick == 0 and s.active_tick == 1 and not s.conn.in_transaction
+        for tick in ("live", "0"):
+            assert client.get(f"/api/v2/entities/firm/1?tick={tick}").status_code == 409
+        # A resumed batch also cannot manufacture a completed-day snapshot
+        # from a database whose committed frontier is itself a partial day.
+        batch = s.begin_write_batch("resumed_partial_day")
+        try:
+            assert client.get("/api/v2/entities/firm/1").status_code == 409
+        finally:
+            s.end_write_batch(batch)
+        resumed = client.post("/api/run/step")
+        assert resumed.status_code == 200, resumed.text
+        assert s.tick == 1 and s.active_tick is None
+        response = client.get("/api/v2/entities/firm/1")
+        assert response.status_code == 200
+        assert response.json()["data"]["inventory"] == s.scalar("SELECT inventory FROM firms WHERE id=1")
+
+
 def test_construction_work_turn_excludes_optional_disclosure():
     from agents.policies import founder_decision
     work = {"type":"perform_construction_work","project_id":1}

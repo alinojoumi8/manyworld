@@ -90,6 +90,9 @@ it does not fabricate missing history. Replay of those legacy records is unchang
 A tracked persisted day batch reads its actual committed database snapshot,
 not tentative writer rows. In-memory write batches cannot provide a separate
 committed snapshot and reject receipt requests until release or rollback.
+Mutable entity details likewise require an available completed-day snapshot;
+when individual phases have committed, the endpoint returns 409 until the
+day finishes rather than assigning those rows to the prior day.
 A partially persisted active-day diagnostic without a
 separate completed-day snapshot does not certify mutable terminal balances:
 acceptance requires a committed snapshot with `terminal_reconciled=True`. The private receipt is not a public API or model
@@ -113,7 +116,9 @@ dated ownership movements after extinguishment are rejected.
 historical snapshots still include the earlier security. The existing cash
 merger closes the target listing, cancels resting orders and open IPO commitments, verifies the target
 cap table and records exact holder-level consideration/rounding and ownership
-journal frontiers with the balanced same-currency cash transaction. Cross-bank
+journal frontiers with the balanced same-currency cash transaction. Holders
+are ordered by type and ID, with the final holder receiving the rounding
+remainder; the receipt independently reconstructs that order. Cross-bank
 deposit payouts settle reserves and, if required by the ledger guard, clearing
 payables in that same transaction. The receipt reconstructs available reserves
 immediately before the recorded settlement; it does not accept an arbitrary
