@@ -304,6 +304,7 @@ def test_context_cache_and_typed_menu_use_same_public_facts(world):
 
 
 def test_primary_ipo_cash_and_dilution_are_dated(world):
+    import json
     w = world
     e, s = w.economy, w.store
     issuer = e.business_control.operator_at(2)
@@ -326,6 +327,12 @@ def test_primary_ipo_cash_and_dilution_are_dated(world):
     assert all(row["firm_id"] != 2 for row in public_listings(s, 32))
     assert firm_finance_receipt(s, 2, 31)["shares_outstanding"] == before["shares_outstanding"]
     assert e.ledger.reconcile()[0]
+    event=s.query_one("SELECT id,payload_json FROM events WHERE kind='ipo' AND json_extract(payload_json,'$.offering_id')=?", (offering,))
+    payload=json.loads(event["payload_json"]);payload["shares_sold"]+=1
+    s.update("events",event["id"],payload_json=json.dumps(payload))
+    with pytest.raises(ValueError,match="IPO event differs"):
+        firm_finance_receipt(s,2,32)
+    s.update("events",event["id"],payload_json=event["payload_json"])
     s.update("ipo_offerings", offering, clearing_price_cents=121)
     with pytest.raises(ValueError, match="IPO allocation reference"):
         firm_finance_receipt(s, 2, 32)
@@ -657,6 +664,7 @@ def test_merger_replay_ignores_intervening_offline_report(tmp_path):
 
 
 def test_founder_only_publication_choice_and_funding_round(world):
+    import json
     from copy import deepcopy
     from agents.decision_candidates import compile_candidates
     from agents.domain_options import options_for
@@ -721,6 +729,12 @@ def test_founder_only_publication_choice_and_funding_round(world):
     assert receipt["cash_flow"]["operating_inflow_cents"] == before["cash_flow"]["operating_inflow_cents"]
     assert receipt["public_listing"] is None
     assert e.ledger.reconcile()[0]
+    event=s.query_one("SELECT id,payload_json FROM events WHERE kind='funding_round_closed'")
+    payload=json.loads(event["payload_json"]);payload["amount_cents"]+=1
+    s.update("events",event["id"],payload_json=json.dumps(payload))
+    with pytest.raises(ValueError,match="primary issuance event differs"):
+        firm_finance_receipt(s,2,2)
+    s.update("events",event["id"],payload_json=event["payload_json"])
     s.update("funding_rounds", close["funding_round_id"], currency_code="EUR")
     with pytest.raises(ValueError, match="primary funding currency"):
         firm_finance_receipt(s, 2, 2)
@@ -1209,6 +1223,9 @@ def test_world_state_effective_version_and_currency_reads_share_hydrated_boundar
     cached.hydrate(2, semantics_version=26)
     all_listings = cached.listed_firms(2)
     assert all_listings == public_listings(w.store, 2)
+    disabled = WorldState(w.store, {"world_state": {"enabled":False}})
+    disabled.hydrate(2, semantics_version=26)
+    assert not disabled.valid and disabled.listed_firms(2) == all_listings
     legacy = WorldState(w.store, {"engine_semantics_version": 26})
     legacy.hydrate(2, semantics_version=25)
     assert "cash" in legacy.listed_firms(2)[0] and "disclosure" not in legacy.listed_firms(2)[0]
@@ -2358,6 +2375,12 @@ def test_estate_unlisted_sale_event_must_precede_same_day_bankruptcy(estate_case
     config=json.loads(s.get_meta()["config_json"]);config["engine_semantics_version"]=26
     s.set_meta(tick=3,config_json=json.dumps(config))
     assert firm_finance_receipt(s,c.firm,3)["shares_outstanding"]==0
+    sale=s.query_one("SELECT id,payload_json FROM events WHERE kind='estate_unlisted_sold'")
+    payload=json.loads(sale["payload_json"]);payload["amount_cents"]+=1
+    s.update("events",sale["id"],payload_json=json.dumps(payload))
+    with pytest.raises(ValueError,match="estate sale event differs"):
+        firm_finance_receipt(s,c.firm,3)
+    s.update("events",sale["id"],payload_json=sale["payload_json"])
     bankruptcy=s.query_one("SELECT id,payload_json,subject_type,subject_id FROM events WHERE kind='bankruptcy' AND json_extract(payload_json,'$.firm_id')=?",(c.firm,))
     s.update("events",marker,kind="bankruptcy",payload_json=bankruptcy["payload_json"],subject_type=bankruptcy["subject_type"],subject_id=bankruptcy["subject_id"])
     s.execute("DELETE FROM events WHERE id=?", (bankruptcy["id"],))
@@ -2386,6 +2409,10 @@ def test_backfill_page_and_envelope_share_selected_boundary(world,monkeypatch):
         result=response.json()
         assert result["tick"]==1
         assert [r["tick"] for r in result["data"]["commits"]]==[1]
+        cursor=result["event_cursor"]
+        assert cursor==result["data"]["commits"][-1]["event_cursor"]
+        next_page=client.get(f"/api/v2/backfill?after={cursor}").json()
+        assert next_page["tick"]==2 and [r["tick"] for r in next_page["data"]["commits"]]==[2]
 
 
 @pytest.mark.parametrize("rollback",[False,True])
@@ -2498,3 +2525,111 @@ def test_receipt_requires_explicit_underwriting_contract_not_legacy_cash_loan(tm
             firm_finance_receipt(s,1,1)
     finally:
         w.close()
+
+
+@pytest.mark.parametrize("instrument",["preferred_equity","convertible","vc"])
+def test_primary_issuance_quantity_must_match_recorded_equity_terms(world,instrument):
+    import json
+    e,s=world.economy,world.store
+    owner=e.business_control.operator_at(2)
+    investor=s.scalar("SELECT id FROM agents WHERE role='vc_partner'")
+    initial=e.firms.get(2)["shares_outstanding"]
+    if instrument=="vc":
+        pitch=e.vc.pitch(1,owner,2,10000,"Declared VC funding")
+        result=e.vc.fund(2,pitch,investor,10000,2000)
+        event_kind="vc_funded"
+        bps=2000
+    else:
+        terms={"firm_id":2,"instrument_type":instrument,"amount_cents":10000}
+        if instrument=="convertible":
+            terms["valuation_cap_cents"]=30000
+            bps=2500
+        else:
+            terms.update(equity_bps=2000,pre_money_cents=40000)
+            bps=2000
+        sheet=e.startups.propose_term_sheet(1,investor,terms)["term_sheet_id"]
+        assert e.startups.accept_term_sheet(1,owner,sheet)["ok"]
+        lawyer=s.scalar("SELECT id FROM agents WHERE role='lawyer'")
+        assert e.startups.run_due_diligence(1,lawyer,sheet)["ok"]
+        result=e.startups.close_funding_round(2,investor,sheet)
+        event_kind="funding_round_closed"
+    assert result["ok"]
+    s.set_meta(tick=2)
+    issued=max(1,round(initial*bps/(10000-bps)))
+    assert result["shares_issued"]==issued
+    assert firm_finance_receipt(s,2,2)["shares_outstanding"]==initial+issued
+    # All mutable quantities and event quantities agree, but contradict terms.
+    e.exchange._adjust_shares(2,"agent",investor,7)
+    s.update("firms",2,shares_outstanding=initial+issued+7)
+    if instrument=="vc":
+        s.update("pitches",pitch,shares_issued=issued+7)
+    else:
+        s.update("funding_rounds",result["funding_round_id"],shares_issued=issued+7)
+    event=s.query_one("SELECT id,payload_json FROM events WHERE kind=?", (event_kind,))
+    payload=json.loads(event["payload_json"]);payload["shares_issued"]=issued+7
+    s.update("events",event["id"],payload_json=json.dumps(payload))
+    with pytest.raises(ValueError,match="issued shares differ from recorded funding equity terms"):
+        firm_finance_receipt(s,2,2)
+
+
+@pytest.mark.parametrize("rollback",[False,True])
+def test_in_memory_writer_batch_has_explicit_receipt_boundary(rollback):
+    from pathlib import Path
+    w=_open(Path(":memory:"),load_config("runs/firm-finance-rehearsal.yaml"))
+    try:
+        e,s=w.economy,w.store
+        _,buyer,account=_actors(w)
+        e.ledger.transfer(1,e.ledger.agent_checking_id(buyer),account,30000,kind="goods_purchase")
+        bank=s.scalar("SELECT bank_id FROM accounts WHERE id=?", (account,))
+        assert e.bank.disburse_loan(2,bank,"firm",1,LoanTerms(10000,0,30),collateral={"cash":1000})
+        s.set_meta(tick=2)
+        assert firm_finance_receipt(s,1,2)["active_principal_cents"]==10000
+        batch=s.begin_write_batch("memory_day")
+        try:
+            s.set_meta(active_tick=32)
+            e.bank.process_due_loans(32)
+            s.set_meta(tick=32,active_tick=None)
+            with pytest.raises(ValueError,match="unavailable during in-memory write batch"):
+                firm_finance_receipt(s,1,2)
+        finally:
+            s.end_write_batch(batch,rollback=rollback)
+        expected=10000 if rollback else 0
+        assert firm_finance_receipt(s,1,s.tick)["active_principal_cents"]==expected
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("hosted",[False,True])
+def test_participant_merger_status_and_history_hide_private_settlement_refs(world,hosted):
+    import json
+    from fastapi.testclient import TestClient
+    from agents.participant import ParticipantService
+    from server.app import create_app
+    e,s=world.economy,world.store
+    owner=e.business_control.operator_at(1)
+    acquirer=e.business_control.operator_at(2)
+    merger=e.startups.propose_merger(0,acquirer,{"acquirer_firm_id":2,"target_firm_id":1,"price_cents":10000})["merger_id"]
+    assert e.startups.approve_merger(0,owner,merger)["ok"]
+    s.update("mergers",merger,status="approved")
+    world.runtime.ctx.config.setdefault("entrepreneurship",{}).update(enabled=True,activation_tick=0)
+    config={**world.config,"participant_mode":{"enabled":True}}
+    config.pop("acceptance",None)
+    service=ParticipantService(s,world.runtime.ctx,config)
+    world.runtime.participant=service
+    service.acquire(acquirer,0,running=False)
+    descriptor=next(v for v in service.action_catalog(acquirer) if v["type"]=="close_merger")
+    service.queue_action(0,descriptor["action"],running=False)
+    row=s.query_one("SELECT id,action_json FROM participant_actions WHERE status='queued'")
+    with TestClient(create_app(world,hosted_safe=hosted)) as client:
+        batch=s.begin_write_batch("participant_merger")
+        try:
+            s.set_meta(active_tick=1)
+            result=ActionExecutor(e).execute_action(1,acquirer,json.loads(row["action_json"]))
+            assert result["ok"] and result["transaction_id"]
+            service.complete(row["id"],[result],1)
+            assert json.loads(s.scalar("SELECT result_json FROM participant_actions WHERE id=?",(row["id"],)))==[result]
+            expected=[{"ok":True,"merger_id":merger,"status":"closed"}]
+            assert client.get("/api/participant").json()["last_result"]["result"]==expected
+            assert client.get(f"/api/participant/history?agent_id={acquirer}").json()["items"][0]["result"]==expected
+        finally:
+            s.end_write_batch(batch)

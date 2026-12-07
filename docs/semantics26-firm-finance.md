@@ -87,8 +87,10 @@ An upgraded fork retains its original historical payloads. The private receipt
 requires complete versioned finance evidence for the issuer and will reject
 inherited records that lack it (for example, pre-26 merger ownership frontiers);
 it does not fabricate missing history. Replay of those legacy records is unchanged.
-A tracked day batch reads its actual committed database snapshot, not
-tentative writer rows. A partially persisted active-day diagnostic without a
+A tracked persisted day batch reads its actual committed database snapshot,
+not tentative writer rows. In-memory write batches cannot provide a separate
+committed snapshot and reject receipt requests until release or rollback.
+A partially persisted active-day diagnostic without a
 separate completed-day snapshot does not certify mutable terminal balances:
 acceptance requires a committed snapshot with `terminal_reconciled=True`. The private receipt is not a public API or model
 input. Read a recorded database
@@ -102,7 +104,10 @@ reconciliation check, not proof against a coherently falsified frontier.
 
 IPO allocation reconciles issued quantity times clearing price to the issuer's
 ledger proceeds. Startup funding terms and recorded settlement must agree
-on currency; a retired issuer cannot close an accepted funding round.
+on currency; issued shares must also match the recorded equity/convertible
+formula and the pre-issuance outstanding shares in common event order.
+The same equity ratio check applies to VC issuance. A retired issuer cannot
+close an accepted funding round.
 Bankruptcy extinguishes shares and cancels open orders and unclosed IPO commitments;
 dated ownership movements after extinguishment are rejected.
 historical snapshots still include the earlier security. The existing cash

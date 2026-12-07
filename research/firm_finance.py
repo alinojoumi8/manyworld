@@ -173,16 +173,17 @@ def firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         if store.conn.in_transaction and not store.read_only:
             if getattr(store, "_batch_start_tick", None) is None:
                 raise ValueError("firm receipt requires a tracked committed boundary")
-            if store.path != ":memory:":
-                # A tracked writer batch can contain later mutable balances.
-                # Read the actual committed WAL snapshot, not the writer's
-                # tentative loan/cap-table/order rows.
-                reader = Store(store.path, read_only=True)
-                try:
-                    with reader.savepoint("read_firm_finance_receipt"):
-                        return _firm_finance_receipt(reader, firm_id, tick)
-                finally:
-                    reader.close()
+            if store.path == ":memory:":
+                raise ValueError("committed receipt unavailable during in-memory write batch")
+            # A tracked writer batch can contain later mutable balances.
+            # Read the actual committed WAL snapshot, not the writer's
+            # tentative loan/cap-table/order rows.
+            reader = Store(store.path, read_only=True)
+            try:
+                with reader.savepoint("read_firm_finance_receipt"):
+                    return _firm_finance_receipt(reader, firm_id, tick)
+            finally:
+                reader.close()
         with store.savepoint("read_firm_finance_receipt"):
             return _firm_finance_receipt(store, firm_id, tick)
 
@@ -206,6 +207,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     closing_day_journals = {True: defaultdict(list), False: defaultdict(list)}
     closing_event_order = {True: {}, False: {}}
     closing_positions = defaultdict(int)
+    issuance_journal = []
     mergers = store.query("SELECT id,closed_tick,price_cents,currency_code,acquirer_firm_id FROM mergers WHERE target_firm_id=? AND closed_tick<=? ORDER BY closed_tick,id", (firm_id, tick))
     if len(mergers) > 1:
         raise ValueError("target has multiple dated merger closings")
@@ -259,19 +261,33 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
                 primary_event = ("ipo", "$.offering_id", offering)
             elif row["movement_type"] == "estate_unlisted_sale":
                 sale_event = store.query_one(
-                    "SELECT e.id,e.tick,e.kind FROM estate_unlisted_sales s JOIN events e ON e.id=s.event_id "
+                    "SELECT e.id,e.tick,e.kind,e.payload_json,s.actor_id,s.lot_id FROM estate_unlisted_sales s JOIN events e ON e.id=s.event_id "
                     "WHERE s.movement_id=? AND json_extract(e.payload_json,'$.movement_id')=?",
                     (row["id"], row["id"]))
                 if sale_event is None or (sale_event["tick"], sale_event["kind"]) != (row["tick"], "estate_unlisted_sold"):
                     raise ValueError("estate sale lacks matching dated event")
+                payload = load_json(sale_event["payload_json"], {})
+                expected = {"bid_id": row["reference_id"], "firm_id": firm_id, "qty": row["qty"],
+                            "amount_cents": row["amount_cents"], "transaction_id": row["transaction_id"],
+                            "buyer_agent_id": row["to_holder_id"], "actor_id": sale_event["actor_id"],
+                            "lot_id": sale_event["lot_id"], "currency_code": firm["currency_code"]}
+                if any(payload.get(key) != value for key, value in expected.items()):
+                    raise ValueError("estate sale event differs from recorded settlement")
                 return sale_event["id"]
         if primary_event:
             kind, key, identity = primary_event
             dated = store.query(
-                "SELECT id FROM events WHERE tick=? AND kind=? AND json_extract(payload_json,'$.firm_id')=? "
+                "SELECT id,payload_json FROM events WHERE tick=? AND kind=? AND json_extract(payload_json,'$.firm_id')=? "
                 "AND json_extract(payload_json,?)=?", (row["tick"], kind, firm_id, key, identity))
             if len(dated) != 1:
                 raise ValueError("primary issuance lacks matching dated event")
+            payload = load_json(dated[0]["payload_json"], {})
+            expected = ({"term_sheet_id": row["term_sheet_id"], "shares_issued": row["shares_issued"],
+                         "amount_cents": row["amount_cents"], "instrument_type": row["round_type"]}
+                        if table == "funding_rounds" else
+                        {"founder_agent_id": row["to_holder_id"]} if kind == "company_founded" else {})
+            if any(payload.get(key) != value for key, value in expected.items()):
+                raise ValueError("primary issuance event differs from recorded terms")
             return dated[0]["id"]
         return None
 
@@ -280,7 +296,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             order[(table, len(journals[table]))] = event_id
         journals[table].append(updates)
 
-    def accumulate(table, row, updates, event_id=None):
+    def accumulate(table, row, updates, event_id=None, equity_bps=None):
         if firm["bankrupt_tick"] is not None and row["tick"] > firm["bankrupt_tick"]:
             raise ValueError("ownership movement after bankruptcy extinguishment")
         if event_id is None:
@@ -291,6 +307,11 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
                      else "estate sale" if table == "share_movements" and row["movement_type"] == "estate_unlisted_sale"
                      else "primary issuance")
             raise ValueError(f"{label} after bankruptcy extinguishment")
+        total_issued = sum(delta for _, delta in updates)
+        if total_issued > 0:
+            if event_id is None:
+                raise ValueError("primary issuance lacks dated event")
+            issuance_journal.append((row["tick"], event_id, total_issued, equity_bps))
         append_journal(daily_journals[row["tick"]], daily_event_order[row["tick"]], table, updates, event_id)
         before_close = False
         if merger:
@@ -374,7 +395,13 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         claim_primary(r["transaction_id"], r["tick"], "startup_funding", r["amount_cents"], r["investor_agent_id"], r["currency_code"])
         if r["shares_issued"] <= 0:
             raise ValueError("funding round must issue positive shares")
-        accumulate("funding_rounds", r, [(("agent", r["investor_agent_id"]), r["shares_issued"])])
+        equity_bps = int(sheet["equity_bps"] or 0)
+        if sheet["instrument_type"] == "convertible":
+            cap = max(1, int(sheet["valuation_cap_cents"] or r["amount_cents"]))
+            equity_bps = min(9000, max(1, round(r["amount_cents"] * 10000 / (cap + r["amount_cents"]))))
+        if not 0 < equity_bps < 10000:
+            raise ValueError("invalid recorded primary funding equity terms")
+        accumulate("funding_rounds", r, [(("agent", r["investor_agent_id"]), r["shares_issued"])], equity_bps=equity_bps)
         actions.append({"source": f"funding_rounds:{r['id']}", "tick": r["tick"], "kind": "primary_funding", "quantity": r["shares_issued"], "amount_cents": r["amount_cents"]})
     for r in store.query("SELECT id,tick,payload_json FROM events WHERE kind='vc_funded' AND tick<=? "
                          "AND json_extract(payload_json,'$.firm_id')=? ORDER BY id", (tick, firm_id)):
@@ -382,8 +409,21 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         claim_primary(p.get("transaction_id"), r["tick"], "vc_investment", p["amount_cents"], p["vc_agent_id"])
         if p["shares_issued"] <= 0:
             raise ValueError("VC round must issue positive shares")
-        accumulate("events", r, [(("agent", p["vc_agent_id"]), p["shares_issued"])])
+        equity_bps = p.get("equity_bps")
+        if type(equity_bps) is not int or not 0 < equity_bps < 10000:
+            raise ValueError("invalid recorded VC equity terms")
+        accumulate("events", r, [(("agent", p["vc_agent_id"]), p["shares_issued"])], equity_bps=equity_bps)
         actions.append({"source": f"events:{r['id']}", "tick": r["tick"], "kind": "vc_issuance", "quantity": p["shares_issued"], "amount_cents": p["amount_cents"]})
+    # All changes to outstanding supply have linked issuance events.
+    # Transfers and estate succession net to zero, so the common event
+    # order determines the exact outstanding denominator before each round.
+    outstanding = 0
+    for _, _, quantity, equity_bps in sorted(issuance_journal, key=lambda record: record[:2]):
+        if equity_bps is not None:
+            expected = max(1, round(outstanding * equity_bps / (10000 - equity_bps)))
+            if quantity != expected:
+                raise ValueError("issued shares differ from recorded funding equity terms")
+        outstanding += quantity
     actual_primary = {r["txn_id"] for r in store.query("SELECT DISTINCT l.txn_id,t.kind FROM ledger_entries l JOIN transactions t ON t.id=l.txn_id WHERE l.account_id=? AND l.tick<=?", (account, tick)) if r["kind"] in EQUITY_FUNDING_KINDS}
     if actual_primary != primary_transactions:
         raise ValueError("primary funding cash has no matching share issuance")
@@ -466,7 +506,14 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         filled = order["qty"] - order["qty_remaining"]
         if not 0 <= filled <= order["qty"] or order_fills[order_id] > filled or (terminal and order_fills[order_id] != filled):
             raise ValueError("share-trade journal does not reconcile to recorded order fills")
-    ipo = store.query_one("SELECT id,closed_tick,shares_sold,proceeds_cents FROM ipo_offerings WHERE firm_id=? AND closed_tick<=? AND shares_sold>0", (firm_id, tick))
+    ipo = store.query_one("SELECT * FROM ipo_offerings WHERE firm_id=? AND closed_tick<=? AND shares_sold>0", (firm_id, tick))
+    if ipo:
+        rows = store.query("SELECT payload_json FROM events WHERE kind='ipo' AND tick=? "
+                           "AND json_extract(payload_json,'$.offering_id')=?", (ipo["closed_tick"], ipo["id"]))
+        expected = {key: ipo[key] for key in ("firm_id", "issuer_agent_id", "shares_offered", "shares_sold",
+                                              "clearing_price_cents", "proceeds_cents")}
+        if len(rows) != 1 or any(load_json(rows[0]["payload_json"], {}).get(key) != value for key, value in expected.items()):
+            raise ValueError("IPO event differs from recorded offering")
     if (ipo_shares, ipo_cash) != ((ipo["shares_sold"], ipo["proceeds_cents"]) if ipo else (0, 0)):
         raise ValueError("IPO book does not reconcile to issued shares and proceeds")
     daily_positions = Counter()

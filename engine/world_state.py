@@ -159,13 +159,14 @@ class WorldState:
         include_memories: bool = True,
     ) -> None:
         """Bulk-load the tick's shared and per-agent state in one SQL pass."""
-        if not self.enabled:
-            self.invalidate()
-            return
-        tick = int(tick)
         if semantics_version is None:
             configured = int(self.config.get("engine_semantics_version") or 2)
             semantics_version = configured if configured >= FIRM_FINANCE_SEMANTICS_VERSION else 2
+        if not self.enabled:
+            self.invalidate()
+            self._public_firm_finance = semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION
+            return
+        tick = int(tick)
         self.invalidate()
         self.tick = tick
         self.version += 1
