@@ -31,9 +31,11 @@ def _firm_finance_private_node(store, kind, object_id):
     if kind != "ledger_transaction":
         return False
     return bool(store.scalar(
-        "SELECT 1 FROM events WHERE kind='merger_closed' "
+        "SELECT 1 FROM events WHERE kind IN ('vc_funded','trade','merger_closed') "
         "AND json_extract(payload_json,'$.transaction_id')=? "
-        "AND json_type(payload_json,'$.ownership_frontiers') IS NOT NULL", (object_id,)))
+        "AND (kind='vc_funded' OR (kind='trade' AND json_type(payload_json,'$.trade_id') IS NOT NULL) "
+        "OR (kind='merger_closed' AND json_type(payload_json,'$.ownership_frontiers') IS NOT NULL)) LIMIT 1",
+        (object_id,)))
 
 
 def _node_allowed(store, policy, principal, node: dict, as_of_tick: int) -> bool:

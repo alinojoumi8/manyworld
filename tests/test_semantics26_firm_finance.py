@@ -329,6 +329,12 @@ def test_primary_ipo_cash_and_dilution_are_dated(world):
     s.update("ipo_offerings", offering, clearing_price_cents=121)
     with pytest.raises(ValueError, match="IPO allocation reference"):
         firm_finance_receipt(s, 2, 32)
+    s.update("ipo_offerings",offering,clearing_price_cents=120)
+    assert firm_finance_receipt(s,2,32)["terminal_reconciled"]
+    bid=s.scalar("SELECT id FROM ipo_bids WHERE offering_id=?", (offering,))
+    s.update("ipo_bids",bid,max_price_cents=119)
+    with pytest.raises(ValueError,match="IPO allocation reference"):
+        firm_finance_receipt(s,2,32)
 
 
 def test_disclosure_cash_flow_reconciles_to_publication_not_same_day_close(world):
@@ -1666,6 +1672,7 @@ def test_disclosure_waits_for_outer_day_batch_commit(world, hosted, rollback):
             s.set_meta(active_tick=1)
             assert ActionExecutor(w.economy).execute_action(1,owner,{"type":"publish_disclosure","firm_id":1})["ok"]
             event_id = s.scalar("SELECT id FROM events WHERE kind='firm_disclosure_published'")
+            proposal_id = s.scalar("SELECT id FROM action_proposals WHERE action_type='publish_disclosure'")
             s.set_meta(tick=1,active_tick=None)
             s.commit()  # Cannot commit until the outer savepoint releases.
             assert s.tick == 1 and s.conn.in_transaction
@@ -1678,6 +1685,7 @@ def test_disclosure_waits_for_outer_day_batch_commit(world, hosted, rollback):
             earlier = client.get(f"/api/v2/causal/{committed_event_id}").json()
             assert event_id not in {v["id"] for v in earlier["outcomes"]}
             assert client.get(f"/api/v2/causal/event/{event_id}").status_code == 404
+            assert client.get(f"/api/v2/causal/action_proposal/{proposal_id}").status_code == 404
             assert not client.get("/api/v2/events?filters=firm_disclosure_published").json()["data"]["items"]
         finally:
             s.end_write_batch(batch,rollback=rollback)
@@ -2010,6 +2018,7 @@ def test_participant_publication_completion_reports_status_not_facts(world,hoste
     config={**world.config,"participant_mode":{"enabled":True}}
     config.pop("acceptance",None)
     service=ParticipantService(s,world.runtime.ctx,config)
+    world.runtime.participant=service
     service.acquire(owner,0,running=False)
     descriptor=next(v for v in service.action_catalog(owner) if v["type"]=="publish_disclosure")
     service.queue_action(0,descriptor["action"],running=False)
@@ -2030,9 +2039,108 @@ def test_participant_publication_completion_reports_status_not_facts(world,hoste
                 return {v["id"]:v for v in client.get("/api/events?limit=500").json()}
             receipts=visible()
             assert publication not in receipts
-            assert receipts[event]["payload"]["results"]==[{"ok":True,"disclosure_id":result["disclosure_id"]}]
+            expected=[{"ok":True,"disclosure_id":result["disclosure_id"]}]
+            assert receipts[event]["payload"]["results"]==expected
             assert "facts" not in client.get(f"/api/v2/causal/{event}").json()["source_event"]["payload"]["results"][0]
+            assert client.get("/api/participant").json()["last_result"]["result"]==expected
+            assert client.get(f"/api/participant/history?agent_id={owner}").json()["items"][0]["result"]==expected
         finally:
             s.end_write_batch(batch)
         assert visible()[publication]["payload"]["facts"]==result["facts"]
         assert "facts" not in visible()[event]["payload"]["results"][0]
+
+
+def test_same_day_trade_receipt_must_precede_bankruptcy_event(world):
+    import json
+    e,s=world.economy,world.store
+    owner,buyer,_=_actors(world)
+    e.exchange.place_order(2,owner,1,"sell",1,100)
+    e.exchange.place_order(2,buyer,1,"buy",1,100)
+    assert e.exchange.match_firm(2,1)
+    e.firms.bankrupt_firm(2,1)
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s,1,2)["shares_outstanding"]==0
+    trade=s.query_one("SELECT id,payload_json FROM events WHERE kind='trade'")
+    # Actual same-day cash and ownership remain unchanged; only the recorded
+    # event now claims the trade occurred after extinguishment.
+    s.log_event(2,"trade",json.loads(trade["payload_json"]),phase="MARKET")
+    s.execute("DELETE FROM events WHERE id=?", (trade["id"],))
+    with pytest.raises(ValueError,match="trade after bankruptcy"):
+        firm_finance_receipt(s,1,2)
+
+
+def test_secondary_trade_rejects_noncanonical_offsetting_legs(world):
+    import json
+    e,s=world.economy,world.store
+    owner,buyer,_=_actors(world)
+    e.exchange.place_order(1,owner,1,"sell",1,100)
+    e.exchange.place_order(1,buyer,1,"buy",1,100)
+    assert e.exchange.match_firm(1,1)
+    s.set_meta(tick=1)
+    assert firm_finance_receipt(s,1,1)["terminal_reconciled"]
+    tx=json.loads(s.scalar("SELECT payload_json FROM events WHERE kind='trade'"))["transaction_id"]
+    wallet=e.ledger.agent_checking_id(buyer)
+    leg=dict(s.query_one("SELECT * FROM ledger_entries WHERE txn_id=? AND account_id=?", (tx,wallet)))
+    assert leg["delta_cents"]==-100
+    lid=leg.pop("id")
+    s.update("ledger_entries",lid,delta_cents=-110)
+    s.insert("ledger_entries",**{**leg,"delta_cents":10})
+    with pytest.raises(ValueError,match="settlement contract"):
+        firm_finance_receipt(s,1,1)
+
+
+def test_direct_publication_rolls_back_disclosure_when_event_write_fails(world,monkeypatch):
+    e,s=world.economy,world.store
+    owner,_,_=_actors(world)
+    original=s.log_event
+    def fail_publish(tick,kind,*args,**kwargs):
+        if kind=="firm_disclosure_published":
+            raise RuntimeError("declared publication journal failure")
+        return original(tick,kind,*args,**kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(s,"log_event",fail_publish)
+        with pytest.raises(RuntimeError,match="publication journal failure"):
+            _publish(world,1,owner)
+    assert s.scalar("SELECT COUNT(*) FROM firm_disclosures")==0
+    assert s.scalar("SELECT COUNT(*) FROM events WHERE kind='firm_disclosure_published'")==0
+    assert _publish(world,1,owner)["ok"]
+    s.set_meta(tick=1)
+    assert s.scalar("SELECT COUNT(*) FROM firm_disclosures")==1
+    assert s.scalar("SELECT COUNT(*) FROM events WHERE kind='firm_disclosure_published'")==1
+    assert firm_finance_receipt(s,1,1)["terminal_reconciled"]
+
+
+@pytest.mark.parametrize("version",[25,26])
+@pytest.mark.parametrize("hosted",[False,True])
+def test_vc_causal_settlement_refs_follow_originating_version(tmp_path,version,hosted):
+    import json
+    from fastapi.testclient import TestClient
+    from server.app import create_app
+    config=load_config("runs/firm-finance-rehearsal.yaml")
+    config["engine_semantics_version"]=version
+    w=_open(tmp_path/"world.db",config)
+    try:
+        e,s=w.economy,w.store
+        owner,_,_=_actors(w)
+        vc=s.scalar("SELECT id FROM agents WHERE role='vc_partner'")
+        firm=e.firms.found_firm(1,owner,"VC evidence issuer","services",opening_capital_cents=5000)
+        pitch=e.vc.pitch(1,owner,firm,10000,"declared financing")
+        result=ActionExecutor(e).execute_action(2,vc,{"type":"fund_pitch","pitch_id":pitch,"amount":10000,"equity_bps":2000})
+        assert result["ok"],result
+        s.set_meta(tick=2)
+        proposal=s.scalar("SELECT id FROM action_proposals WHERE action_type='fund_pitch'")
+        txn=s.scalar("SELECT id FROM transactions WHERE kind='vc_investment'")
+        event=s.query_one("SELECT id,payload_json FROM events WHERE kind='vc_funded'")
+        raw=json.loads(event["payload_json"])
+        assert ("transaction_id" in raw)==(version==26)
+        with TestClient(create_app(w,hosted_safe=hosted)) as client:
+            response=client.get(f"/api/v2/causal/action_proposal/{proposal}")
+            assert response.status_code==200
+            graph=response.json()["data"]
+            has_txn=any(n["kind"]=="ledger_transaction" and int(n["id"])==txn for n in graph["nodes"])
+            assert has_txn==(version==25)
+            receipt_edge=any(edge["evidence"].get("transaction_id")==txn for edge in graph["edges"])
+            assert receipt_edge==(version==25)
+            assert client.get(f"/api/v2/causal/ledger_transaction/{txn}").status_code==(404 if version==26 else 200)
+    finally:
+        w.close()

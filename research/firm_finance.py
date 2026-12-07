@@ -84,13 +84,11 @@ def _assert_recorded_transfer(store, legs, source_id, target_id, amount):
             or source["currency_code"] != target["currency_code"]
             or any(r["currency_code"] != source["currency_code"] for r in legs)):
         raise ValueError("invalid recorded transfer counterparties or currency")
-    totals = defaultdict(int)
-    for leg in legs:
-        totals[leg["account_id"]] += leg["delta_cents"]
-    expected = defaultdict(int, {source_id: -amount, target_id: amount})
-    for leg in _recorded_reserve_legs(store, legs[0]["txn_id"], source_id, [(target_id, amount)]):
-        expected[leg.account_id] += leg.delta_cents
-    if dict(totals) != {key: value for key, value in expected.items() if value}:
+    actual = Counter((leg["account_id"], leg["delta_cents"]) for leg in legs)
+    expected = Counter([(source_id, -amount), (target_id, amount)])
+    expected.update((leg.account_id, leg.delta_cents) for leg in
+                    _recorded_reserve_legs(store, legs[0]["txn_id"], source_id, [(target_id, amount)]))
+    if actual != expected:
         raise ValueError("recorded cash transfer does not reconcile to settlement contract")
 
 
@@ -209,7 +207,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
 
     bankrupt_tick = firm["bankrupt_tick"]
     bankruptcy_events = store.query(
-        "SELECT tick,subject_type,subject_id,payload_json FROM events WHERE kind='bankruptcy' AND tick<=? "
+        "SELECT id,tick,subject_type,subject_id,payload_json FROM events WHERE kind='bankruptcy' AND tick<=? "
         "AND (json_extract(payload_json,'$.firm_id')=? OR (subject_type='firm' AND subject_id=?))",
         (store.committed_tick, firm_id, firm_id))
     if bankrupt_tick is not None and bankrupt_tick <= store.committed_tick:
@@ -274,7 +272,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             if r["price_cents"] * qty != r["amount_cents"]:
                 raise ValueError("IPO quantity and consideration mismatch")
             claim_primary(r["transaction_id"], r["tick"], "ipo_subscription", r["amount_cents"], r["to_holder_id"])
-            if not store.scalar("SELECT 1 FROM ipo_bids b JOIN ipo_offerings i ON i.id=b.offering_id WHERE b.id=? AND i.firm_id=? AND b.bidder_agent_id=? AND b.qty_allocated=? AND i.closed_tick=? AND i.clearing_price_cents=?", (r["reference_id"], firm_id, r["to_holder_id"], qty, r["tick"], r["price_cents"])):
+            if not store.scalar("SELECT 1 FROM ipo_bids b JOIN ipo_offerings i ON i.id=b.offering_id WHERE b.id=? AND i.firm_id=? AND b.bidder_agent_id=? AND b.qty_allocated=? AND i.closed_tick=? AND i.clearing_price_cents=? AND b.max_price_cents>=i.clearing_price_cents", (r["reference_id"], firm_id, r["to_holder_id"], qty, r["tick"], r["price_cents"])):
                 raise ValueError("IPO allocation reference mismatch")
             ipo_shares += qty
             ipo_cash += r["amount_cents"]
@@ -306,7 +304,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         trade_id = payload.get("trade_id")
         if type(trade_id) is not int or trade_id in trade_receipts:
             raise ValueError("missing or duplicate share-trade receipt")
-        trade_receipts[trade_id] = (event["tick"], payload)
+        trade_receipts[trade_id] = (event["tick"], event["id"], payload)
     transaction_ids = set()
     claims = defaultdict(list)
     if trade_receipts:
@@ -336,7 +334,9 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         observed = trade_receipts.pop(r["id"], None)
         if observed is None:
             raise ValueError("missing share-trade cash receipt")
-        etick, payload = observed
+        etick, event_id, payload = observed
+        if bankrupt_tick == r["tick"] and bankruptcy_events and event_id >= bankruptcy_events[0]["id"]:
+            raise ValueError("trade after bankruptcy extinguishment")
         amount = r["qty"] * r["price_cents"]
         if etick != r["tick"] or any(payload.get(a) != r[b] for a, b in (("qty", "qty"), ("price_cents", "price_cents"), ("buyer", "buyer_id"), ("seller", "seller_id"))):
             raise ValueError("share-trade receipt differs from execution")

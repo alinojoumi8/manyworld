@@ -631,9 +631,20 @@ def create_app(world: World, *, served_ticks: int | None = None,
     def participant_error(exc: ParticipantError):
         raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
+    def participant_public_receipt(item):
+        if not item or not isinstance(item.get("result"), list):
+            return item
+        from server.projections.decisions import redact_firm_finance_action_result
+        action_type = (item.get("action") or {}).get("type")
+        return {**item, "result": [redact_firm_finance_action_result(store, action_type, result)
+                                    for result in item["result"]]}
+
     @app.get("/api/participant")
     async def participant_status():
-        return controller.participant.status(running=controller.is_running())
+        status = controller.participant.status(running=controller.is_running())
+        if status.get("last_result"):
+            status = {**status, "last_result": participant_public_receipt(status["last_result"])}
+        return status
 
     @app.get("/api/participant/history")
     async def participant_history(
@@ -642,8 +653,9 @@ def create_app(world: World, *, served_ticks: int | None = None,
         before_id: Optional[int] = Query(default=None, ge=1),
     ):
         try:
-            return controller.participant.history(
+            history = controller.participant.history(
                 agent_id, limit=limit, before_id=before_id)
+            return {**history, "items": [participant_public_receipt(item) for item in history["items"]]}
         except ParticipantError as exc:
             participant_error(exc)
 

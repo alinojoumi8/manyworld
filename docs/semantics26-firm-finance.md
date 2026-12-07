@@ -36,7 +36,10 @@ behavior. There is no new schema or change to the hash-contract-v14 table set.
   the listed-equity catalog. Public goods offers are still public offers;
   the operator/controller's existing private context does not become public.
   Observer event pages, live tick, causal views and agent action results
-  omit new private accounting links, including modern merger settlement IDs.
+  omit new private accounting links, including modern merger, VC and trade
+  settlement IDs. Participant completion events and status/history endpoints
+  likewise show publication/merger status rather than private raw results.
+  The disclosure row and publication event commit atomically.
   Uncommitted publications are not exposed by event feeds or causal lookups;
   observer action results report publication status, not the disclosure facts.
   After commit the public event and next morning listing expose the published
