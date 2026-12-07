@@ -1284,6 +1284,9 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
         source = store.query_one("SELECT * FROM events WHERE id=?", (event_id,))
         if not source:
             raise HTTPException(status_code=404, detail="event not found")
+        from .projections.decisions import uncommitted_firm_disclosure
+        if uncommitted_firm_disclosure(store, source["kind"], source["tick"], load_json(source["payload_json"], {})):
+            raise HTTPException(status_code=404, detail="event not found")
         claims = []
         for row in store.query("SELECT * FROM claims ORDER BY id"):
             refs = load_json(row["source_event_ids_json"], [])
@@ -1328,7 +1331,7 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
             if outcome["kind"] in PRIVATE_EVENT_TYPES or is_private_housing_event(outcome["kind"], outcome_payload):
                 outcome.update(subject_id=None,subject_type=None)
         for proposal in proposals:
-            if proposal["action_type"] == "close_merger":
+            if proposal["action_type"] in {"close_merger", "publish_disclosure"}:
                 raw_result = load_json(proposal["result_json"], None)
                 result = redact_firm_finance_action_result(store, proposal["action_type"], raw_result)
                 if result is not raw_result:

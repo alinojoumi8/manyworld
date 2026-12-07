@@ -182,6 +182,9 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             raise ValueError("merger requires exactly one dated closing receipt")
         receipt = receipts[0]
         merger_payload = load_json(receipt["payload_json"], {})
+        if (merger_payload.get("target_firm_id"), merger_payload.get("acquirer_firm_id"), merger_payload.get("price_cents")) != (
+                firm_id, merger["acquirer_firm_id"], merger["price_cents"]):
+            raise ValueError("merger closing event parties or consideration differ from agreement")
         frontiers = merger_payload.get("ownership_frontiers", {})
         if not isinstance(frontiers, dict) or set(frontiers) != {"share_movements", "funding_rounds", "trades"} or any(type(x) is not int or x < 0 for x in frontiers.values()):
             raise ValueError("merger lacks valid ownership frontiers")
@@ -440,7 +443,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         raise ValueError("publication receipt has no matching disclosure")
     # Credit journal: principal is distinct from cash payments plus interest.
     loans = {r["id"]: r for r in store.query(
-        "SELECT l.id,l.principal_cents,l.origin_tick,l.bank_id,b.reserve_account_id,b.equity_account_id,b.currency_code bank_currency_code "
+        "SELECT l.id,l.principal_cents,l.origin_tick,l.bank_id,l.status,b.reserve_account_id,b.equity_account_id,b.currency_code bank_currency_code "
         "FROM loans l JOIN banks b ON b.id=l.bank_id WHERE l.borrower_type='firm' "
         "AND l.borrower_id=? AND l.origin_tick<=? ORDER BY l.id", (firm_id, tick))}
     principal = {loan: row["principal_cents"] for loan, row in loans.items()}
@@ -538,6 +541,24 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     actual_credit = {r["txn_id"] for r in store.query("SELECT DISTINCT l.txn_id,t.kind FROM ledger_entries l JOIN transactions t ON t.id=l.txn_id WHERE l.account_id=? AND l.tick<=?", (account, tick)) if r["kind"] in DEBT_KINDS}
     if actual_credit != loan_transactions:
         raise ValueError("credit cash has no matching loan receipt")
+    # A closed current loan needs a dated terminal receipt even when this
+    # request is historical and the closure caused no borrower cash movement.
+    # Do not use mutable loan status during an uncommitted active day.
+    if meta["active_tick"] is None:
+        for loan_id, loan in loans.items():
+            if loan["status"] not in {"paid", "default"}:
+                continue
+            closures = store.query(
+                "SELECT tick,kind,payload_json FROM events WHERE tick<=? "
+                "AND json_extract(payload_json,'$.loan_id')=? AND (kind='loan_default' OR "
+                "(kind='bank_loan_payment' AND json_extract(payload_json,'$.remaining_principal_cents')=0))",
+                (meta["tick"], loan_id))
+            expected_kind = "loan_default" if loan["status"] == "default" else "bank_loan_payment"
+            if (len(closures) != 1 or closures[0]["kind"] != expected_kind
+                    or closures[0]["tick"] < loan["origin_tick"]
+                    or load_json(closures[0]["payload_json"], {}).get("bank_id") != loan["bank_id"]
+                    or (closures[0]["tick"] <= tick and closed_loans.get(loan_id) != loan["status"])):
+                raise ValueError("closed loan lacks matching dated closure evidence")
     if terminal:
         if status != firm["status"]:
             raise ValueError("committed firm status does not reconcile")

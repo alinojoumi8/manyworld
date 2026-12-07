@@ -547,6 +547,27 @@ def test_duplicate_merger_closing_receipts_reject_distinct_balanced_payments(wor
         firm_finance_receipt(s, 1, 2)
 
 
+@pytest.mark.parametrize("field,value", [("target_firm_id",3),("acquirer_firm_id",3),("price_cents",999)])
+def test_merger_closing_event_must_match_agreement(world, field, value):
+    import json
+    w = world
+    e,s = w.economy,w.store
+    owner, _, _ = _actors(w)
+    acquirer = e.business_control.operator_at(2)
+    merger = e.startups.propose_merger(1, acquirer, {"acquirer_firm_id":2,"target_firm_id":1,"price_cents":1000})["merger_id"]
+    assert e.startups.approve_merger(1, owner, merger)["ok"]
+    s.update("mergers", merger, status="approved")
+    assert e.startups.close_merger(2, acquirer, merger)["ok"]
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s, 1, 2)["terminal_reconciled"]
+    row = s.query_one("SELECT id,payload_json FROM events WHERE kind='merger_closed'")
+    payload = json.loads(row["payload_json"])
+    payload[field] = value
+    s.update("events", row["id"], payload_json=json.dumps(payload))
+    with pytest.raises(ValueError, match="closing event parties or consideration"):
+        firm_finance_receipt(s, 1, 2)
+
+
 def test_merger_frontier_cannot_use_inheritance_that_happened_after_closing(world):
     w = world
     e, s = w.economy, w.store
@@ -851,6 +872,26 @@ def test_loan_chargeoff_cannot_credit_government_instead_of_loss_sink(world):
         firm_finance_receipt(s, 1, 4)
 
 
+def test_historical_zero_recovery_default_requires_dated_closure_evidence(world):
+    import json
+    w = world
+    e,s = w.economy,w.store
+    _,other,account = _actors(w)
+    e.ledger.transfer(1, e.ledger.agent_checking_id(other), account, 30000, kind="goods_purchase")
+    bank_id = s.scalar("SELECT bank_id FROM accounts WHERE id=?", (account,))
+    assert e.bank.disburse_loan(2, bank_id, "firm", 1, LoanTerms(10000,0,30), collateral={"cash":1000})
+    e.ledger.transfer(3, account, e.ledger.system_account(SYS_EXTERNAL), e.ledger.balance(account), kind="production_input")
+    e.firms.bankrupt_firm(4, 1)
+    s.set_meta(tick=5)
+    row = s.query_one("SELECT id,payload_json FROM events WHERE kind='loan_default'")
+    assert json.loads(row["payload_json"])["recovered_cents"] == 0
+    assert firm_finance_receipt(s, 1, 3)["active_principal_cents"] == 10000
+    assert firm_finance_receipt(s, 1, 4)["active_principal_cents"] == 0
+    s.execute("DELETE FROM events WHERE id=?", (row["id"],))
+    with pytest.raises(ValueError, match="closed loan lacks matching dated closure evidence"):
+        firm_finance_receipt(s, 1, 4)
+
+
 def test_equal_chargeoffs_at_same_bank_need_distinct_default_transaction_claims(world):
     import json
     w = world
@@ -1029,12 +1070,77 @@ def test_linked_merger_action_result_redacts_new_private_provenance(world, hoste
                    if item["kind"] == "action_proposal" and str(item["id"]) == str(proposal["id"]))
         assert row["result"] == safe
     assert json.loads(s.scalar("SELECT result_json FROM action_proposals WHERE id=?", (proposal["id"],))) == raw
-    # Legacy stored action results retain their existing transaction identity.
+    # The recorded event, not a mutable configuration label, determines
+    # whether this modern result carries private settlement identity.
     from server.projections.decisions import redact_firm_finance_action_result
     config = json.loads(s.get_meta()["config_json"])
     config["engine_semantics_version"] = 25
     s.set_meta(config_json=json.dumps(config))
-    assert redact_firm_finance_action_result(s, "close_merger", raw) == raw
+    assert redact_firm_finance_action_result(s, "close_merger", raw) == safe
+
+
+def test_upgraded_fork_preserves_legacy_merger_action_result(tmp_path):
+    import hashlib,json
+    from engine.store import Store
+    from run import fork_run
+    from server.projections.decisions import redact_firm_finance_action_result
+    config = load_config("runs/firm-finance-rehearsal.yaml")
+    config["engine_semantics_version"] = 25
+    source = tmp_path/"legacy.db"
+    w = _open(source, config)
+    try:
+        e,s = w.economy,w.store
+        owner,_,_ = _actors(w)
+        acquirer = e.business_control.operator_at(2)
+        merger = e.startups.propose_merger(1, acquirer, {"acquirer_firm_id":2,"target_firm_id":1,"price_cents":1000})["merger_id"]
+        assert e.startups.approve_merger(1, owner, merger)["ok"]
+        s.update("mergers", merger, status="approved")
+        result = ActionExecutor(e).execute_action(1, acquirer, {"type":"close_merger","merger_id":merger})
+        assert result["ok"]
+        s.set_meta(tick=1)
+        s.commit()
+        assert redact_firm_finance_action_result(s, "close_merger", result) == result
+    finally:
+        w.close()
+    before = hashlib.sha256(source.read_bytes()).hexdigest()
+    fork_root = tmp_path/"forked"
+    fork = fork_run(str(source), data_dir=fork_root, upgrade_semantics=26)
+    s = Store(str(fork_root/f"{fork}.db"), read_only=True)
+    try:
+        assert json.loads(s.get_meta()["config_json"])["engine_semantics_version"] == 26
+        raw = json.loads(s.scalar("SELECT result_json FROM action_proposals WHERE action_type='close_merger'"))
+        assert raw == result and redact_firm_finance_action_result(s, "close_merger", raw) == raw
+    finally:
+        s.close()
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == before
+
+
+@pytest.mark.parametrize("hosted", [False,True])
+def test_publication_facts_only_enter_observer_events_after_commit(world, hosted):
+    from fastapi.testclient import TestClient
+    from server.app import create_app
+    from server.controller import build_tick_payload
+    w = world
+    e,s = w.economy,w.store
+    owner,_,_ = _actors(w)
+    s.set_meta(active_tick=1)
+    result = ActionExecutor(e).execute_action(1, owner, {"type":"publish_disclosure","firm_id":1})
+    assert result["ok"] and result["facts"]["cash_cents"] > 0
+    event_id = s.scalar("SELECT id FROM events WHERE kind='firm_disclosure_published'")
+    proposal = s.scalar("SELECT id FROM action_proposals WHERE action_type='publish_disclosure'")
+    assert _listing(w,1)["disclosure"] is None
+    with TestClient(create_app(w, hosted_safe=hosted)) as client:
+        output = client.get(f"/api/agents/{owner}/outputs?kind=action").json()
+        action = next(v for v in output["items"] if v["id"]==proposal)
+        assert action["result"]["ok"] and "facts" not in action["result"]
+        assert event_id not in {v["id"] for v in client.get("/api/events?limit=500").json()}
+        assert client.get(f"/api/v2/causal/{event_id}").status_code == 404
+        assert event_id not in {v["id"] for v in build_tick_payload(w,1,{})["events"]}
+        s.set_meta(tick=1,active_tick=None)
+        public = next(v for v in client.get("/api/events?limit=500").json() if v["id"]==event_id)
+        assert public["payload"]["facts"] == result["facts"] and "ledger_entry_frontier" not in public["payload"]
+        assert client.get(f"/api/v2/causal/{event_id}").json()["source_event"]["payload"] == public["payload"]
+        assert _listing(w,2)["disclosure"]["facts"] == result["facts"]
 
 
 def test_world_state_effective_version_and_currency_reads_share_hydrated_boundary(world):

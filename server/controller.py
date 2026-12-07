@@ -727,7 +727,7 @@ class RunController:
 
 def build_tick_payload(world: World, tick: int, summary: dict) -> dict:
     """Build the dashboard's current world snapshot for HTTP and WebSockets."""
-    from .projections.decisions import redact_firm_finance_provenance
+    from .projections.decisions import redact_firm_finance_provenance, uncommitted_firm_disclosure
 
     store = world.store
     metric_names = ("gdp_proxy", "cpi", "unemployment", "index", "policy_rate",
@@ -739,6 +739,7 @@ def build_tick_payload(world: World, tick: int, summary: dict) -> dict:
         for row in store.query(
             "SELECT * FROM events WHERE tick=? AND importance>=1.5 ORDER BY id DESC LIMIT 12",
             (tick,))
+        if not uncommitted_firm_disclosure(store, row["kind"], row["tick"], load_json(row["payload_json"], {}))
     ]
     news = [
         {"headline": row["headline"], "outlet": row["outlet_name"], "tone": row["tone"]}

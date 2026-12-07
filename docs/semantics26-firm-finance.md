@@ -34,6 +34,10 @@ behavior. There is no new schema or change to the hash-contract-v14 table set.
   the operator/controller's existing private context does not become public.
   Observer event pages, live tick, causal views and agent action results
   omit new private accounting links, including modern merger settlement IDs.
+  Uncommitted publications are not exposed by event feeds or causal lookups;
+  observer action results report publication status, not the disclosure facts.
+  After commit the public event and next morning listing expose the published
+  facts. An upgraded fork preserves the originating legacy event/action shape.
 
 ## Corporate actions and private research receipt
 
@@ -64,7 +68,7 @@ A missing or contradictory receipt is an
 error rather than a made-up historical balance. Historical debt reconciliation
 requires the explicit Semantics 25 bank funding contract inherited by the
 rehearsal profile, including uniquely claimed bank charge-offs to the
-currency's loss sink.
+currency's loss sink and dated closure evidence for historical noncash defaults.
 The private receipt is not a public API or model input. Read a recorded database
 without writing it using `python -m research.firm_finance --database PATH --firm-id 1 --tick 5`.
 Keep its holder-level records in private evidence storage.
@@ -89,7 +93,8 @@ using an existing same-currency wallet when a holder's primary account
 has a different currency.
 Escheated shares settle in the same-currency government treasury. The
 private receipt checks terminal firm status, requires one dated closing per
-target and one closing receipt per merger, and uses the closing event itself
+target and one closing receipt whose parties and price match the agreement,
+and uses the closing event itself
 to order preceding VC issuances,
 so an intervening operational report does not change exact economic replay.
 Ownership feasibility is checked separately before and after the recorded
