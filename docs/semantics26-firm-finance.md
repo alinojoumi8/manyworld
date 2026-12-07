@@ -63,7 +63,8 @@ rehearsal profile. The private receipt is not a public API or model input. Read 
 without writing it using `python -m research.firm_finance --database PATH --firm-id 1 --tick 5`.
 Keep its holder-level records in private evidence storage.
 Disclosure cash is reconciled to the trusted ledger-entry frontier recorded
-at publication. The journals do not independently establish the intraday
+at publication; each disclosure must match exactly one publication event.
+The journals do not independently establish the intraday
 ordering of arbitrary ledger entries against that event; this is a
 reconciliation check, not proof against a coherently falsified frontier.
 
@@ -74,7 +75,9 @@ merger closes the target listing, cancels resting orders and open IPO commitment
 cap table and records exact holder-level consideration/rounding and ownership
 journal frontiers with the balanced same-currency cash transaction. The
 proposal defaults to the acquirer's settlement currency and rejects
-mismatched firm currencies; closing rechecks both firms and every holder.
+mismatched firm currencies; closing rechecks both firms and every holder,
+using an existing same-currency wallet when a holder's primary account
+has a different currency.
 Escheated shares settle in the same-currency government treasury. The
 private receipt checks terminal firm status and requires one closing receipt per
 merger and uses the closing event itself to order preceding VC issuances,

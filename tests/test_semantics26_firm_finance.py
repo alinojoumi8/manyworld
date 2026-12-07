@@ -78,6 +78,23 @@ def test_public_disclosure_uses_prior_day_and_never_live_private_books(world):
     assert e.ledger.reconcile()[0]
 
 
+@pytest.mark.parametrize("orphan", [False,True])
+def test_publication_events_and_disclosures_match_one_to_one(world, orphan):
+    import json
+    w = world
+    s = w.store
+    owner, _, _ = _actors(w)
+    assert _publish(w, 1, owner)["ok"]
+    s.set_meta(tick=1)
+    assert firm_finance_receipt(s, 1, 1)["terminal_reconciled"]
+    payload = json.loads(s.scalar("SELECT payload_json FROM events WHERE kind='firm_disclosure_published'"))
+    if orphan:
+        payload["disclosure_id"] += 10000
+    s.log_event(1, "firm_disclosure_published", payload, subject_type="firm", subject_id=1)
+    with pytest.raises(ValueError, match="no matching disclosure" if orphan else "duplicate or invalid disclosure"):
+        firm_finance_receipt(s, 1, 1)
+
+
 def test_secondary_trade_changes_ownership_not_issuer_cash_then_delisting(world):
     w = world
     e, s = w.economy, w.store
@@ -199,6 +216,17 @@ def test_cash_credit_and_share_receipt_distinguish_operating_and_financing(world
     s.execute("UPDATE shares SET qty=qty+1 WHERE firm_id=1")
     with pytest.raises(ValueError, match="ownership"):
         firm_finance_receipt(s, 1, 32)
+
+
+def test_issuer_without_loans_still_rejects_unlinked_credit_cash(world):
+    w = world
+    e, s = w.economy, w.store
+    _, _, account = _actors(w)
+    assert firm_finance_receipt(s, 1, 0)["terminal_reconciled"]
+    e.ledger.transfer(1, e.ledger.system_account(SYS_EXTERNAL), account, 10, kind="loan_disburse")
+    s.set_meta(tick=1)
+    with pytest.raises(ValueError, match="credit cash has no matching loan receipt"):
+        firm_finance_receipt(s, 1, 1)
 
 
 def test_context_cache_and_typed_menu_use_same_public_facts(world):
@@ -372,6 +400,37 @@ def test_merger_defaults_to_eur_and_pays_escheated_treasury_shares(world):
     assert (escheat["holder_id"],escheat["account_id"],escheat["amount_cents"]) == (0,treasury,1)
     assert e.ledger.balance(treasury)==before+1
     assert s.scalar("SELECT COUNT(*) FROM ledger_entries WHERE txn_id=? AND delta_cents=0", (payload["transaction_id"],))==1
+    assert e.ledger.reconcile()[0]
+
+
+def test_eur_merger_pays_holder_with_usd_primary_and_existing_eur_checking(world):
+    from tests.test_credit_semantics7 import _make_agent, _make_bank
+    w = world
+    e, s = w.economy, w.store
+    _, holder, _ = _actors(w)
+    primary = e.ledger.agent_checking_id(holder)
+    assert s.scalar("SELECT currency_code FROM accounts WHERE id=?", (primary,)) == "USD"
+    bank, _, _ = _make_bank(e, "EUR")
+    eur_wallet = e.ledger.create_account("agent", holder, "checking", bank_id=bank,
+                                         currency_code="EUR", label="retained EUR checking")
+    owner, owner_account = _make_agent(e, bank, "EUR", "EUR target")
+    acquirer, acquirer_account = _make_agent(e, bank, "EUR", "EUR buyer")
+    for actor, aid in ((owner, owner_account), (acquirer, acquirer_account)):
+        e.households.register_person(0, actor, "genesis")
+        e.ledger.transfer(1, e.ledger.system_account(SYS_EXTERNAL, currency_code="EUR"), aid, 100000)
+    target = e.firms.found_firm(1, owner, "Target with foreign heir", "services")
+    buyer = e.firms.found_firm(1, acquirer, "EUR cash buyer", "services", opening_capital_cents=10000)
+    e.business_control.distribute_shares(1, owner, [(holder,1)], firm_id=target)
+    merger = e.startups.propose_merger(1, acquirer, {"acquirer_firm_id":buyer, "target_firm_id":target,
+        "price_cents":1000})["merger_id"]
+    assert e.startups.approve_merger(1, owner, merger)["ok"]
+    s.update("mergers", merger, status="approved")
+    before_primary, before_eur = e.ledger.balance(primary), e.ledger.balance(eur_wallet)
+    assert e.startups.close_merger(2, acquirer, merger)["ok"]
+    s.set_meta(tick=2)
+    assert e.ledger.balance(primary) == before_primary
+    assert e.ledger.balance(eur_wallet) == before_eur + 1000
+    assert firm_finance_receipt(s, target, 2)["terminal_reconciled"]
     assert e.ledger.reconcile()[0]
 
 

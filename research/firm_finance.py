@@ -370,12 +370,22 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     holdings = {key: qty for key, qty in positions.items() if qty}
     cash_flow = firm_cash_flow(store, account, 0, tick)
     disclosures = []
-    for row in store.query("SELECT * FROM firm_disclosures WHERE firm_id=? AND tick<=? ORDER BY tick,id", (firm_id, tick)):
-        event = store.query_one("SELECT id,payload_json FROM events WHERE kind='firm_disclosure_published' "
-                                "AND tick=? AND json_extract(payload_json,'$.disclosure_id')=?", (row["tick"], row["id"]))
-        if event is None:
-            raise ValueError("missing disclosure publication receipt")
+    publications = {}
+    for event in store.query(
+            "SELECT id,tick,payload_json FROM events WHERE kind='firm_disclosure_published' AND tick<=? "
+            "AND ((subject_type='firm' AND subject_id=?) OR json_extract(payload_json,'$.firm_id')=? "
+            "OR json_extract(payload_json,'$.disclosure_id') IN (SELECT id FROM firm_disclosures WHERE firm_id=? AND tick<=?)) "
+            "ORDER BY id", (tick, firm_id, firm_id, firm_id, tick)):
         payload = load_json(event["payload_json"], {})
+        identity = payload.get("disclosure_id")
+        if type(identity) is not int or identity in publications or payload.get("firm_id") != firm_id:
+            raise ValueError("duplicate or invalid disclosure publication receipt")
+        publications[identity] = (event, payload)
+    for row in store.query("SELECT * FROM firm_disclosures WHERE firm_id=? AND tick<=? ORDER BY tick,id", (firm_id, tick)):
+        publication = publications.pop(row["id"], None)
+        if publication is None or publication[0]["tick"] != row["tick"]:
+            raise ValueError("missing disclosure publication receipt")
+        event, payload = publication
         facts = load_json(row["facts_json"], {})
         frontier = payload.get("ledger_entry_frontier")
         if type(frontier) is not int or frontier < 0 or payload.get("facts") != facts:
@@ -395,6 +405,8 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             raise ValueError("published cash flow does not reconcile to publication frontier")
         disclosures.append({"id": row["id"], "event_id": event["id"], "published_tick": row["tick"],
                             "ledger_entry_frontier": frontier, "cash_flow": measured})
+    if publications:
+        raise ValueError("publication receipt has no matching disclosure")
     # Credit journal: principal is distinct from cash payments plus interest.
     loans = {r["id"]: r for r in store.query(
         "SELECT l.id,l.principal_cents,l.origin_tick,l.bank_id,b.reserve_account_id,b.equity_account_id "
@@ -414,7 +426,11 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         loan_transactions.add(tx)
 
     origin_receipts = set()
-    for r in store.query("SELECT tick,payload_json FROM events WHERE kind='bank_underwriting' AND tick<=? ORDER BY id", (tick,)):
+    loan_filter = (" AND json_extract(payload_json,'$.loan_id') IN (SELECT id FROM loans WHERE borrower_type='firm' "
+                   "AND borrower_id=? AND origin_tick<=?) ")
+    origin_events = store.query("SELECT tick,payload_json FROM events WHERE kind='bank_underwriting' AND tick<=?"
+                                + loan_filter + "ORDER BY id", (tick, firm_id, tick)) if loans else []
+    for r in origin_events:
         p = load_json(r["payload_json"], {})
         loan_id = p.get("loan_id")
         if loan_id not in principal:
@@ -430,7 +446,10 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         raise ValueError("missing loan origination receipt")
     loss_transactions = set()
     closed_loans = {}
-    for r in store.query("SELECT tick,kind,payload_json FROM events WHERE kind IN ('bank_loan_payment','loan_default') AND tick<=? ORDER BY tick,id", (tick,)):
+    settlement_events = store.query(
+        "SELECT tick,kind,payload_json FROM events WHERE kind IN ('bank_loan_payment','loan_default') AND tick<=?"
+        + loan_filter + "ORDER BY tick,id", (tick, firm_id, tick)) if loans else []
+    for r in settlement_events:
         p = load_json(r["payload_json"], {})
         loan_id = p.get("loan_id")
         if loan_id not in principal:

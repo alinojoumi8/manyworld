@@ -515,7 +515,15 @@ class StartupLifecycle:
 
     def _holder_account(self, holder, currency: str | None = None) -> int | None:
         if holder["holder_type"] == "agent":
-            return self.ledger.agent_checking_id(int(holder["holder_id"]))
+            agent_id = int(holder["holder_id"])
+            primary = self.ledger.agent_checking_id(agent_id)
+            if currency is None:
+                return primary
+            return self.store.scalar(
+                "SELECT id FROM accounts WHERE owner_type='agent' AND owner_id=? AND currency_code=? "
+                "AND kind IN ('checking','savings','fx') "
+                "ORDER BY CASE WHEN id=? THEN 0 WHEN kind='checking' THEN 1 ELSE 2 END,id LIMIT 1",
+                (agent_id, currency, primary))
         if holder["holder_type"] == "firm":
             value = self.store.scalar("SELECT account_id FROM firms WHERE id=?", (holder["holder_id"],))
             return int(value) if value is not None else None
