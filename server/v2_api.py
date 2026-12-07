@@ -1281,11 +1281,12 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
 
     @router.get("/causal/{event_id}")
     async def causal_trace(event_id: int):
-        source = store.query_one("SELECT * FROM events WHERE id=?", (event_id,))
+        from .projections.decisions import VISIBLE_FIRM_FINANCE_EVENT
+        with store.transaction_lock():
+            source = store.query_one(
+                f"SELECT * FROM events WHERE id=? AND {VISIBLE_FIRM_FINANCE_EVENT}",
+                (event_id, store.committed_tick))
         if not source:
-            raise HTTPException(status_code=404, detail="event not found")
-        from .projections.decisions import uncommitted_firm_disclosure
-        if uncommitted_firm_disclosure(store, source["kind"], source["tick"], load_json(source["payload_json"], {})):
             raise HTTPException(status_code=404, detail="event not found")
         claims = []
         for row in store.query("SELECT * FROM claims ORDER BY id"):
@@ -1305,9 +1306,11 @@ def install_v2_routes(app, world, controller, *, operator_workspace=None) -> Non
                 item = dict(row)
                 item.pop("payload_json", None)
                 proposals.append(item)
-        outcomes = [dict(row) for row in store.query(
-            "SELECT id,tick,phase,kind,subject_type,subject_id,importance,payload_json FROM events "
-            "WHERE id>? AND tick<=? ORDER BY id LIMIT 100", (event_id, int(source["tick"]) + 30))]
+        with store.transaction_lock():
+            outcomes = [dict(row) for row in store.query(
+                "SELECT id,tick,phase,kind,subject_type,subject_id,importance,payload_json FROM events "
+                f"WHERE id>? AND tick<=? AND {VISIBLE_FIRM_FINANCE_EVENT} ORDER BY id LIMIT 100",
+                (event_id, int(source["tick"]) + 30, store.committed_tick))]
         source_item = dict(source)
         source_payload = load_json(source["payload_json"], {})
         from .projections.education import (PRIVATE_EVENT_TYPES, PRIVATE_ACTION_TYPES,

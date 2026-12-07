@@ -89,10 +89,11 @@ def redact_firm_finance_action_result(store, action_type, result):
     return result
 
 
-def uncommitted_firm_disclosure(store, kind, tick, payload):
-    """A modern publication enters public views only after the day commits."""
-    return (kind == "firm_disclosure_published" and isinstance(payload, dict)
-            and "ledger_entry_frontier" in payload and int(tick) > int(store.tick))
+# Apply before pagination; the marker distinguishes modern from legacy events.
+VISIBLE_FIRM_FINANCE_EVENT = (
+    "NOT (kind='firm_disclosure_published' AND tick>? "
+    "AND json_type(payload_json,'$.ledger_entry_frontier') IS NOT NULL)"
+)
 
 
 def observer_event_payload(kind, payload):

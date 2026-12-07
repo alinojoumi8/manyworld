@@ -80,7 +80,7 @@ def build_backfill(store, *, after_cursor: int, limit: int = 100) -> dict:
     rows = store.query(
         "SELECT cursor,tick,phase,domains_json FROM projection_commits "
         "WHERE cursor>? AND tick<=? ORDER BY cursor LIMIT ?",
-        (int(after_cursor), int(store.tick), limit + 1),
+        (int(after_cursor), store.committed_tick, limit + 1),
     )
     truncated = len(rows) > limit
     commits = []

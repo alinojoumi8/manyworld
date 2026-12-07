@@ -1536,6 +1536,11 @@ def test_positive_public_anchor_and_cached_cutoff_after_later_private_cash(world
     e.world_state.hydrate(2,semantics_version=26)
     cached=next(row for row in builder._listed_firms(2,"USD") if row["firm_id"]==issuer)
     assert cached==direct
+    e.world_state.invalidate()
+    e.world_state.enabled = False
+    e.world_state.hydrate(2,semantics_version=26)
+    assert not e.world_state.valid
+    assert next(row for row in builder._listed_firms(2,"USD") if row["firm_id"]==issuer) == direct
     context=observation()
     context.update(tick=2,portfolio_day=True,listed_firms=[{**cached,"currency_code":"CAD"}])
     menu=compile_candidates(context,2,decision_policy(domain_config("investment")))
@@ -1548,3 +1553,105 @@ def test_legacy_merger_transaction_observer_shape_remains_unchanged():
     assert observer_event_payload("merger_closed",legacy)==legacy
     modern={**legacy,"closing_shares":10,"settlement_payouts":[],"ownership_frontiers":{}}
     assert observer_event_payload("merger_closed",modern)=={"merger_id":4,"price_cents":100}
+
+
+@pytest.mark.parametrize("trade_tick", [2, 3])
+def test_receipt_rejects_trade_after_merger_closing_frontier(world, trade_tick):
+    e, s = world.economy, world.store
+    owner = e.business_control.operator_at(1)
+    acquirer = e.business_control.operator_at(2)
+    proposed = e.startups.propose_merger(1, acquirer, {
+        "acquirer_firm_id":2, "target_firm_id":1, "price_cents":10001})
+    merger = proposed["merger_id"]
+    assert e.startups.approve_merger(1, owner, merger)["ok"]
+    s.update("mergers", merger, status="approved")
+    assert e.startups.close_merger(2, acquirer, merger)["ok"]
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s,1,2)["status"] == "acquired"
+    # Contradictory disposable journal: settle real cash and shares after close.
+    e.exchange.place_order(trade_tick, acquirer, 1, "buy", 1, 100)
+    e.exchange.place_order(trade_tick, owner, 1, "sell", 1, 100)
+    assert not e.exchange.match_firm(trade_tick,1)
+    s.update("firms",1,status="listed")  # Deliberately invalid resumed book.
+    assert sum(fill.qty for fill in e.exchange.match_firm(trade_tick,1)) == 1
+    s.update("firms",1,status="acquired")
+    s.set_meta(tick=trade_tick)
+    with pytest.raises(ValueError, match="trade after merger"):
+        firm_finance_receipt(s,1,trade_tick)
+
+
+def test_credit_receipt_requires_underwriting_before_same_day_payment(world):
+    e, s = world.economy, world.store
+    _, buyer, account = _actors(world)
+    bank = s.scalar("SELECT bank_id FROM accounts WHERE id=?", (account,))
+    e.ledger.transfer(1,e.ledger.agent_checking_id(buyer),account,30000,kind="goods_purchase")
+    loan = e.bank.disburse_loan(2,bank,"firm",1,LoanTerms(10000,0,30),collateral={"cash":1000})
+    assert loan
+    e.bank._process_one_payment(2,s.query_one("SELECT * FROM loans WHERE id=?", (loan,)))
+    s.set_meta(tick=2)
+    firm_finance_receipt(s,1,2)
+    origin = s.query_one("SELECT * FROM events WHERE kind='bank_underwriting'")
+    payment = s.query_one("SELECT * FROM events WHERE kind='bank_loan_payment'")
+    assert origin["id"] < payment["id"]
+    # Preserve actual amounts and cash legs, reverse only the event chronology.
+    s.update("events",origin["id"],kind=payment["kind"],payload_json=payment["payload_json"])
+    s.update("events",payment["id"],kind=origin["kind"],payload_json=origin["payload_json"])
+    with pytest.raises(ValueError,match="credit event has wrong bank, time or closed loan"):
+        firm_finance_receipt(s,1,2)
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+def test_pending_disclosure_does_not_consume_observer_event_slots(world, hosted):
+    from fastapi.testclient import TestClient
+    from server.app import create_app
+    from server.controller import build_tick_payload
+    w = world
+    s = w.store
+    owner, _, _ = _actors(w)
+    s.set_meta(active_tick=1)
+    visible = [s.log_event(1,"fixture_public_event",{},importance=2.0) for _ in range(12)]
+    result = ActionExecutor(w.economy).execute_action(1,owner,{"type":"publish_disclosure","firm_id":1})
+    assert result["ok"]
+    published = s.scalar("SELECT id FROM events WHERE kind='firm_disclosure_published'")
+    assert published > visible[-1]
+    with TestClient(create_app(w,hosted_safe=hosted)) as client:
+        assert [v["id"] for v in client.get("/api/events?limit=1").json()] == [visible[-1]]
+        assert [v["id"] for v in build_tick_payload(w,1,{})["events"]] == visible[::-1]
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+@pytest.mark.parametrize("rollback", [False, True])
+def test_disclosure_waits_for_outer_day_batch_commit(world, hosted, rollback):
+    from fastapi.testclient import TestClient
+    from server.app import create_app
+    from server.controller import build_tick_payload
+    w = world
+    s = w.store
+    owner, _, _ = _actors(w)
+    with TestClient(create_app(w,hosted_safe=hosted)) as client:
+        committed_event_id = s.scalar("SELECT MAX(id) FROM events")
+        batch = s.begin_write_batch("day")
+        try:
+            s.set_meta(active_tick=1)
+            assert ActionExecutor(w.economy).execute_action(1,owner,{"type":"publish_disclosure","firm_id":1})["ok"]
+            event_id = s.scalar("SELECT id FROM events WHERE kind='firm_disclosure_published'")
+            s.set_meta(tick=1,active_tick=None)
+            s.commit()  # Cannot commit until the outer savepoint releases.
+            assert s.tick == 1 and s.conn.in_transaction
+            assert s.committed_tick == 0
+            with pytest.raises(ValueError,match="committed tick"):
+                firm_finance_receipt(s,1,1)
+            assert event_id not in {v["id"] for v in client.get("/api/events?limit=500").json()}
+            assert event_id not in {v["id"] for v in build_tick_payload(w,1,{})["events"]}
+            assert client.get(f"/api/v2/causal/{event_id}").status_code == 404
+            earlier = client.get(f"/api/v2/causal/{committed_event_id}").json()
+            assert event_id not in {v["id"] for v in earlier["outcomes"]}
+            assert client.get(f"/api/v2/causal/event/{event_id}").status_code == 404
+            assert not client.get("/api/v2/events?filters=firm_disclosure_published").json()["data"]["items"]
+        finally:
+            s.end_write_batch(batch,rollback=rollback)
+        assert s.tick == s.committed_tick == (0 if rollback else 1)
+        page = client.get("/api/v2/events?filters=firm_disclosure_published").json()["data"]["items"]
+        assert [v["id"] for v in page] == ([] if rollback else [event_id])
+        assert (client.get(f"/api/v2/causal/{event_id}").status_code == 200) is not rollback
+        assert (client.get(f"/api/v2/causal/event/{event_id}").status_code == 200) is not rollback

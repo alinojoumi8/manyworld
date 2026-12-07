@@ -155,7 +155,7 @@ def firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
 
 def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     meta = store.get_meta()
-    if type(tick) is not int or not 0 <= tick <= meta["tick"] or (meta["active_tick"] is not None and tick >= meta["active_tick"]):
+    if type(tick) is not int or not 0 <= tick <= store.committed_tick or (meta["active_tick"] is not None and tick >= meta["active_tick"]):
         raise ValueError("firm receipt requires a committed tick")
     config = load_json(meta["config_json"], {})
     if int(config.get("engine_semantics_version", 1)) < FIRM_FINANCE_SEMANTICS_VERSION:
@@ -293,6 +293,8 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     orders = {r["id"]: r for r in store.query("SELECT * FROM orders WHERE firm_id=? AND tick<=?", (firm_id, tick))}
     order_fills = Counter()
     for r in store.query("SELECT * FROM trades WHERE firm_id=? AND tick<=? ORDER BY id", (firm_id, tick)):
+        if merger and r["id"] > frontiers["trades"]:
+            raise ValueError("trade after merger closing frontier")
         if r["qty"] <= 0 or r["price_cents"] <= 0:
             raise ValueError("invalid share-trade execution quantity or price")
         for side, order_id, actor_id in (("buy", r["buy_order_id"], r["buyer_id"]), ("sell", r["sell_order_id"], r["seller_id"])):
@@ -459,10 +461,10 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             raise ValueError("credit settlement counterparties do not reconcile")
         loan_transactions.add(tx)
 
-    origin_receipts = set()
+    origin_receipts = {}
     loan_filter = (" AND json_extract(payload_json,'$.loan_id') IN (SELECT id FROM loans WHERE borrower_type='firm' "
                    "AND borrower_id=? AND origin_tick<=?) ")
-    origin_events = store.query("SELECT tick,payload_json FROM events WHERE kind='bank_underwriting' AND tick<=?"
+    origin_events = store.query("SELECT id,tick,payload_json FROM events WHERE kind='bank_underwriting' AND tick<=?"
                                 + loan_filter + "ORDER BY id", (tick, firm_id, tick)) if loans else []
     for r in origin_events:
         p = load_json(r["payload_json"], {})
@@ -475,13 +477,13 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             raise ValueError("loan origination receipt mismatch")
         claim_credit(p["disbursement_transaction_id"], r["tick"], "loan_disburse",
                      [(account, amount), (loan["reserve_account_id"], -amount)])
-        origin_receipts.add(loan_id)
-    if origin_receipts != set(principal):
+        origin_receipts[loan_id] = (r["tick"], r["id"])
+    if set(origin_receipts) != set(principal):
         raise ValueError("missing loan origination receipt")
     loss_transactions = set()
     closed_loans = {}
     settlement_events = store.query(
-        "SELECT tick,kind,payload_json FROM events WHERE kind IN ('bank_loan_payment','loan_default') AND tick<=?"
+        "SELECT id,tick,kind,payload_json FROM events WHERE kind IN ('bank_loan_payment','loan_default') AND tick<=?"
         + loan_filter + "ORDER BY tick,id", (tick, firm_id, tick)) if loans else []
     for r in settlement_events:
         p = load_json(r["payload_json"], {})
@@ -489,7 +491,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         if loan_id not in principal:
             continue
         loan = loans[loan_id]
-        if p["bank_id"] != loan["bank_id"] or r["tick"] < loan["origin_tick"] or loan_id in closed_loans:
+        if p["bank_id"] != loan["bank_id"] or (r["tick"], r["id"]) <= origin_receipts[loan_id] or loan_id in closed_loans:
             raise ValueError("credit event has wrong bank, time or closed loan")
         if r["kind"] == "bank_loan_payment":
             part, interest = p["principal_cents"], p["interest_cents"]

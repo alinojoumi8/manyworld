@@ -1119,14 +1119,15 @@ def create_app(world: World, *, served_ticks: int | None = None,
         min_importance: float = Query(default=0.0, ge=0.0, le=1.0),
     ):
         from server.projections.decisions import (observer_event_payload, is_private_bank_funding_event,
-                                                   is_private_firm_finance_event, uncommitted_firm_disclosure)
+                                                   is_private_firm_finance_event, VISIBLE_FIRM_FINANCE_EVENT)
         from server.projections.education import is_private_education_event
-        rows = store.recent_events(limit=limit, min_importance=min_importance)
+        with store.transaction_lock():
+            rows = store.query(
+                f"SELECT * FROM events WHERE importance>=? AND {VISIBLE_FIRM_FINANCE_EVENT} ORDER BY id DESC LIMIT ?",
+                (min_importance, store.committed_tick, limit))
         out = []
         for r in rows:
             raw_payload = load_json(r["payload_json"], {})
-            if uncommitted_firm_disclosure(store, r["kind"], r["tick"], raw_payload):
-                continue
             payload = (
                 observer_event_payload(r["kind"], raw_payload if isinstance(raw_payload, dict) else {})
                 if hosted_safe or is_private_education_event(r["kind"],raw_payload) or is_private_bank_funding_event(r["kind"],raw_payload)

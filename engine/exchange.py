@@ -80,6 +80,9 @@ class Exchange:
     def match_firm(self, tick: int, firm_id: int) -> list[Fill]:
         """Match the open book for one firm. Returns the fills produced."""
         fills: list[Fill] = []
+        if (self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION
+                and self.store.scalar("SELECT status FROM firms WHERE id=?", (firm_id,)) != "listed"):
+            return fills
         prev_close = self.last_price(firm_id)   # breaker reference: previous close
         firm_currency = str(self.store.scalar(
             "SELECT currency_code FROM firms WHERE id=?", (firm_id,), default="USD") or "USD")
