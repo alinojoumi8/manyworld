@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 
 from engine.firm_finance import CASH_FLOW_FIELDS, DEBT_KINDS, EQUITY_FUNDING_KINDS, firm_cash_flow, public_listings
 from engine.store import Store, load_json
-from engine.ledger import Ledger
+from engine.ledger import Ledger, SYS_GOV
 from engine.semantics import FIRM_FINANCE_SEMANTICS_VERSION, is_kernel_v2
 
 
@@ -30,6 +30,50 @@ def _assert_firm_leg(store, transaction_id, account_id, tick, kind, amount):
 
 def _owner_matches(store, account, holder_type, holder_id):
     return bool(store.scalar("SELECT 1 FROM accounts WHERE id=? AND owner_type=? AND owner_id=?", (account, holder_type, holder_id)))
+
+
+def _feasible_ordered_journals(opening, journals):
+    """Check existence of a nonnegative interleaving, not a fabricated order."""
+    available = opening.copy()
+    streams = []
+    for rows in journals.values():
+        if any(delta < 0 for updates in rows for _, delta in updates):
+            # Net each atomic row; preserve every source journal's ID order.
+            stream = []
+            for updates in rows:
+                net = Counter()
+                for key, delta in updates:
+                    net[key] += delta
+                stream.append(net)
+            streams.append(stream)
+        else:
+            for updates in rows:
+                for key, delta in updates:
+                    available[key] += delta
+    end = tuple(len(stream) for stream in streams)
+    start = (0,) * len(streams)
+    stack = [(start, available)]
+    seen = {start}
+    while stack:
+        offsets, balances = stack.pop()
+        if offsets == end:
+            return True
+        # Different interleavings of the same prefixes imply the same holdings.
+        # Only movements and trades can debit shares, so at most two streams
+        # need searching; memoization avoids revisiting equivalent prefixes.
+        for i, stream in enumerate(streams):
+            if offsets[i] == end[i]:
+                continue
+            updates = stream[offsets[i]]
+            if any(balances[key] + delta < 0 for key, delta in updates.items()):
+                continue
+            next_offsets = offsets[:i] + (offsets[i] + 1,) + offsets[i+1:]
+            if next_offsets not in seen:
+                seen.add(next_offsets)
+                next_balances = balances.copy()
+                next_balances.update(updates)
+                stack.append((next_offsets, next_balances))
+    return False
 
 
 def _assert_recorded_transfer(store, legs, source_id, target_id, amount):
@@ -141,6 +185,8 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             frontier_tick = store.scalar(f"SELECT tick FROM {table} WHERE id=?", (frontier,)) if frontier else 0
             if frontier_tick is None or frontier_tick > merger["closed_tick"]:
                 raise ValueError("invalid merger ownership frontier")
+    elif store.scalar("SELECT 1 FROM events WHERE kind='merger_closed' AND tick<=? AND json_extract(payload_json,'$.target_firm_id')=?", (tick, firm_id)):
+        raise ValueError("target closing event lacks a matching merger")
 
     def accumulate(table, row, updates):
         daily_journals[row["tick"]][table].append(updates)
@@ -227,6 +273,9 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
             order = orders.get(order_id)
             if order is None or order["tick"] > r["tick"] or (order["side"], order["agent_id"]) != (side, actor_id):
                 raise ValueError("share-trade execution does not match recorded orders")
+            limit = order["limit_price_cents"]
+            if limit is not None and (side == "buy" and r["price_cents"] > limit or side == "sell" and r["price_cents"] < limit):
+                raise ValueError("share-trade execution exceeds recorded order limits")
             order_fills[order_id] += r["qty"]
         accumulate("trades", r, [(("agent", r["buyer_id"]), r["qty"]), (("agent", r["seller_id"]), -r["qty"])])
         observed = trade_receipts.pop(r["id"], None)
@@ -269,27 +318,8 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         daily_positions.update(daily_deltas[day])
         if any(qty < 0 for qty in daily_positions.values()):
             raise ValueError(f"share journal reconstructed negative ownership at tick {day}")
-        # Each journal is ordered by its own row IDs. Across journals the IDs
-        # are incomparable: allow all other journals' same-day receipts before
-        # this stream, then reject even that most favorable impossible prefix.
-        journals = daily_journals[day]
-        inflows = Counter()
-        for rows in journals.values():
-            for updates in rows:
-                for key, delta in updates:
-                    if delta > 0:
-                        inflows[key] += delta
-        for rows in journals.values():
-            available = opening + inflows
-            for updates in rows:
-                for key, delta in updates:
-                    if delta > 0:
-                        available[key] -= delta
-            for updates in rows:
-                for key, delta in updates:
-                    available[key] += delta
-                if any(available[key] < 0 for key, _ in updates):
-                    raise ValueError(f"ordered share journal reconstructed negative ownership at tick {day}")
+        if not _feasible_ordered_journals(opening, daily_journals[day]):
+            raise ValueError(f"ordered share journal reconstructed negative ownership at tick {day}")
     if merger:
         payload = merger_payload
         payouts = payload.get("settlement_payouts")
@@ -299,7 +329,11 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         recorded = Counter()
         for payout in payouts:
             recorded[(payout["holder_type"], payout["holder_id"])] += payout["quantity"]
-            if not _owner_matches(store, payout["account_id"], payout["holder_type"], payout["holder_id"]):
+            system = (payout["holder_type"], payout["holder_id"]) == ("system", 0)
+            valid = (store.scalar("SELECT 1 FROM accounts WHERE id=? AND owner_type='system' AND label=? AND currency_code=?",
+                                  (payout["account_id"], SYS_GOV, merger["currency_code"])) if system else
+                     _owner_matches(store, payout["account_id"], payout["holder_type"], payout["holder_id"]))
+            if not valid:
                 raise ValueError("merger holder settlement account ownership mismatch")
         if dict(recorded) != {key: qty for key, qty in closing_positions.items() if qty}:
             raise ValueError("merger payouts do not match ownership at closing frontier")
@@ -446,6 +480,8 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     if actual_credit != loan_transactions:
         raise ValueError("credit cash has no matching loan receipt")
     if terminal:
+        if status != firm["status"]:
+            raise ValueError("committed firm status does not reconcile")
         current = {(r["holder_type"], r["holder_id"]): r["qty"] for r in store.query("SELECT * FROM shares WHERE firm_id=? AND qty<>0", (firm_id,))}
         if current != holdings or sum(holdings.values()) != firm["shares_outstanding"]:
             raise ValueError("committed ownership does not reconcile")

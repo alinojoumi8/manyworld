@@ -147,6 +147,32 @@ def test_missing_round_trip_fills_are_rejected_at_terminal_boundary(world):
         firm_finance_receipt(s, 1, 2)
 
 
+@pytest.mark.parametrize("side,limit", [("buy",99),("sell",101)])
+def test_execution_must_respect_recorded_order_limits(world, side, limit):
+    w = world
+    e, s = w.economy, w.store
+    owner, buyer, _ = _actors(w)
+    e.exchange.place_order(1, owner, 1, "sell", 1, 100)
+    e.exchange.place_order(1, buyer, 1, "buy", 1, 100)
+    assert e.exchange.match_firm(1, 1)
+    s.set_meta(tick=1)
+    assert firm_finance_receipt(s, 1, 1)["terminal_reconciled"]
+    s.execute("UPDATE orders SET limit_price_cents=? WHERE firm_id=1 AND side=?", (limit, side))
+    with pytest.raises(ValueError, match="recorded order limits"):
+        firm_finance_receipt(s, 1, 1)
+
+
+def test_market_order_without_limit_still_reconciles(world):
+    w = world
+    e, s = w.economy, w.store
+    owner, buyer, _ = _actors(w)
+    e.exchange.place_order(1, owner, 1, "sell", 1, 100)
+    e.exchange.place_order(1, buyer, 1, "buy", 1, None, order_type="market")
+    assert e.exchange.match_firm(1, 1)
+    s.set_meta(tick=1)
+    assert firm_finance_receipt(s, 1, 1)["terminal_reconciled"]
+
+
 def test_cash_credit_and_share_receipt_distinguish_operating_and_financing(world):
     w = world
     owner, other, account = _actors(w)
@@ -292,12 +318,14 @@ def test_merger_currency_must_match_agreement_and_actual_settlements(world):
     e, s = w.economy, w.store
     owner, _, _ = _actors(w)
     acquirer = e.business_control.operator_at(2)
-    proposal = e.startups.propose_merger(1, acquirer, {"acquirer_firm_id":2, "target_firm_id":1,
-        "price_cents":10001, "currency_code":"CAD"})
+    terms = {"acquirer_firm_id":2, "target_firm_id":1, "price_cents":10001}
+    assert not e.startups.propose_merger(1, acquirer, {**terms, "currency_code":"CAD"})["ok"]
+    assert not s.scalar("SELECT COUNT(*) FROM mergers")
+    proposal = e.startups.propose_merger(1, acquirer, terms)
     assert proposal["ok"]
     merger = proposal["merger_id"]
     assert e.startups.approve_merger(1, owner, merger)["ok"]
-    s.update("mergers", merger, status="approved")
+    s.update("mergers", merger, status="approved", currency_code="CAD")
     assert not e.startups.close_merger(2, acquirer, merger)["ok"]
     assert s.scalar("SELECT status FROM mergers WHERE id=?", (merger,)) == "approved"
     assert not s.scalar("SELECT COUNT(*) FROM transactions WHERE kind='merger_close'")
@@ -308,6 +336,77 @@ def test_merger_currency_must_match_agreement_and_actual_settlements(world):
     s.update("mergers", merger, currency_code="CAD")
     with pytest.raises(ValueError, match="currency differs from the agreement"):
         firm_finance_receipt(s, 1, 2)
+
+
+def test_merger_defaults_to_eur_and_pays_escheated_treasury_shares(world):
+    import json
+    from engine.ledger import SYS_GOV
+    from tests.test_credit_semantics7 import _make_agent, _make_bank
+    w = world
+    e, s = w.economy, w.store
+    bank, _, _ = _make_bank(e, "EUR")
+    owner, owner_account = _make_agent(e, bank, "EUR", "EUR target controller")
+    acquirer, acquirer_account = _make_agent(e, bank, "EUR", "EUR acquirer controller")
+    for actor, account in ((owner,owner_account),(acquirer,acquirer_account)):
+        e.households.register_person(0, actor, "genesis")
+        e.ledger.transfer(1, e.ledger.system_account(SYS_EXTERNAL, currency_code="EUR"), account, 100000)
+    target = e.firms.found_firm(1, owner, "EUR target", "services", shares=2)
+    buyer = e.firms.found_firm(1, acquirer, "EUR buyer", "services", opening_capital_cents=10000)
+    treasury = e.ledger.system_account(SYS_GOV, currency_code="EUR")
+    # One share goes to a living beneficiary; the other is a real escheat receipt.
+    e.business_control.distribute_shares(1, owner, [(acquirer,1),(None,1)], firm_id=target)
+    terms = {"acquirer_firm_id":buyer, "target_firm_id":target, "price_cents":1}
+    assert not e.startups.propose_merger(1, acquirer, {**terms, "currency_code":"USD"})["ok"]
+    proposal = e.startups.propose_merger(1, acquirer, terms)
+    assert proposal["ok"]
+    merger = proposal["merger_id"]
+    assert s.scalar("SELECT currency_code FROM mergers WHERE id=?", (merger,)) == "EUR"
+    assert e.startups.approve_merger(1, owner, merger)["ok"]
+    s.update("mergers", merger, status="approved")
+    before = e.ledger.balance(treasury)
+    assert e.startups.close_merger(2, acquirer, merger)["ok"]
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s, target, 2)["terminal_reconciled"]
+    payload = json.loads(s.scalar("SELECT payload_json FROM events WHERE kind='merger_closed'"))
+    escheat = next(p for p in payload["settlement_payouts"] if p["holder_type"]=="system")
+    assert (escheat["holder_id"],escheat["account_id"],escheat["amount_cents"]) == (0,treasury,1)
+    assert e.ledger.balance(treasury)==before+1
+    assert s.scalar("SELECT COUNT(*) FROM ledger_entries WHERE txn_id=? AND delta_cents=0", (payload["transaction_id"],))==1
+    assert e.ledger.reconcile()[0]
+
+
+def test_acquired_status_needs_merger_and_closing_event(world):
+    w = world
+    e, s = w.economy, w.store
+    owner, _, _ = _actors(w)
+    acquirer = e.business_control.operator_at(2)
+    merger = e.startups.propose_merger(1, acquirer, {"acquirer_firm_id":2,"target_firm_id":1,"price_cents":1000})["merger_id"]
+    assert e.startups.approve_merger(1, owner, merger)["ok"]
+    s.update("mergers", merger, status="approved")
+    assert e.startups.close_merger(2, acquirer, merger)["ok"]
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s, 1, 2)["terminal_reconciled"]
+    s.update("mergers", merger, closed_tick=None)
+    with pytest.raises(ValueError, match="target closing event lacks a matching merger"):
+        firm_finance_receipt(s, 1, 2)
+    s.execute("DELETE FROM events WHERE kind='merger_closed'")
+    with pytest.raises(ValueError, match="committed firm status"):
+        firm_finance_receipt(s, 1, 2)
+
+
+def test_usd_merger_pays_real_escheated_position(world):
+    w = world
+    e, s = w.economy, w.store
+    owner, _, _ = _actors(w)
+    acquirer = e.business_control.operator_at(2)
+    holder = s.scalar("SELECT holder_id FROM shares WHERE firm_id=1 AND holder_type='agent' AND holder_id<>? AND qty>0 ORDER BY id LIMIT 1", (owner,))
+    e.business_control.distribute_shares(1, holder, [(None,1)], firm_id=1)
+    merger = e.startups.propose_merger(1, acquirer, {"acquirer_firm_id":2,"target_firm_id":1,"price_cents":10000})["merger_id"]
+    assert e.startups.approve_merger(1, owner, merger)["ok"]
+    s.update("mergers", merger, status="approved")
+    assert e.startups.close_merger(2, acquirer, merger)["ok"]
+    s.set_meta(tick=2)
+    assert firm_finance_receipt(s, 1, 2)["terminal_reconciled"]
 
 
 def test_duplicate_merger_closing_receipts_reject_distinct_balanced_payments(world):
@@ -848,6 +947,39 @@ def test_same_day_trade_and_inheritance_do_not_assume_cross_journal_id_order(wor
     e.business_control.distribute_shares(1, intermediary, [(beneficiary, 1)], firm_id=1)
     s.set_meta(tick=1)
     assert firm_finance_receipt(s, 1, 1)["terminal_reconciled"]
+
+
+def test_circular_same_day_trade_and_inheritance_without_opening_shares_fails(world):
+    w = world
+    e, s = w.economy, w.store
+    a, b = [r["id"] for r in s.query(
+        "SELECT id FROM agents WHERE kind='citizen' AND id NOT IN "
+        "(SELECT holder_id FROM shares WHERE firm_id=1 AND holder_type='agent') ORDER BY id LIMIT 2")]
+    # Contradictory disposable fixture creates a round-trip without a recorded
+    # opening position. Neither source journal's first transfer can occur.
+    e.exchange._adjust_shares(1, "agent", a, 1)
+    e.exchange.place_order(1, a, 1, "sell", 1, 100)
+    e.exchange.place_order(1, b, 1, "buy", 1, 100)
+    assert e.exchange.match_firm(1, 1)
+    e.business_control.distribute_shares(1, b, [(a,1)], firm_id=1)
+    e.exchange._adjust_shares(1, "agent", a, -1)
+    s.set_meta(tick=1)
+    with pytest.raises(ValueError, match="ordered share journal reconstructed negative ownership"):
+        firm_finance_receipt(s, 1, 1)
+
+
+def test_ordered_journal_search_can_backtrack_from_a_dead_end():
+    from collections import Counter
+    from research.firm_finance import _feasible_ordered_journals
+    a,b,c=("agent",1),("agent",2),("agent",3)
+    def move(source, target):
+        return [(source,-1),(target,1)]
+    journals = {"share_movements":[move(a,b),move(b,a),move(c,b)],
+                "trades":[move(a,c),move(b,a)]}
+    # Choosing the trade first strands both journals. The inheritance stream
+    # can return A's opening share before the trade, enabling a valid order.
+    assert _feasible_ordered_journals(Counter({a:1}),journals)
+    assert not _feasible_ordered_journals(Counter(),journals)
 
 
 @pytest.fixture

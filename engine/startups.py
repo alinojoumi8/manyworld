@@ -7,7 +7,7 @@ from typing import Any
 
 from .firm_finance import firm_cash_flow, cancel_open_ipo_books
 from .semantics import FIRM_FINANCE_SEMANTICS_VERSION
-from .ledger import Leg, Ledger
+from .ledger import Leg, Ledger, SYS_GOV
 from .legal import LegalInstitution
 from .store import Store
 
@@ -355,10 +355,18 @@ class StartupLifecycle:
             "SELECT id, status FROM firms WHERE id IN (?,?) ORDER BY id", (acquirer, target))
         if len(firms) != 2 or any(row["status"] in {"bankrupt", "acquired"} for row in firms):
             return {"ok": False, "reason": "both firms must be operating"}
+        currency = str(proposal.get("currency_code", "USD")).upper()
+        if self.engine_semantics_version >= FIRM_FINANCE_SEMANTICS_VERSION:
+            currencies = [self.store.scalar("SELECT a.currency_code FROM firms f JOIN accounts a ON a.id=f.account_id WHERE f.id=?", (fid,))
+                          for fid in (acquirer, target)]
+            source_currency = currencies[0]
+            currency = str(proposal.get("currency_code", source_currency)).upper()
+            if any(unit != currency for unit in currencies):
+                return {"ok": False, "reason": "merger currency must match both firms' settlement accounts"}
         merger_id = self.store.insert(
             "mergers", proposed_tick=tick, acquirer_firm_id=acquirer, target_firm_id=target,
             proposer_agent_id=actor_id, consideration_type="cash", price_cents=price,
-            currency_code=str(proposal.get("currency_code", "USD")).upper(), status="proposed",
+            currency_code=currency, status="proposed",
             agreement_contract_id=proposal.get("agreement_contract_id"),
             metadata_json=json.dumps(proposal.get("metadata", {}), sort_keys=True))
         self.store.log_event(tick, "merger_proposed", {"merger_id": merger_id,
@@ -474,7 +482,7 @@ class StartupLifecycle:
         payouts = []
         for index, holder in enumerate(holders):
             amount = price - allocated if index == len(holders) - 1 else price * int(holder["qty"]) // max(1, total_shares)
-            account = self._holder_account(holder)
+            account = self._holder_account(holder, currency if modern else None)
             if modern and account is None:
                 return {"ok": False, "reason": "target holder lacks a settlement account"}
             account = account or target_account
@@ -505,12 +513,16 @@ class StartupLifecycle:
             return {"ok": True, "merger_id": merger_id, "transaction_id": txn_id, "status": "closed"}
 
 
-    def _holder_account(self, holder) -> int | None:
+    def _holder_account(self, holder, currency: str | None = None) -> int | None:
         if holder["holder_type"] == "agent":
             return self.ledger.agent_checking_id(int(holder["holder_id"]))
         if holder["holder_type"] == "firm":
             value = self.store.scalar("SELECT account_id FROM firms WHERE id=?", (holder["holder_id"],))
             return int(value) if value is not None else None
+        if currency is not None and (holder["holder_type"], holder["holder_id"]) == ("system", 0):
+            # Existing estate escheat beneficiary: the local government treasury.
+            return self.store.scalar("SELECT id FROM accounts WHERE owner_type='system' AND label=? AND currency_code=?",
+                                     (SYS_GOV, currency))
         return None
 
     # ------------------------------------------------------------------ market participants

@@ -51,10 +51,11 @@ at the terminal committed day they must account for every filled share,
 including partial and cancelled orders. Historical order rows only retain
 their current remainder, so a historical receipt checks a bounded prefix
 rather than asserting that a later fill was already present.
-It rejects negative ownership at completed-day boundaries and impossible
-ordered prefixes within each source journal. It does not invent a common
-intraday order from unrelated journal IDs: other journals' same-day positive
-receipts are allowed when checking each ordered prefix.
+It rejects negative ownership at completed-day boundaries and requires
+at least one feasible nonnegative ordering of that day's ownership movements,
+preserving each source journal's recorded sequence. It detects circular
+transfers without opening shares, but does not claim that unrelated journal
+IDs establish the actual intraday ordering.
 A missing or contradictory receipt is an
 error rather than a made-up historical balance. Historical debt reconciliation
 requires the explicit Semantics 25 bank funding contract inherited by the
@@ -71,9 +72,11 @@ ledger proceeds. Bankruptcy extinguishes shares and cancels open orders and uncl
 historical snapshots still include the earlier security. The existing cash
 merger closes the target listing, cancels resting orders and open IPO commitments, verifies the target
 cap table and records exact holder-level consideration/rounding and ownership
-journal frontiers with the balanced same-currency cash transaction. Both
-firm settlement accounts and every paid holder account must match the
-agreement currency. The private receipt requires one closing receipt per
+journal frontiers with the balanced same-currency cash transaction. The
+proposal defaults to the acquirer's settlement currency and rejects
+mismatched firm currencies; closing rechecks both firms and every holder.
+Escheated shares settle in the same-currency government treasury. The
+private receipt checks terminal firm status and requires one closing receipt per
 merger and uses the closing event itself to order preceding VC issuances,
 so an intervening operational report does not change exact economic replay. It
 reconstructs the payout owners at closing, even when a later same-day
