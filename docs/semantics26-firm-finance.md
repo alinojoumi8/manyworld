@@ -45,7 +45,8 @@ committed day it compares with the actual cap table, outstanding shares,
 issuer cash and active principal. It rejects duplicate cash references,
 unrecognized share movements and settlement accounts belonging to other
 holders. The receipt verifies canonical same-currency transfers including
-required interbank reserve and clearing legs, not just the two wallet legs.
+required interbank reserve and clearing legs, not just the two wallet legs;
+secondary trade settlement must also use the issuer's currency.
 Executed trade quantities are linked to their recorded buy and sell orders;
 at the terminal committed day they must account for every filled share,
 including partial and cancelled orders. Historical order rows only retain
@@ -59,7 +60,8 @@ IDs establish the actual intraday ordering.
 A missing or contradictory receipt is an
 error rather than a made-up historical balance. Historical debt reconciliation
 requires the explicit Semantics 25 bank funding contract inherited by the
-rehearsal profile. The private receipt is not a public API or model input. Read a recorded database
+rehearsal profile, including bank charge-offs to the currency's loss sink.
+The private receipt is not a public API or model input. Read a recorded database
 without writing it using `python -m research.firm_finance --database PATH --firm-id 1 --tick 5`.
 Keep its holder-level records in private evidence storage.
 Disclosure cash is reconciled to the trusted ledger-entry frontier recorded
@@ -79,9 +81,12 @@ mismatched firm currencies; closing rechecks both firms and every holder,
 using an existing same-currency wallet when a holder's primary account
 has a different currency.
 Escheated shares settle in the same-currency government treasury. The
-private receipt checks terminal firm status and requires one closing receipt per
-merger and uses the closing event itself to order preceding VC issuances,
-so an intervening operational report does not change exact economic replay. It
+private receipt checks terminal firm status, requires one dated closing per
+target and one closing receipt per merger, and uses the closing event itself
+to order preceding VC issuances,
+so an intervening operational report does not change exact economic replay.
+Ownership feasibility is checked separately before and after the recorded
+closing frontier. It
 reconstructs the payout owners at closing, even when a later same-day
 succession changes the retained holdings. Missing settlement accounts fail
 closed rather than silently paying a different owner. The underlying target cap table is retained by the

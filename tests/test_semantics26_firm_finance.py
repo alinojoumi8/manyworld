@@ -190,6 +190,28 @@ def test_market_order_without_limit_still_reconciles(world):
     assert firm_finance_receipt(s, 1, 1)["terminal_reconciled"]
 
 
+def test_trade_receipt_rejects_other_currency_even_with_same_owners_and_amount(world):
+    import json
+    w = world
+    e, s = w.economy, w.store
+    owner, buyer, _ = _actors(w)
+    e.exchange.place_order(1, owner, 1, "sell", 1, 100)
+    e.exchange.place_order(1, buyer, 1, "buy", 1, 100)
+    assert e.exchange.match_firm(1, 1)
+    s.set_meta(tick=1)
+    assert firm_finance_receipt(s, 1, 1)["terminal_reconciled"]
+    eur_buyer = e.ledger.create_account("agent", buyer, "checking", currency_code="EUR", opening_cents=1000)
+    eur_seller = e.ledger.create_account("agent", owner, "checking", currency_code="EUR")
+    transaction = e.ledger.transfer(1, eur_buyer, eur_seller, 100, kind="equity_trade")
+    event = s.query_one("SELECT id,payload_json FROM events WHERE kind='trade'")
+    payload = json.loads(event["payload_json"])
+    payload.update(transaction_id=transaction, buyer_account_id=eur_buyer, seller_account_id=eur_seller)
+    s.update("events", event["id"], payload_json=json.dumps(payload))
+    assert e.ledger.reconcile()[0]
+    with pytest.raises(ValueError, match="settlement currency differs from issuer"):
+        firm_finance_receipt(s, 1, 1)
+
+
 def test_cash_credit_and_share_receipt_distinguish_operating_and_financing(world):
     w = world
     owner, other, account = _actors(w)
@@ -468,7 +490,8 @@ def test_usd_merger_pays_real_escheated_position(world):
     assert firm_finance_receipt(s, 1, 2)["terminal_reconciled"]
 
 
-def test_duplicate_merger_closing_receipts_reject_distinct_balanced_payments(world):
+@pytest.mark.parametrize("different_merger", [False, True])
+def test_duplicate_merger_closing_receipts_reject_distinct_balanced_payments(world, different_merger):
     import json
     from engine.ledger import Leg
     w = world
@@ -485,10 +508,45 @@ def test_duplicate_merger_closing_receipts_reject_distinct_balanced_payments(wor
     payload = json.loads(s.scalar("SELECT payload_json FROM events WHERE kind='merger_closed'"))
     legs = [Leg(r["account_id"], r["delta_cents"]) for r in s.query(
         "SELECT account_id,delta_cents FROM ledger_entries WHERE txn_id=?", (payload["transaction_id"],))]
+    if different_merger:
+        duplicate = dict(s.query_one("SELECT * FROM mergers WHERE id=?", (merger,)))
+        duplicate.pop("id")
+        duplicate.update(acquirer_firm_id=3, proposer_agent_id=e.business_control.operator_at(3))
+        source = e.firms.get(3)["account_id"]
+        legs = [Leg(source if leg.delta_cents < 0 else leg.account_id, leg.delta_cents) for leg in legs]
+        payload["acquirer_firm_id"] = 3
+        payload["merger_id"] = s.insert("mergers", **duplicate)
     payload["transaction_id"] = e.ledger.post(2, "merger_close", legs)
     s.log_event(2, "merger_closed", payload)
     assert e.ledger.reconcile()[0]
-    with pytest.raises(ValueError, match="exactly one dated closing receipt"):
+    with pytest.raises(ValueError, match="multiple dated merger closings" if different_merger else "exactly one dated closing receipt"):
+        firm_finance_receipt(s, 1, 2)
+
+
+def test_merger_frontier_cannot_use_inheritance_that_happened_after_closing(world):
+    w = world
+    e, s = w.economy, w.store
+    owner, _, _ = _actors(w)
+    acquirer = e.business_control.operator_at(2)
+    a, b = [r["id"] for r in s.query(
+        "SELECT id FROM agents WHERE kind='citizen' AND id NOT IN "
+        "(SELECT holder_id FROM shares WHERE firm_id=1 AND holder_type='agent') ORDER BY id LIMIT 2")]
+    merger = e.startups.propose_merger(1, acquirer, {"acquirer_firm_id":2,"target_firm_id":1,"price_cents":1000})["merger_id"]
+    assert e.startups.approve_merger(1, owner, merger)["ok"]
+    s.update("mergers", merger, status="approved")
+    # Contradictory disposable artifact: pre-close round trip has no opening shares.
+    e.exchange._adjust_shares(1, "agent", a, 1)
+    for seller, buyer in ((a,b),(b,a)):
+        e.exchange.place_order(2, seller, 1, "sell", 1, 100)
+        e.exchange.place_order(2, buyer, 1, "buy", 1, 100)
+        assert e.exchange.match_firm(2, 1)
+    e.exchange._adjust_shares(1, "agent", a, -1)
+    assert e.startups.close_merger(2, acquirer, merger)["ok"]
+    # The closing payout is valid for the retained cap table, but the later
+    # succession cannot supply the earlier round-trip sale.
+    e.business_control.distribute_shares(2, owner, [(a,1)], firm_id=1)
+    s.set_meta(tick=2)
+    with pytest.raises(ValueError, match="impossible ownership at merger frontier"):
         firm_finance_receipt(s, 1, 2)
 
 
@@ -664,6 +722,33 @@ def test_bankruptcy_credit_recovery_is_dated_and_reconciled(world):
     assert receipt["shares_outstanding"] == 0 and receipt["public_listing"] is None
     assert firm_finance_receipt(s, 1, 3)["active_principal_cents"] == 10000
     assert e.ledger.reconcile()[0]
+
+
+def test_loan_chargeoff_cannot_credit_government_instead_of_loss_sink(world):
+    import json
+    from engine.ledger import Leg, SYS_GOV
+    w = world
+    e, s = w.economy, w.store
+    _, other, account = _actors(w)
+    e.ledger.transfer(1, e.ledger.agent_checking_id(other), account, 30000, kind="goods_purchase")
+    bank_id = s.scalar("SELECT bank_id FROM accounts WHERE id=?", (account,))
+    assert e.bank.disburse_loan(2, bank_id, "firm", 1, LoanTerms(10000, 0, 30), collateral={"cash":1000})
+    e.ledger.transfer(3, account, e.ledger.system_account(SYS_EXTERNAL), e.ledger.balance(account)-500, kind="production_input")
+    e.firms.bankrupt_firm(4, 1)
+    s.set_meta(tick=4)
+    assert firm_finance_receipt(s, 1, 4)["terminal_reconciled"]
+    row = s.query_one("SELECT id,payload_json FROM events WHERE kind='loan_default'")
+    payload = json.loads(row["payload_json"])
+    absorbed = payload["ledger_charged_off_cents"]
+    assert absorbed > 0
+    equity = s.scalar("SELECT equity_account_id FROM banks WHERE id=?", (bank_id,))
+    treasury = e.ledger.system_account(SYS_GOV)
+    payload["chargeoff_transaction_id"] = e.ledger.post(4, "loan_loss_chargeoff", [
+        Leg(equity, -absorbed), Leg(treasury, absorbed)])
+    s.update("events", row["id"], payload_json=json.dumps(payload))
+    assert e.ledger.reconcile()[0]
+    with pytest.raises(ValueError, match="bank charge-off does not reconcile"):
+        firm_finance_receipt(s, 1, 4)
 
 
 def test_legacy_vc_receipt_and_founder_paid_issuance(world):

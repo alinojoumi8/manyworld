@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 
 from engine.firm_finance import CASH_FLOW_FIELDS, DEBT_KINDS, EQUITY_FUNDING_KINDS, firm_cash_flow, public_listings
 from engine.store import Store, load_json
-from engine.ledger import Ledger, SYS_GOV
+from engine.ledger import Ledger, SYS_GOV, SYS_LOSS
 from engine.semantics import FIRM_FINANCE_SEMANTICS_VERSION, is_kernel_v2
 
 
@@ -168,8 +168,12 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
     positions = defaultdict(int)
     daily_deltas = defaultdict(Counter)
     daily_journals = defaultdict(lambda: defaultdict(list))
+    closing_day_journals = {True: defaultdict(list), False: defaultdict(list)}
     closing_positions = defaultdict(int)
-    merger = store.query_one("SELECT id,closed_tick,price_cents,currency_code,acquirer_firm_id FROM mergers WHERE target_firm_id=? AND closed_tick<=? ORDER BY closed_tick,id LIMIT 1", (firm_id, tick))
+    mergers = store.query("SELECT id,closed_tick,price_cents,currency_code,acquirer_firm_id FROM mergers WHERE target_firm_id=? AND closed_tick<=? ORDER BY closed_tick,id", (firm_id, tick))
+    if len(mergers) > 1:
+        raise ValueError("target has multiple dated merger closings")
+    merger = mergers[0] if mergers else None
     merger_payload = None
     frontiers = {}
     if merger:
@@ -190,13 +194,19 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
 
     def accumulate(table, row, updates):
         daily_journals[row["tick"]][table].append(updates)
+        before_close = False
+        if merger:
+            # The merger's own closing event orders VC issuance events.
+            before_close = row["id"] < receipt["id"] if table == "events" else row["id"] <= frontiers[table]
+            if (row["tick"] < merger["closed_tick"] and not before_close
+                    or row["tick"] > merger["closed_tick"] and before_close):
+                raise ValueError("merger ownership frontier contradicts journal dates")
+            if row["tick"] == merger["closed_tick"]:
+                closing_day_journals[before_close][table].append(updates)
         for key, delta in updates:
             positions[key] += delta
             daily_deltas[row["tick"]][key] += delta
-            # The merger's own closing event orders VC issuance events. No
-            # raw event frontier is persisted (operational events shift IDs).
-            before_close = merger and (row["id"] < receipt["id"] if table == "events" else row["id"] <= frontiers[table])
-            if before_close and row["tick"] <= merger["closed_tick"]:
+            if before_close:
                 closing_positions[key] += delta
 
     primary_transactions = set()
@@ -301,6 +311,8 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         elif not _owner_matches(store, seller, "agent", r["seller_id"]):
             raise ValueError("trade seller settlement account ownership mismatch")
         legs = _assert_firm_leg(store, tx, account, r["tick"], "equity_trade", 0)
+        if any(leg["currency_code"] != firm["currency_code"] for leg in legs):
+            raise ValueError("share-trade settlement currency differs from issuer")
         _assert_recorded_transfer(store, legs, buyer, seller, amount)
         actions.append({"source": f"trades:{r['id']}", "tick": r["tick"], "kind": "secondary_trade", "quantity": r["qty"], "amount_cents": amount, "transaction_id": tx})
     if trade_receipts:
@@ -318,7 +330,11 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         daily_positions.update(daily_deltas[day])
         if any(qty < 0 for qty in daily_positions.values()):
             raise ValueError(f"share journal reconstructed negative ownership at tick {day}")
-        if not _feasible_ordered_journals(opening, daily_journals[day]):
+        if merger and day == merger["closed_tick"]:
+            if (not _feasible_ordered_journals(opening, closing_day_journals[True])
+                    or not _feasible_ordered_journals(Counter(closing_positions), closing_day_journals[False])):
+                raise ValueError("ordered share journal has impossible ownership at merger frontier")
+        elif not _feasible_ordered_journals(opening, daily_journals[day]):
             raise ValueError(f"ordered share journal reconstructed negative ownership at tick {day}")
     if merger:
         payload = merger_payload
@@ -409,7 +425,7 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
         raise ValueError("publication receipt has no matching disclosure")
     # Credit journal: principal is distinct from cash payments plus interest.
     loans = {r["id"]: r for r in store.query(
-        "SELECT l.id,l.principal_cents,l.origin_tick,l.bank_id,b.reserve_account_id,b.equity_account_id "
+        "SELECT l.id,l.principal_cents,l.origin_tick,l.bank_id,b.reserve_account_id,b.equity_account_id,b.currency_code bank_currency_code "
         "FROM loans l JOIN banks b ON b.id=l.bank_id WHERE l.borrower_type='firm' "
         "AND l.borrower_id=? AND l.origin_tick<=? ORDER BY l.id", (firm_id, tick))}
     principal = {loan: row["principal_cents"] for loan, row in loans.items()}
@@ -488,7 +504,11 @@ def _firm_finance_receipt(store, firm_id: int, tick: int) -> dict:
                 if tx in loss_transactions:
                     raise ValueError("duplicate credit charge-off transaction")
                 legs = _assert_firm_leg(store, tx, loan["equity_account_id"], r["tick"], "loan_loss_chargeoff", -absorbed)
-                if len(legs) != 2 or not any(leg["owner_type"] == "system" and leg["delta_cents"] == absorbed for leg in legs):
+                loss_currency = loan["bank_currency_code"]
+                if len(legs) != 2 or not any(
+                        leg["owner_type"] == "system" and leg["delta_cents"] == absorbed
+                        and store.scalar("SELECT 1 FROM accounts WHERE id=? AND label=? AND currency_code=?",
+                                         (leg["account_id"], SYS_LOSS, loss_currency)) for leg in legs):
                     raise ValueError("bank charge-off does not reconcile")
                 loss_transactions.add(tx)
             elif p["chargeoff_transaction_id"] is not None:
