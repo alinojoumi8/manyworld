@@ -113,7 +113,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-@tanstack/query-core@5.104.1
+@tanstack/query-core@5.104.2
 Declared license: MIT
 ==============================================================================
 MIT License
@@ -139,7 +139,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-@tanstack/react-query@5.104.1
+@tanstack/react-query@5.104.2
 Declared license: MIT
 ==============================================================================
 MIT License
@@ -1293,7 +1293,7 @@ respective ISC and BSD licenses. Their complete license texts are reproduced
 in this notice under the corresponding d3 package entries.
 
 ==============================================================================
-vite@8.3.3
+vite@8.3.4
 Declared license: MIT
 ==============================================================================
 # Vite core license
