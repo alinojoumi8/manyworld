@@ -433,7 +433,7 @@ class ActionExecutor:
             need_sp = not (
                 atype == "do_nothing"
                 and self.engine_semantics_version < 8
-                and handler == self._do_do_nothing
+                and getattr(handler, "__func__", None) is ActionExecutor._do_do_nothing
             )
             sp_ctx = (
                 self.store.savepoint(f"action_{tick}_{actor_id}_{phase}_{seq}")

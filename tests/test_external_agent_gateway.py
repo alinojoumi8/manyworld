@@ -1656,3 +1656,25 @@ def test_semantics23_credential_revocation_is_atomic_with_cancellation(tmp_path,
         assert service.receipt(auth,receipt["submission_id"])["status"]=="rejected"
     finally:
         world.close()
+
+
+def test_external_turn_builds_action_catalog_for_target_tick_when_tick_active(tmp_path, monkeypatch):
+    world = _world(tmp_path, engine_semantics_version=20)
+    try:
+        service = world.runtime.external
+        created = _connection(world)
+        auth = service.authenticate(created["credential"]["token"], rate_limit=False)
+        captured: list[int | None] = []
+        original = service.participant.action_catalog
+
+        def spy(agent_id: int, *, target_tick: int | None = None):
+            captured.append(target_tick)
+            return original(agent_id, target_tick=target_tick)
+
+        monkeypatch.setattr(service.participant, "action_catalog", spy)
+        world.store.set_meta(active_tick=world.store.tick + 1)
+        turn = service.turn(auth)
+        assert turn["target_tick"] == world.store.tick + 2
+        assert captured == [turn["target_tick"]]
+    finally:
+        world.close()

@@ -112,6 +112,11 @@ async function installApi(context: BrowserContext, state: ReturnType<typeof init
     if (path === "/api/v2/civic/summary") return route.fulfill({ json: {
       ...baseEnvelope, projection: "civic.summary", data: { enabled: false, tick: 6, queue: { depth: 0, oldest_age_ticks: 0 }, offices: [] },
     } });
+    if (path === "/api/v2/communications/summary") return route.fulfill({ json: {
+      ...baseEnvelope, projection: "communications.summary", data: {
+        total: 0, published: 0, private_total: 0, unsealing_enabled: false,
+      },
+    } });
     if (path === "/api/v2/operator/session") {
       return route.fulfill({ json: { owner_id: "local-operator", csrf_token: "test" } });
     }
