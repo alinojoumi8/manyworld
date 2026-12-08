@@ -155,7 +155,7 @@ class ContextBuilder:
         return frozenset(int(x) for x in (load_json(raw, ()) or ()))
 
     def _ws(self, tick: Optional[int] = None, *, agent_id: Optional[int] = None):
-        ws = getattr(self.e, "world_state", None)
+        ws = getattr(getattr(self, "e", None), "world_state", None)
         if ws is None or not ws.valid:
             return None
         if tick is not None and ws.tick != int(tick):
@@ -188,7 +188,7 @@ class ContextBuilder:
             shoppers[region_id] = shoppers.get(region_id, 0) + 1
         self._decision_cohort_tick = int(tick)
         self._decision_shoppers_by_region = shoppers
-        ws = getattr(self.e, "world_state", None)
+        ws = getattr(getattr(self, "e", None), "world_state", None)
         if ws is not None and ws.enabled:
             ws.hydrate(
                 int(tick),
@@ -2513,7 +2513,7 @@ class ContextBuilder:
                     context["scripted_communication_action"],
                     separators=(",", ":"), ensure_ascii=False,
                 ))
-        ws = getattr(self.e, "world_state", None)
+        ws = getattr(getattr(self, "e", None), "world_state", None)
         if ws is not None and ws.valid:
             pinned_ids = ws.numeric_claims_cache
             rj_cache = ws.rendered_json_cache
@@ -2794,8 +2794,9 @@ class ContextBuilder:
             grounding_active=grounding_active,
             memory=getattr(self, "mem", None),
         )
-        if getattr(self.e, "packs", None) is not None:
-            pack_sys, pack_usr = self.e.packs.collect_prompt_slices(context)
+        packs = getattr(getattr(self, "e", None), "packs", None)
+        if packs is not None:
+            pack_sys, pack_usr = packs.collect_prompt_slices(context)
             for suffix in pack_sys:
                 system += ("\n" + suffix) if not suffix.startswith("\n") else suffix
             lines.extend(pack_usr)

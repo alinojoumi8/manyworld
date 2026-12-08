@@ -306,11 +306,12 @@ class ParticipantService:
             "next_before_id": int(rows[-1]["id"]) if has_more and rows else None,
         }
 
-    def action_catalog(self, agent_id: int) -> list[dict]:
+    def action_catalog(self, agent_id: int, *, target_tick: int | None = None) -> list[dict]:
         agent = self.store.query_one("SELECT * FROM agents WHERE id=?", (int(agent_id),))
         if not self._available(agent):
             return []
-        ctx = self.ctx.build(agent, self.store.tick + 1, read_only=True)
+        eval_tick = self.store.tick + 1 if target_tick is None else int(target_tick)
+        ctx = self.ctx.build(agent, eval_tick, read_only=True)
         prices = ctx.get("prices", [])
         jobs = ctx.get("jobs", [])
         listed = ctx.get("listed_firms", [])
@@ -479,7 +480,7 @@ class ParticipantService:
                     f"civic-{founding_action['type']}",
                 ))
         elif (bool(self.config.get("entrepreneurship", {}).get("enabled", False))
-              and self.store.tick + 1 >= max(0, int(
+              and eval_tick >= max(0, int(
                   self.config["entrepreneurship"].get("activation_tick", 0)))):
             # Reuse the context's current opportunity, never stale authorization
             # caches or a client-invented form. Execution still rechecks everything.
@@ -487,7 +488,7 @@ class ParticipantService:
             reason = "found_company is available only from a supplied entrepreneurship opportunity"
             if founding_action.get("type") == "found_company":
                 reason = ActionExecutor(self.ctx.e).founding_prerequisite_error(
-                    self.store.tick + 1, int(agent_id), founding_action)
+                    eval_tick, int(agent_id), founding_action)
                 founding = exact_action(
                     founding_action, "Found the opportunity-authorized company", "default")
             else:
@@ -717,14 +718,14 @@ class ParticipantService:
                 for wallet in interest["buyer_wallets"]:
                     fixed = {"custody_id": interest["custody_id"], "buyer_account_id": wallet["id"],
                         "currency_code": interest["currency_code"],
-                        "request_key": f"property-{interest['custody_id']}-{wallet['id']}-{self.store.tick+1}"}
+                        "request_key": f"property-{interest['custody_id']}-{wallet['id']}-{eval_tick}"}
                     items.append({"type": "place_estate_property_bid",
                         "variant": f"estate-property-bid-{interest['custody_id']}-{wallet['id']}",
                         "label": f"Bid for {interest['numerator']}/{interest['denominator']} of property {interest['project_id']}",
                         "fields": [{"name": key, "kind": "hidden", "default": value} for key, value in fixed.items()] + [
                             dict(number("amount_cents", f"Your bid ({interest['currency_code']} cents)", 1, 1),
                                  max=min(wallet["balance_cents"], 1_000_000_000_000)),
-                            dict(number("expires_tick", "Bid expiry day", self.store.tick+8, self.store.tick+2),
+                            dict(number("expires_tick", "Bid expiry day", eval_tick+7, eval_tick+1),
                                  max=interest["latest_expiry_tick"])]})
         if self.engine_semantics_version >= 20:
             market = ctx.get("estate_unlisted_market") or {}
@@ -740,14 +741,14 @@ class ParticipantService:
                 for wallet in lot["buyer_wallets"]:
                     fixed = {"lot_id": lot["lot_id"], "qty": lot["qty"], "buyer_account_id": wallet["id"],
                         "currency_code": lot["currency_code"],
-                        "request_key": f"unlisted-{lot['lot_id']}-{wallet['id']}-{self.store.tick+1}"}
+                        "request_key": f"unlisted-{lot['lot_id']}-{wallet['id']}-{eval_tick}"}
                     items.append({"type": "place_estate_unlisted_bid",
                         "variant": f"estate-unlisted-bid-{lot['lot_id']}-{wallet['id']}",
                         "label": f"Bid for {lot['qty']} private shares of {lot['firm_name']}",
                         "fields": [{"name": key, "kind": "hidden", "default": value} for key, value in fixed.items()] + [
                             dict(number("amount_cents", f"Your total bid ({lot['currency_code']} cents)", 1, 1),
                                  max=min(wallet["balance_cents"], 1_000_000_000_000)),
-                            dict(number("expires_tick", "Bid expiry day", self.store.tick+8, self.store.tick+2),
+                            dict(number("expires_tick", "Bid expiry day", eval_tick+7, eval_tick+1),
                                  max=lot["latest_expiry_tick"])]})
         for index, action in enumerate((ctx.get("daily_time") or {}).get("eligible_actions", [])):
             items.append(exact_action(action,
@@ -875,13 +876,13 @@ class ParticipantService:
                     select("project_id","Project",[{"value":p["id"],"label":f"Project {p['id']}"} for p in projects if p["status"]==status]),
                     text("request_key","Unique request key",maximum=120)]})
 
-        for ballot in (self.ctx.e.ballots.upcoming_choices(agent_id, self.store.tick + 1)
+        for ballot in (self.ctx.e.ballots.upcoming_choices(agent_id, eval_tick)
                        if self.config.get("recorded_voting") else []):
             for choice in ballot["choices"]:
                 items.append(exact_action({"type": "cast_election_vote", "ballot_key": ballot["key"],
                     "choice": choice}, f"Vote {choice} in {ballot['key']}", f"ballot-{ballot['key']}-{choice}"))
         if (bool(self.config.get("entrepreneurship", {}).get("enabled", False))
-                and self.store.tick + 1 >= max(0, int(
+                and eval_tick >= max(0, int(
                     self.config["entrepreneurship"].get("activation_tick", 0)))):
             # The startup variants above come from this tick's context, including
             # bounded v4 alternatives. Never use a free-form or cached authority.
@@ -892,7 +893,7 @@ class ParticipantService:
             pitches = [item for item in items if item["type"] == "pitch_vc"]
             for item in pitches:
                 error = ActionExecutor(self.ctx.e).pitch_prerequisite_error(
-                    self.store.tick + 1, int(agent_id),
+                    eval_tick, int(agent_id),
                     {key: value for key, value in item["action"].items() if key != "variant"})
                 item.update(enabled=error is None, available=error is None)
                 if error is not None:
@@ -915,7 +916,8 @@ class ParticipantService:
                 item["disabled_reason"] = "No valid options are currently available"
         return items
 
-    def _normalize_action(self, agent_id: int, action: Any, *, catalog: list[dict] | None = None) -> dict:
+    def _normalize_action(self, agent_id: int, action: Any, *, catalog: list[dict] | None = None,
+                          target_tick: int | None = None) -> dict:
         if not isinstance(action, dict):
             raise ParticipantError(400, "action must be a JSON object")
         action_type = str(action.get("type", ""))
@@ -924,7 +926,8 @@ class ParticipantService:
         exact_bid_terms = self.engine_semantics_version >= 20 and action_type in {"place_estate_property_bid", "place_estate_unlisted_bid"}
         exact_credit = self.funding_policy is not None and action_type == "apply_loan"
         variant = str(action.get("variant", "default"))
-        descriptors = [item for item in (self.action_catalog(agent_id) if catalog is None else catalog)
+        descriptors = [item for item in (self.action_catalog(agent_id, target_tick=target_tick)
+                                         if catalog is None else catalog)
                        if item["type"] == action_type and item.get("variant", "default") == variant]
         if not descriptors:
             raise ParticipantError(400, "action is not available to the controlled citizen")
@@ -1014,9 +1017,9 @@ class ParticipantService:
             raise ParticipantError(400, "cash collateral cannot exceed the requested loan amount")
         return normalized
 
-    def normalize_action(self, agent_id: int, action: Any) -> dict:
+    def normalize_action(self, agent_id: int, action: Any, *, target_tick: int | None = None) -> dict:
         """Validate an action against the shared, state-filtered participant catalog."""
-        return self._normalize_action(agent_id, action)
+        return self._normalize_action(agent_id, action, target_tick=target_tick)
 
     def decision_for_tick(self, tick: int) -> Optional[dict]:
         row = self._replay_action(tick)

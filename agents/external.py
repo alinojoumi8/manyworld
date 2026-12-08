@@ -686,7 +686,7 @@ class ExternalAgentService:
         if current["turn_status"] not in {"open", "fallback"}:
             raise ExternalAgentError(409, "this decision window cannot be renewed", "renewal_closed")
         observations = self.observe(auth)
-        catalog = self.participant.action_catalog(int(auth["actor_id"]))
+        catalog = self.participant.action_catalog(int(auth["actor_id"]), target_tick=target_tick)
         renewed = {**current, "observations": observations, "action_catalog": catalog,
             "projection_hash": _canonical_hash(observations), "action_catalog_version": _canonical_hash(catalog),
             "deadline": _iso(_now() + timedelta(seconds=max(self.decision_seconds, 300))), "turn_status": "open"}
@@ -752,7 +752,7 @@ class ExternalAgentService:
         if actor_id is not None and SCOPE_WORLD_ACT in auth["scopes"]:
             agent = self.store.query_one("SELECT alive,kind FROM agents WHERE id=?", (actor_id,))
             if agent is not None and bool(agent["alive"]) and agent["kind"] == "citizen":
-                catalog = self.participant.action_catalog(actor_id)
+                catalog = self.participant.action_catalog(actor_id, target_tick=target_tick)
         projection_hash = _canonical_hash(observations)
         catalog_version = _canonical_hash(catalog)
         cursor = int(self.store.scalar("SELECT COALESCE(MAX(id),0) FROM events", default=0))
@@ -1276,7 +1276,8 @@ class ExternalAgentService:
                                    "message": "institutional actors are not supported"})
             else:
                 try:
-                    normalized = self.participant.normalize_action(actor_id, action)
+                    normalized = self.participant.normalize_action(
+                        actor_id, action, target_tick=target_tick)
                     validators.append({"validator": "participant_catalog", "ok": True})
                 except ParticipantError as exc:
                     status = "rejected"
