@@ -1276,7 +1276,8 @@ class ExternalAgentService:
                                    "message": "institutional actors are not supported"})
             else:
                 try:
-                    normalized = self.participant.normalize_action(actor_id, action)
+                    normalized = self.participant.normalize_action(
+                        actor_id, action, target_tick=target_tick)
                     validators.append({"validator": "participant_catalog", "ok": True})
                 except ParticipantError as exc:
                     status = "rejected"

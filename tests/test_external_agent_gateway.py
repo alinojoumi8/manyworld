@@ -1676,5 +1676,13 @@ def test_external_turn_builds_action_catalog_for_target_tick_when_tick_active(tm
         turn = service.turn(auth)
         assert turn["target_tick"] == world.store.tick + 2
         assert captured == [turn["target_tick"]]
+        receipt = service.submit_action(auth, {
+            "target_tick": turn["target_tick"],
+            "observed_projection_hash": turn["projection_hash"],
+            "idempotency_key": "active-tick-target-catalog",
+            "action": {"type": "do_nothing"},
+        })
+        assert receipt["status"] == "queued"
+        assert captured == [turn["target_tick"], turn["target_tick"]]
     finally:
         world.close()

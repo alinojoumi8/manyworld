@@ -916,7 +916,8 @@ class ParticipantService:
                 item["disabled_reason"] = "No valid options are currently available"
         return items
 
-    def _normalize_action(self, agent_id: int, action: Any, *, catalog: list[dict] | None = None) -> dict:
+    def _normalize_action(self, agent_id: int, action: Any, *, catalog: list[dict] | None = None,
+                          target_tick: int | None = None) -> dict:
         if not isinstance(action, dict):
             raise ParticipantError(400, "action must be a JSON object")
         action_type = str(action.get("type", ""))
@@ -925,7 +926,8 @@ class ParticipantService:
         exact_bid_terms = self.engine_semantics_version >= 20 and action_type in {"place_estate_property_bid", "place_estate_unlisted_bid"}
         exact_credit = self.funding_policy is not None and action_type == "apply_loan"
         variant = str(action.get("variant", "default"))
-        descriptors = [item for item in (self.action_catalog(agent_id) if catalog is None else catalog)
+        descriptors = [item for item in (self.action_catalog(agent_id, target_tick=target_tick)
+                                         if catalog is None else catalog)
                        if item["type"] == action_type and item.get("variant", "default") == variant]
         if not descriptors:
             raise ParticipantError(400, "action is not available to the controlled citizen")
@@ -1015,9 +1017,9 @@ class ParticipantService:
             raise ParticipantError(400, "cash collateral cannot exceed the requested loan amount")
         return normalized
 
-    def normalize_action(self, agent_id: int, action: Any) -> dict:
+    def normalize_action(self, agent_id: int, action: Any, *, target_tick: int | None = None) -> dict:
         """Validate an action against the shared, state-filtered participant catalog."""
-        return self._normalize_action(agent_id, action)
+        return self._normalize_action(agent_id, action, target_tick=target_tick)
 
     def decision_for_tick(self, tick: int) -> Optional[dict]:
         row = self._replay_action(tick)
