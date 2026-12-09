@@ -589,3 +589,54 @@ def test_conservative_policy_reads_canonical_actor_and_metrics_reserve_ratio():
     }
     decision = policy(turn)
     assert decision.action == {"type": "move_deposits", "to_bank_id": 2}
+
+
+def test_workforce_recovery_never_acts_for_external_citizen_on_skipped_wake(tmp_path):
+    world = _make_world(tmp_path, semantics=AGENT_HARNESS_SEMANTICS_VERSION, name="wfrec")
+    try:
+        world.config["firms"]["workforce_recovery_operational_activation_tick"] = 1
+        created = _create_actor(world, name="Recovery Guard Citizen", wake_interval_ticks=3)
+        world._spawn_due_arrivals(1)
+        actor_id = int(
+            world.store.scalar(
+                "SELECT actor_id FROM external_agent_connections WHERE id=?",
+                (created["connection"]["id"],),
+            )
+        )
+        firm = world.store.query_one(
+            "SELECT id, founder_agent_id FROM firms WHERE status IN ('private','listed') "
+            "AND lower(COALESCE(sector,'')) NOT IN ('health','insurance') ORDER BY id LIMIT 1"
+        )
+        assert firm is not None
+        firm_id = int(firm["id"])
+        founder_id = int(firm["founder_agent_id"])
+        job_id = world.store.insert(
+            "jobs",
+            tick=1,
+            firm_id=firm_id,
+            title="Analyst",
+            wage_cents=4000,
+            status="open",
+        )
+        app_id = world.store.insert(
+            "applications",
+            tick=1,
+            job_id=job_id,
+            agent_id=actor_id,
+            state="negotiating",
+        )
+        world.store.insert(
+            "job_offers",
+            tick=1,
+            application_id=app_id,
+            proposer_agent_id=founder_id,
+            wage_cents=4500,
+            status="pending",
+        )
+        world.store.commit()
+
+        # Tick 1 is an off-wake tick for wake_interval_ticks=3; recovery must not accept for actor_id.
+        decisions = asyncio.run(world.runtime.decide_all(1))
+        assert not any(int(d["agent_id"]) == actor_id for d in decisions)
+    finally:
+        world.close()
