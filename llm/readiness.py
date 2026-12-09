@@ -242,6 +242,18 @@ def validate_llm_config(
                 f"prompt_cache_mode '{prompt_cache_mode}' (allowed: {allowed})")
         if kind == "openai_compat" and not base_url:
             errors.append(f"provider '{provider}' requires base_url")
+        if kind == "openai_compat" and "api_mode" in pcfg:
+            api_mode = str(pcfg.get("api_mode", "")).strip().lower()
+            if api_mode not in {"chat_completions", "responses"}:
+                errors.append(
+                    f"provider '{provider}' has unknown api_mode '{api_mode or '<empty>'}' "
+                    "(allowed: chat_completions, responses)")
+        if kind == "anthropic" and "auth_mode" in pcfg:
+            auth_mode = str(pcfg.get("auth_mode", "")).strip().lower()
+            if auth_mode not in {"x-api-key", "bearer"}:
+                errors.append(
+                    f"provider '{provider}' has unknown auth_mode '{auth_mode or '<empty>'}' "
+                    "(allowed: bearer, x-api-key)")
         if kind == "openrouter_decisions":
             from .openrouter_decisions import OpenRouterDecisionsAdapter, PINNED_MODEL
             try:

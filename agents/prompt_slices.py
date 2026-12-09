@@ -7,7 +7,22 @@ append slices without bloating ``ContextBuilder.render_prompt``.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Mapping
+
+PROMPT_HARDENING_SEMANTICS_VERSION = 27
+
+
+def fence_untrusted_data(source: str, content: str) -> str:
+    """Wrap untrusted world text in structural tags with closing-tag escaping."""
+    safe_source = re.sub(r"[^a-zA-Z0-9._:-]", "_", str(source))[:80]
+    safe_content = re.sub(
+        r"</untrusted_data>",
+        "&lt;/untrusted_data&gt;",
+        str(content),
+        flags=re.IGNORECASE,
+    )
+    return f'<untrusted_data source="{safe_source}">\n{safe_content}\n</untrusted_data>'
 
 SYSTEM_PREFIX = """You are a person living inside a simulated US-style economy. You reason in character
 and act in your own self-interest given your persona, finances, beliefs, and what you have read and heard.
@@ -209,9 +224,40 @@ def assemble_domain_system_prompt(
     grounding_active: bool,
     memory: Any = None,
 ) -> str:
-    """Assemble the complete system prompt from base prefix + active domain slices."""
+    """Assemble the complete system prompt from base prefix + active domain slices.
+
+    Under Semantics 27+, run-global static suffixes are placed ahead of
+    per-agent/per-turn dynamic slices so providers can reuse the longest
+    possible shared KV-cache prefix across citizens. Semantics < 27 retains
+    its historical slice ordering for exact replay cache-key compatibility.
+    """
     a = context.get("agent", {})
     system = SYSTEM_PREFIX
+    if bool((config.get("entrepreneurship") or {}).get("enabled", False)):
+        system = system.replace("found_company{name,sector,lawyer_agent_id}, ", "")
+    if semantics_version >= 6:
+        system = system.replace("hire{application_id}, ", "")
+
+    static_first = semantics_version >= PROMPT_HARDENING_SEMANTICS_VERSION
+    if static_first:
+        if grounding_active:
+            validator_step = (
+                memory.model_max_reserved_step
+                if memory is not None
+                else float((config.get("beliefs") or {}).get("model_max_reserved_step", 0.05))
+            )
+            system += NUMERIC_GROUNDING_SUFFIX.format(
+                model_max_reserved_step=repr(float(validator_step)),
+            )
+        if semantics_version >= 6:
+            system += LABOR_IPO_ACTIONS_SUFFIX
+        if semantics_version >= 8:
+            system += COMMUNICATION_ACTIONS_SUFFIX
+        if semantics_version >= 10:
+            system += COMMONS_UNTRUSTED_SUFFIX
+        if semantics_version >= 11:
+            system += COGNITION_ACTIONS_SUFFIX
+
     if context.get("population_boundary"):
         system += (
             "\nPopulation movement is a prospective household choice. You may "
@@ -230,7 +276,7 @@ def assemble_domain_system_prompt(
             "or reject. You may decline, cancel a pending proposal, or separate. "
             "Do not claim another adult agreed or that shared residence merges assets."
         )
-    if grounding_active:
+    if not static_first and grounding_active:
         validator_step = (
             memory.model_max_reserved_step
             if memory is not None
@@ -239,10 +285,6 @@ def assemble_domain_system_prompt(
         system += NUMERIC_GROUNDING_SUFFIX.format(
             model_max_reserved_step=repr(float(validator_step)),
         )
-    if bool((config.get("entrepreneurship") or {}).get("enabled", False)):
-        system = system.replace("found_company{name,sector,lawyer_agent_id}, ", "")
-    if semantics_version >= 6:
-        system = system.replace("hire{application_id}, ", "")
     if context.get("entrepreneurship_opportunity"):
         system += ENTREPRENEURSHIP_ACTIONS_SUFFIX
     if semantics_version >= 12 and (
@@ -278,14 +320,16 @@ def assemble_domain_system_prompt(
         )
     if context.get("startup_work"):
         system += STARTUP_ACTIONS_SUFFIX
-    if semantics_version >= 6:
-        system += LABOR_IPO_ACTIONS_SUFFIX
-    if semantics_version >= 8:
-        system += COMMUNICATION_ACTIONS_SUFFIX
-    if semantics_version >= 10:
-        system += COMMONS_UNTRUSTED_SUFFIX
+    if not static_first:
+        if semantics_version >= 6:
+            system += LABOR_IPO_ACTIONS_SUFFIX
+        if semantics_version >= 8:
+            system += COMMUNICATION_ACTIONS_SUFFIX
+        if semantics_version >= 10:
+            system += COMMONS_UNTRUSTED_SUFFIX
+        if semantics_version >= 11:
+            system += COGNITION_ACTIONS_SUFFIX
     if semantics_version >= 11:
-        system += COGNITION_ACTIONS_SUFFIX
         cognition_shapes = []
         if context.get("compute_plan_offers"):
             cognition_shapes.append("buy_compute_plan{tier}")
@@ -394,9 +438,11 @@ __all__ = [
     "INSTITUTIONAL_ACTIONS_SUFFIX",
     "LABOR_IPO_ACTIONS_SUFFIX",
     "NUMERIC_GROUNDING_SUFFIX",
+    "PROMPT_HARDENING_SEMANTICS_VERSION",
     "SEMANTICS7_INSTITUTIONAL_ACTIONS_SUFFIX",
     "STARTUP_ACTIONS_SUFFIX",
     "SYSTEM_PREFIX",
     "assemble_domain_system_prompt",
+    "fence_untrusted_data",
     "render_cognition_and_civic_user_slices",
 ]
