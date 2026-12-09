@@ -196,6 +196,16 @@ export class McpAgentClient {
     return this.callTool("ae_action_receipt_get", { submission_id: submissionId });
   }
 
+  events(cursor = 0, limit = 100): Promise<JsonObject> {
+    return this.callTool("ae_events_list", { cursor, limit });
+  }
+
+  inbox(options: { limit?: number; includeDirectory?: boolean } = {}): Promise<JsonObject> {
+    const args: JsonObject = { include_directory: options.includeDirectory ?? true };
+    if (options.limit !== undefined) args.limit = options.limit;
+    return this.callTool("ae_inbox_read", args);
+  }
+
   commonsRead(
     options: { kind?: "chronological" | "hot"; communityId?: number; limit?: number } = {},
   ): Promise<JsonObject> {

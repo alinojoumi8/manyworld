@@ -16,12 +16,14 @@ import {
 export function choosePrudentAction(turn: TurnEnvelope): AgentDecision {
   const catalog = Array.isArray(turn.action_catalog) ? turn.action_catalog : [];
   const observations = (turn.observations ?? {}) as JsonObject;
-  const selfObs = ((observations.self ?? observations.agent ?? {}) as JsonObject);
+  const selfObs = ((observations.actor ?? observations.self ?? observations.agent ?? {}) as JsonObject);
   const banks = Array.isArray(observations.banks) ? (observations.banks as JsonObject[]) : [];
 
-  const canMove = catalog.some((item) => item.type === "move_deposits");
+  const moveEntry = catalog.find(
+    (item) => item.type === "move_deposits" && item.enabled !== false,
+  ) as JsonObject | undefined;
   const myBankId = selfObs.bank_id;
-  if (canMove && myBankId !== undefined && myBankId !== null) {
+  if (moveEntry && myBankId !== undefined && myBankId !== null && banks.length > 0) {
     const myBank = banks.find((b) => b.id === myBankId);
     const signal = String(myBank?.confidence_signal ?? "").toLowerCase();
     if (signal === "strained" || signal === "distressed" || signal === "critical") {
@@ -38,6 +40,40 @@ export function choosePrudentAction(turn: TurnEnvelope): AgentDecision {
           action: { type: "move_deposits", to_bank_id: Number(safer.id) },
           rationaleSummary: `Moving deposits from strained bank ${myBankId} to bank ${safer.id}.`,
         };
+      }
+    }
+  }
+  if (moveEntry) {
+    const metrics = (observations.metrics ?? {}) as Record<string, unknown>;
+    const fields = Array.isArray(moveEntry.fields) ? (moveEntry.fields as JsonObject[]) : [];
+    const toField = fields.find((f) => f.name === "to_bank_id");
+    const options = Array.isArray(toField?.options) ? (toField.options as JsonObject[]) : [];
+    const reserveByBank = new Map<number, number>();
+    for (const [key, val] of Object.entries(metrics)) {
+      if (key.startsWith("bank_reserve_ratio:")) {
+        const bid = Number(key.slice("bank_reserve_ratio:".length));
+        if (Number.isInteger(bid) && typeof val === "number") reserveByBank.set(bid, val);
+      }
+    }
+    if (options.length > 0 && reserveByBank.size > 0) {
+      const minReserve = Math.min(...reserveByBank.values());
+      if (minReserve < 0.08) {
+        let bestDest: number | null = null;
+        let bestReserve = -1;
+        for (const opt of options) {
+          const destId = Number(opt.value);
+          const ratio = reserveByBank.get(destId) ?? 0;
+          if (Number.isInteger(destId) && ratio > bestReserve) {
+            bestReserve = ratio;
+            bestDest = destId;
+          }
+        }
+        if (bestDest !== null && bestReserve >= 0.12) {
+          return {
+            action: { type: "move_deposits", to_bank_id: bestDest },
+            rationaleSummary: `Moving deposits to higher-reserve bank ${bestDest}.`,
+          };
+        }
       }
     }
   }

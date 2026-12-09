@@ -21,6 +21,7 @@ from typing import Optional
 from engine.core import Economy
 from engine.keyed_random import daily_draw, daily_seed, person_key, policy_seed
 from engine.local_participation import is_local
+from engine.semantics import AGENT_HARNESS_SEMANTICS_VERSION
 from engine.store import load_json
 from llm.gateway import (
     Gateway,
@@ -67,6 +68,7 @@ _UNGROUNDED_DETAIL_RES = tuple(
         r"\b(?:had to know|knew those|welcome mat|paperwork)\b",
     )
 )
+_OFFWORLD_UNGROUNDED_RE = _UNGROUNDED_DETAIL_RES[0]
 _FIRST_PERSON_RE = re.compile(
     r"\b(i|i'm|i've|i'd|i'll|me|my|mine|we|we're|we've|we'd|we'll|"
     r"us|our|ours)\b"
@@ -680,6 +682,13 @@ class Conversations:
             and bool(self.config.get("city", {}).get("enabled", False))
         )
         sem_ver = int(self.config.get("engine_semantics_version", 1))
+        external_actors: set[int] = set()
+        if sem_ver >= AGENT_HARNESS_SEMANTICS_VERSION:
+            external_actors = {
+                int(aid) for (aid,) in self.store.query_tuples(
+                    "SELECT DISTINCT actor_id FROM external_agent_connections WHERE actor_id IS NOT NULL"
+                )
+            }
         if civic_presence:
             ties = self.store.query_tuples(
                 "SELECT t.agent_a,t.agent_b,t.weight,"
@@ -700,6 +709,10 @@ class Conversations:
             if sem_ver >= 15:
                 minors = {int(aid) for (aid,) in self.store.query_tuples("SELECT id FROM agents WHERE age<18")}
                 ties = [tie for tie in ties if int(tie[0]) not in minors and int(tie[1]) not in minors]
+            if external_actors:
+                ties = [tie for tie in ties if int(tie[0]) not in external_actors and int(tie[1]) not in external_actors]
+                if not ties:
+                    return []
         weighted = []
         participation: dict[int, int] = {}
         if self.coverage_first:
@@ -732,6 +745,7 @@ class Conversations:
                 pop_sig,
                 retiree_mult,
                 skip_minors,
+                tuple(sorted(external_actors)),
             )
             if self._base_pool_sig != full_sig:
                 # Match the exact canonical JOIN scan order (agent_a ASC,
@@ -763,6 +777,8 @@ class Conversations:
                     if b_ret_b is None:
                         continue
                     if skip_minors and (a_int in minors or b_int in minors):
+                        continue
+                    if external_actors and (a_int in external_actors or b_int in external_actors):
                         continue
                     w = float(w_raw)
                     has_retiree = retiree_mult != 1.0 and (a_ret_b or b_ret_b)
@@ -982,6 +998,12 @@ class Conversations:
         }
         rumors = {aid: self._rumor_held(aid, tick) for aid in (a_id, b_id)}
         shared_topic = self._shared_topic(tick, a_id, b_id, topic_slot=topic_slot)
+        sem_ver = int(self.config.get("engine_semantics_version", 1))
+        grounded_persona = sem_ver >= AGENT_HARNESS_SEMANTICS_VERSION
+        speaker_states = (
+            {aid: self._grounded_speaker_state(aid, tick) for aid in (a_id, b_id)}
+            if grounded_persona else {}
+        )
         transcript = []
         for turn in range(self.turns):
             speaker, listener = (a_id, b_id) if turn % 2 == 0 else (b_id, a_id)
@@ -997,9 +1019,14 @@ class Conversations:
                        "recent_utterances": recent_utterances,
                        "avoid_texts": recent_utterances + conversation_so_far,
                        "rng_seed": tick * 1009 + speaker * 13 + turn}
+            if grounded_persona:
+                context["speaker_state"] = speaker_states[speaker]["state"]
+                context["speaker_memories"] = speaker_states[speaker]["memories"]
+                if speaker_states[speaker]["inbox_subjects"]:
+                    context["speaker_inbox_subjects"] = speaker_states[speaker]["inbox_subjects"]
             context["rng_seed"] = policy_seed(self.e, "policy.conversation", tick, speaker,
                 context["rng_seed"], person_key(self.store, listener), turn)
-            if (int(self.config.get("engine_semantics_version", 1)) >= 5
+            if (sem_ver >= 5
                     and profiles[speaker].get("population_tier") != "core"):
                 # Peripheral dialogue is generated directly by the bounded,
                 # deterministic policy. Only the 100-agent core may create a
@@ -1008,9 +1035,24 @@ class Conversations:
                 model_authored = False
             else:
                 schema = '{"text":"brief natural sentence","rumor_bank":null}'
-                req = LLMRequest(
-                    role="citizen", purpose="conversation",
-                    system=(
+                if grounded_persona:
+                    system_prompt = (
+                        "Continue a natural in-world conversation with one brief sentence from "
+                        "the speaker to the named partner. Ground your reply in the supplied "
+                        "JSON context (speaker_profile, speaker_state, speaker_memories, "
+                        "speaker_inbox_subjects, speaker_rumor_bank, and shared_topic). "
+                        "First-person reactions grounded in your supplied job, bank, balance, "
+                        "memories, or inbox subjects are welcome. Do not invent off-world "
+                        "platforms, lawsuits, attorneys, or unmentioned numbers, firms, or events. "
+                        "Do not repeat or closely paraphrase conversation_so_far, "
+                        "recent_utterances, or avoid_texts. If the previous line asked a "
+                        "question, respond directly instead of repeating a question. "
+                        "Respond ONLY with JSON matching " + schema
+                        + ". Set rumor_bank to an integer from speaker_rumor_bank only when "
+                        "the speaker shares that rumor; otherwise use null."
+                    )
+                else:
+                    system_prompt = (
                         "Continue a natural in-world conversation with one brief sentence from "
                         "the speaker to the named partner. Use the shared topic when present, "
                         "and treat the supplied JSON context as the entire factual world. Do not "
@@ -1027,7 +1069,11 @@ class Conversations:
                         "A question is optional; prefer a concrete reaction or personal impact. "
                         "Respond ONLY with JSON matching " + schema
                         + ". Set rumor_bank to an integer from speaker_rumor_bank only when "
-                        "the speaker shares that rumor; otherwise use null."),
+                        "the speaker shares that rumor; otherwise use null."
+                    )
+                req = LLMRequest(
+                    role="citizen", purpose="conversation",
+                    system=system_prompt,
                     user=json.dumps({
                         key: value for key, value in context.items()
                         if key != "avoid_texts"
@@ -1039,15 +1085,21 @@ class Conversations:
                 model_authored = True
             text = str(env.get("text", "")).strip()[:300]
             if model_authored:
+                numeric_sources = {
+                    "speaker_profile": context["speaker_profile"],
+                    "speaker_rumor_bank": context["speaker_rumor_bank"],
+                    "shared_topic": context["shared_topic"],
+                }
+                if grounded_persona:
+                    numeric_sources["speaker_state"] = context["speaker_state"]
+                    numeric_sources["speaker_memories"] = context["speaker_memories"]
+                    if "speaker_inbox_subjects" in context:
+                        numeric_sources["speaker_inbox_subjects"] = context["speaker_inbox_subjects"]
                 sanitized_text = sanitize_model_numeric_narrative(
                     text,
                     grounding_enabled=model_grounding_active(self.config, tick),
                     fallback="",
-                    sources={
-                        "speaker_profile": context["speaker_profile"],
-                        "speaker_rumor_bank": context["speaker_rumor_bank"],
-                        "shared_topic": context["shared_topic"],
-                    },
+                    sources=numeric_sources,
                 )
                 if sanitized_text:
                     text = str(sanitized_text).strip()[:300]
@@ -1072,7 +1124,8 @@ class Conversations:
                 self._prior_similarity_index(avoid_texts)
                 if len(avoid_texts) > 24 else None
             )
-            if (repeats_question or self._has_ungrounded_detail(text)
+            if (repeats_question
+                    or self._has_ungrounded_detail(text, grounded_persona=grounded_persona)
                     or self._previously_said(text, avoid_texts, _prior_index=prior_index)):
                 fallback_context = dict(context)
                 fallback_context["avoid_texts"] = list(avoid_texts)
@@ -1396,10 +1449,58 @@ class Conversations:
             f"and confidence open to different readings."
         )[:300]
 
+    def _grounded_speaker_state(self, agent_id: int, tick: int) -> dict:
+        """Read-only factual snapshot for grounded Semantics-27 evening chats."""
+        emp = self.store.query_one(
+            "SELECT f.name AS employer_name, e.wage_cents FROM employments e "
+            "JOIN firms f ON f.id=e.firm_id WHERE e.agent_id=? AND e.status='active' "
+            "ORDER BY e.id DESC LIMIT 1",
+            (int(agent_id),),
+        )
+        acct = self.store.query_one(
+            "SELECT a.balance_cents, a.currency_code, b.name AS bank_name "
+            "FROM accounts a LEFT JOIN banks b ON b.id=a.bank_id "
+            "WHERE a.owner_type='agent' AND a.owner_id=? AND a.kind='checking' "
+            "ORDER BY a.id LIMIT 1",
+            (int(agent_id),),
+        )
+        mems = [
+            str(text)[:180] for (text,) in self.store.query_tuples(
+                "SELECT text FROM memories WHERE agent_id=? AND demoted=0 AND tick<=? "
+                "ORDER BY importance DESC, tick DESC, id DESC LIMIT 3",
+                (int(agent_id), int(tick)),
+            )
+            if str(text or "").strip()
+        ]
+        inbox_subjects = [
+            {"sender_name": str(sender_name), "subject": str(subject)[:120]}
+            for sender_name, subject in self.store.query_tuples(
+                "SELECT s.name, t.subject FROM comm_deliveries d "
+                "JOIN comm_messages m ON m.id=d.message_id "
+                "JOIN comm_threads t ON t.id=m.thread_id "
+                "JOIN agents s ON s.id=m.sender_agent_id "
+                "WHERE d.recipient_agent_id=? AND d.delivery_status='delivered' "
+                "AND d.delivery_tick<=? ORDER BY d.delivery_tick DESC, d.id DESC LIMIT 2",
+                (int(agent_id), int(tick)),
+            )
+        ]
+        state = {
+            "employed": emp is not None,
+            "employer_name": str(emp["employer_name"]) if emp else None,
+            "wage_cents": int(emp["wage_cents"]) if emp else 0,
+            "bank_name": str(acct["bank_name"]) if acct and acct["bank_name"] else None,
+            "checking_balance_cents": int(acct["balance_cents"]) if acct else 0,
+            "currency_code": str(acct["currency_code"] or "USD") if acct else "USD",
+        }
+        return {"state": state, "memories": mems, "inbox_subjects": inbox_subjects}
+
     @staticmethod
-    def _has_ungrounded_detail(text: str) -> bool:
-        """Allow only cautious, impersonal provider lines grounded in supplied state."""
+    def _has_ungrounded_detail(text: str, *, grounded_persona: bool = False) -> bool:
+        """Allow only cautious, impersonal provider lines under legacy semantics,
+        or grounded in-world first-person lines under Semantics 27+."""
         lowered = text.lower()
+        if grounded_persona:
+            return bool(_OFFWORLD_UNGROUNDED_RE.search(lowered))
         if any(pattern.search(lowered) for pattern in _UNGROUNDED_DETAIL_RES):
             return True
         if _FIRST_PERSON_RE.search(lowered):

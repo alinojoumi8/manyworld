@@ -90,6 +90,14 @@ export class AgentEconomyClient {
     return this.request(`/api/v2/agent/events?cursor=${cursor}&limit=${limit}`);
   }
 
+  inbox(options: { limit?: number; includeDirectory?: boolean } = {}): Promise<JsonObject> {
+    const params = new URLSearchParams({
+      include_directory: String(options.includeDirectory ?? true),
+    });
+    if (options.limit !== undefined) params.set("limit", String(options.limit));
+    return this.request(`/api/v2/agent/inbox?${params}`);
+  }
+
   commonsRead(
     options: { kind?: "chronological" | "hot"; communityId?: number; limit?: number } = {},
   ): Promise<JsonObject> {

@@ -229,6 +229,16 @@ class McpAgentClient:
     def receipt(self, submission_id: str) -> dict[str, Any]:
         return self.call_tool("ae_action_receipt_get", {"submission_id": submission_id})
 
+    def events(self, *, cursor: int = 0, limit: int = 100) -> dict[str, Any]:
+        return self.call_tool("ae_events_list", {"cursor": int(cursor), "limit": int(limit)})
+
+    def inbox(self, *, limit: int | None = None,
+              include_directory: bool = True) -> dict[str, Any]:
+        args: dict[str, Any] = {"include_directory": bool(include_directory)}
+        if limit is not None:
+            args["limit"] = int(limit)
+        return self.call_tool("ae_inbox_read", args)
+
     def commons_read(
         self,
         *,

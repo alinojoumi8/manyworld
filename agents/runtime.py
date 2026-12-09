@@ -18,6 +18,7 @@ from engine.core import Economy
 from engine.inventory_audit import InventoryAudit
 from engine.keyed_random import policy_seed
 from engine.local_participation import is_local
+from engine.semantics import AGENT_HARNESS_SEMANTICS_VERSION
 from engine.store import load_json
 from engine.types import positive_integer_id
 from causal import CausalLinkService
@@ -1982,6 +1983,14 @@ class AgentRuntime:
                 minors = {int(row["id"]) for row in self.store.query("SELECT id FROM agents WHERE age<18")}
                 weekly_rows = [dict(row, population_tier="periphery") if int(row["agent_id"]) in minors else row
                                for row in weekly_rows]
+            if int(self.config.get("engine_semantics_version", 1)) >= AGENT_HARNESS_SEMANTICS_VERSION:
+                external_ids = {
+                    int(row["actor_id"]) for row in self.store.query(
+                        "SELECT DISTINCT actor_id FROM external_agent_connections WHERE actor_id IS NOT NULL"
+                    )
+                }
+                if external_ids:
+                    weekly_rows = [row for row in weekly_rows if int(row["agent_id"]) not in external_ids]
             weekly_ids = [
                 int(r["agent_id"]) for r in weekly_rows
                 if not living_world or r["population_tier"] == "core"
