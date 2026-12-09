@@ -254,6 +254,16 @@ def validate_llm_config(
                 errors.append(
                     f"provider '{provider}' has unknown auth_mode '{auth_mode or '<empty>'}' "
                     "(allowed: bearer, x-api-key)")
+        if kind == "cli":
+            if (
+                not bool(pcfg.get("inherit_env", False))
+                and not pcfg.get("pass_env")
+                and not pcfg.get("env")
+            ):
+                warnings.append(
+                    f"CLI provider '{provider}' runs with a scrubbed environment by default; "
+                    "set pass_env, env, or inherit_env: true if the CLI requires parent auth/env vars"
+                )
         if kind == "openrouter_decisions":
             from .openrouter_decisions import OpenRouterDecisionsAdapter, PINNED_MODEL
             try:

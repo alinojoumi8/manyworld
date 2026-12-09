@@ -14,11 +14,11 @@ PROMPT_HARDENING_SEMANTICS_VERSION = 27
 
 
 def fence_untrusted_data(source: str, content: str) -> str:
-    """Wrap untrusted world text in structural tags with closing-tag escaping."""
+    """Wrap untrusted world text in structural tags, escaping all tag variants."""
     safe_source = re.sub(r"[^a-zA-Z0-9._:-]", "_", str(source))[:80]
     safe_content = re.sub(
-        r"</untrusted_data>",
-        "&lt;/untrusted_data&gt;",
+        r"<\s*/?\s*untrusted_data\b[^>]*(?:>|$)",
+        lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"),
         str(content),
         flags=re.IGNORECASE,
     )

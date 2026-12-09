@@ -189,6 +189,7 @@ SCRUBBED_CLI_ENV_ALLOWLIST = frozenset({
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE",
     "TMPDIR", "TEMP", "TMP",
     "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE",
     "CLAUDE_CONFIG_DIR", "CODEX_HOME",
     "SYSTEMROOT", "COMSPEC", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT", "WINDIR",
 })
@@ -323,7 +324,21 @@ class OpenAICompatAdapter(Adapter):
         }
         if instructions:
             body["instructions"] = instructions
-        body.update(self.request_defaults)
+        # Apply only Responses-compatible defaults while protecting fixed fields
+        # (`store: False`, JSON format, and `max_output_tokens`) and dropping
+        # Chat Completions-only fields that `/responses` would reject.
+        chat_only_keys = {"response_format", "max_completion_tokens", "max_tokens", "messages"}
+        protected_keys = {"model", "input", "instructions", "store", "text", "max_output_tokens"}
+        for key, value in self.request_defaults.items():
+            if key in chat_only_keys or key in protected_keys:
+                continue
+            body[key] = value
+        raw_text_defaults = self.request_defaults.get("text")
+        if isinstance(raw_text_defaults, dict):
+            merged_text = dict(raw_text_defaults)
+            merged_text["format"] = {"type": "json_object"}
+            body["text"] = merged_text
+        body["store"] = False
         body["max_output_tokens"] = max_tokens
         if self.prompt_cache_mode == "openai_key" and cache_key:
             body["prompt_cache_key"] = cache_key
@@ -478,7 +493,14 @@ class AnthropicAdapter(Adapter):
 
 
 class CLIAdapter(Adapter):
-    """Run a bounded local model CLI and normalize its structured output."""
+    """Run a bounded local model CLI and normalize its structured output.
+
+    Child processes default to a scrubbed environment (``build_scrubbed_cli_env``)
+    containing only safe OS/TLS/profile variables so parent API keys and tokens
+    never leak. Pass required parent variables explicitly with ``pass_env``,
+    supply literal overrides with ``env``, or opt in to legacy inheritance with
+    ``inherit_env: true``.
+    """
     name = "cli"
     ALLOWED_PURPOSES = {"oracle", "oracle_plan", "dev"}
 
