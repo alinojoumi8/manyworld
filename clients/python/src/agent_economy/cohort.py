@@ -29,6 +29,7 @@ import os
 from pathlib import Path
 import random
 import re
+import signal
 import tempfile
 from typing import Any, Protocol, Union
 
@@ -471,6 +472,26 @@ def parse_turn_decision(raw_text: str) -> TurnDecision:
     )
 
 
+def _get_action_path(data: Mapping[str, Any], path: Sequence[str]) -> Any:
+    current: Any = data
+    for part in path:
+        if not isinstance(current, Mapping) or part not in current:
+            return None
+        current = current[part]
+    return current
+
+
+def _set_action_path(target: dict[str, Any], path: Sequence[str], value: Any) -> None:
+    current = target
+    for part in path[:-1]:
+        existing = current.get(part)
+        if not isinstance(existing, dict):
+            existing = {}
+            current[part] = existing
+        current = existing
+    current[path[-1]] = value
+
+
 def validate_action_against_catalog(
     action: Mapping[str, Any],
     catalog: Sequence[Mapping[str, Any]],
@@ -478,9 +499,9 @@ def validate_action_against_catalog(
     """Validate and lightly coerce one action against ``turn['action_catalog']``.
 
     Selects catalog descriptors by ``(type, variant)`` just like
-    ``ParticipantService._normalize_action``, preserves ``variant`` and hidden
-    catalog defaults when required, and checks field names, types, select
-    options, and numeric bounds.
+    ``ParticipantService._normalize_action``, preserves ``variant``, hidden
+    catalog defaults, and nested ``action_path`` structures, and checks field
+    names, types, select options, and numeric bounds.
     """
     if not isinstance(action, Mapping):
         return {}, ["action must be a JSON object"]
@@ -549,66 +570,85 @@ def validate_action_against_catalog(
         reason = str(spec.get("disabled_reason") or "currently unavailable")
         return {}, [f"action type '{action_type}' (variant '{spec_variant}') is disabled ({reason})"]
 
-    fields = [f for f in (spec.get("fields") or []) if isinstance(f, Mapping)]
-    field_specs = {str(f.get("name") or ""): f for f in fields if f.get("name")}
+    fields = [f for f in (spec.get("fields") or []) if isinstance(f, Mapping) and f.get("name")]
     allowed_top_keys = {"type", "variant"}
+    nested_allowed: dict[str, set[str]] = {}
+    field_paths: list[tuple[str, list[str], Mapping[str, Any]]] = []
     for f in fields:
-        path = f.get("action_path")
-        if isinstance(path, list) and path:
-            allowed_top_keys.add(str(path[0]))
-        elif f.get("name"):
-            allowed_top_keys.add(str(f["name"]))
+        fname = str(f["name"])
+        raw_path = f.get("action_path")
+        path = (
+            [str(part) for part in raw_path if str(part)]
+            if isinstance(raw_path, list) and raw_path
+            else [fname]
+        )
+        allowed_top_keys.add(path[0])
+        if len(path) > 1:
+            nested_allowed.setdefault(path[0], set()).add(path[1])
+        field_paths.append((fname, path, f))
 
     errors: list[str] = []
     normalized: dict[str, Any] = {"type": action_type}
     if requested_variant is not None or spec_variant != "default":
         normalized["variant"] = spec_variant
 
-    if field_specs:
+    if field_paths:
         unknown_keys = sorted(k for k in action if k not in allowed_top_keys)
         if unknown_keys:
             errors.append(
                 f"unknown fields for '{action_type}': {', '.join(unknown_keys)}"
             )
+        for root_key, allowed_children in nested_allowed.items():
+            sub_val = action.get(root_key)
+            if sub_val is not None:
+                if not isinstance(sub_val, Mapping):
+                    errors.append(f"field '{root_key}' for '{action_type}' must be an object")
+                else:
+                    bad_nested = sorted(k for k in sub_val if k not in allowed_children)
+                    if bad_nested:
+                        errors.append(
+                            f"unknown nested fields under '{root_key}' for '{action_type}': {', '.join(bad_nested)}"
+                        )
 
-    for fname, fspec in field_specs.items():
+    for fname, path, fspec in field_paths:
         kind = str(fspec.get("kind") or "").lower()
-        raw_val = action.get(fname)
+        raw_val = _get_action_path(action, path)
+        display_name = ".".join(path)
         if kind == "hidden":
             if "default" in fspec:
                 expected_hidden = fspec["default"]
                 if raw_val is not None and raw_val != expected_hidden:
-                    errors.append(f"hidden field '{fname}' for '{action_type}' must match catalog default")
+                    errors.append(f"hidden field '{display_name}' for '{action_type}' must match catalog default")
                     continue
-                normalized[fname] = expected_hidden
+                _set_action_path(normalized, path, expected_hidden)
             elif raw_val is not None:
-                normalized[fname] = raw_val
+                _set_action_path(normalized, path, raw_val)
             continue
         required = bool(fspec.get("required", False))
         if raw_val is None or raw_val == "":
             if required:
-                errors.append(f"missing required field '{fname}' for '{action_type}'")
+                errors.append(f"missing required field '{display_name}' for '{action_type}'")
             continue
         val: Any = raw_val
         if kind in {"integer", "int"}:
             if isinstance(raw_val, bool):
-                errors.append(f"field '{fname}' must be an integer, not bool")
+                errors.append(f"field '{display_name}' must be an integer, not bool")
                 continue
             try:
                 if isinstance(raw_val, float) and not raw_val.is_integer():
                     raise ValueError
                 val = int(raw_val)
             except (TypeError, ValueError):
-                errors.append(f"field '{fname}' must be an integer")
+                errors.append(f"field '{display_name}' must be an integer")
                 continue
         elif kind in {"number", "float"}:
             if isinstance(raw_val, bool):
-                errors.append(f"field '{fname}' must be a number, not bool")
+                errors.append(f"field '{display_name}' must be a number, not bool")
                 continue
             try:
                 val = float(raw_val)
             except (TypeError, ValueError):
-                errors.append(f"field '{fname}' must be a number")
+                errors.append(f"field '{display_name}' must be a number")
                 continue
         elif kind == "select":
             options = fspec.get("options")
@@ -618,7 +658,6 @@ def validate_action_against_catalog(
                     for opt in options
                 ]
                 if val not in valid_values:
-                    # Try matching string/int equivalent cleanly.
                     matched = None
                     for candidate in valid_values:
                         if str(candidate) == str(val):
@@ -628,32 +667,32 @@ def validate_action_against_catalog(
                         val = matched
                     else:
                         errors.append(
-                            f"field '{fname}' value {val!r} is not in allowed options {valid_values[:12]!r}"
+                            f"field '{display_name}' value is not in allowed options {valid_values[:12]!r}"
                         )
                         continue
         elif kind in {"boolean", "bool"}:
             if not isinstance(raw_val, bool):
-                errors.append(f"field '{fname}' must be a boolean")
+                errors.append(f"field '{display_name}' must be a boolean")
                 continue
             val = raw_val
         elif kind == "string":
             if isinstance(raw_val, (dict, list)):
-                errors.append(f"field '{fname}' must be a string, not {type(raw_val).__name__}")
+                errors.append(f"field '{display_name}' must be a string, not {type(raw_val).__name__}")
                 continue
             val = str(raw_val)
         if isinstance(val, (int, float)) and not isinstance(val, bool):
             lo = fspec.get("min")
             hi = fspec.get("max")
             if lo is not None and val < lo:
-                errors.append(f"field '{fname}' must be >= {lo}")
+                errors.append(f"field '{display_name}' must be >= {lo}")
                 continue
             if hi is not None and val > hi:
-                errors.append(f"field '{fname}' must be <= {hi}")
+                errors.append(f"field '{display_name}' must be <= {hi}")
                 continue
-        normalized[fname] = val
+        _set_action_path(normalized, path, val)
 
     # Preserve additional fields only when catalog entry omits a field schema (open object).
-    if not field_specs:
+    if not field_paths:
         for key, value in action.items():
             if key not in {"type", "variant"}:
                 normalized[key] = value
@@ -703,10 +742,14 @@ class DirectApiBackend:
         self._jitter = jitter_fn
 
     def estimate_max_cost(self, system_prompt: str, user_prompt: str) -> float:
-        """Upper-bound USD cost estimate across configured primary/fallback routes."""
-        in_tok = _estimate_tokens(system_prompt + user_prompt)
+        """Conservative upper-bound USD reservation across configured routes.
+
+        Uses character length + 256 framing tokens (1 byte/char upper bound on
+        BPE tokenization) plus each route's configured ``max_tokens``.
+        """
+        in_tok_upper = len(system_prompt) + len(user_prompt) + 256
         return max(
-            (route.estimate_cost(in_tok, route.max_tokens) for route in self.routes),
+            (route.estimate_cost(in_tok_upper, route.max_tokens) for route in self.routes),
             default=0.0,
         )
 
@@ -932,9 +975,13 @@ class DirectApiBackend:
 class ScrubbedCliBackend:
     """Ephemeral local CLI backend (`claude` or `codex`) with scrubbed env and scratch cwd.
 
-    Never leaks parent API keys or database URLs, disables native filesystem/shell
-    tools, sends prompts via stdin, runs inside a fresh mode-0700 temp directory,
-    and kills the child cleanly on timeout or cancellation.
+    Never leaks parent API keys or database URLs, sends prompts via stdin, runs
+    inside a fresh mode-0700 temp directory, and terminates the child process
+    group cleanly on timeout or cancellation. For ``claude``, native filesystem,
+    shell, and web tools are disabled via ``--disallowedTools``; for ``codex``,
+    ``--sandbox read-only`` prevents writes, though Codex's read-only sandbox
+    still permits read-only sandboxed commands (use ``DirectApiBackend`` or OS
+    container isolation when strict host-read isolation is required).
     """
 
     CLAUDE_DISALLOWED_TOOLS = "Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch"
@@ -1005,24 +1052,23 @@ class ScrubbedCliBackend:
         with tempfile.TemporaryDirectory(prefix="ae-cohort-cli-") as scratch_dir:
             if os.name != "nt":
                 os.chmod(scratch_dir, 0o700)
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=scratch_dir,
-                env=env,
-            )
+            exec_kwargs: dict[str, Any] = {
+                "stdin": asyncio.subprocess.PIPE,
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+                "cwd": scratch_dir,
+                "env": env,
+            }
+            if os.name != "nt":
+                exec_kwargs["start_new_session"] = True
+            proc = await asyncio.create_subprocess_exec(*cmd, **exec_kwargs)
             try:
                 stdout, stderr = await asyncio.wait_for(
                     proc.communicate(prompt.encode("utf-8")),
                     timeout=self.timeout_seconds,
                 )
             except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
+                self._terminate_process_tree(proc)
                 await proc.wait()
                 if isinstance(exc, asyncio.TimeoutError):
                     raise TimeoutError(
@@ -1045,6 +1091,20 @@ class ScrubbedCliBackend:
             provider=f"cli:{self.cli_kind}",
             model=self.model or self.cli_kind,
         )
+
+    @staticmethod
+    def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
+        """Terminate the entire child process group on POSIX, falling back to proc.kill()."""
+        if os.name != "nt" and getattr(proc, "pid", None):
+            try:
+                os.killpg(int(proc.pid), signal.SIGKILL)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
 
     def _parse_output(self, output: str, prompt: str) -> tuple[str, int, int, int]:
         if self.cli_kind == "claude":
@@ -1090,12 +1150,31 @@ CallableFn = Callable[
 
 
 class CallableBackend:
-    """Adapter turning any sync or async callable into a ``DecisionBackend``."""
+    """Adapter turning any sync or async callable into a ``DecisionBackend``.
 
-    def __init__(self, fn: CallableFn, *, provider: str = "callable", model: str = "custom") -> None:
+    Pass ``max_cost_per_call`` for paid callbacks so ``StrategicCohortRunner``
+    can reserve an explicit upper bound before concurrent dispatch; leave
+    ``max_cost_per_call=0.0`` (default) for zero-cost/deterministic callbacks.
+    """
+
+    def __init__(
+        self,
+        fn: CallableFn,
+        *,
+        provider: str = "callable",
+        model: str = "custom",
+        max_cost_per_call: float | None = None,
+    ) -> None:
         self._fn = fn
         self.provider = provider
         self.model = model
+        self.max_cost_per_call = (
+            max(0.0, float(max_cost_per_call)) if max_cost_per_call is not None else None
+        )
+
+    def estimate_max_cost(self, system_prompt: str, user_prompt: str) -> float | None:
+        del system_prompt, user_prompt
+        return self.max_cost_per_call
 
     async def complete(
         self,
@@ -1179,6 +1258,7 @@ class StrategicCohortRunner:
         self._client_factory = client_factory
         self.system_prompt = system_prompt
 
+        self._specs_by_name: dict[str, CitizenSpec] = {c.name: c for c in self.citizens}
         self._clients: dict[str, Union[AgentEconomyClient, McpAgentClient]] = {}
         self._memories: dict[str, CitizenMemory] = {c.name: CitizenMemory() for c in self.citizens}
         self._total_cost_usd: float = 0.0
@@ -1359,10 +1439,10 @@ class StrategicCohortRunner:
             )[:3000]
             parts.extend(["Recent Commons feed:", fence_untrusted("commons", commons_blob)])
         if repair_errors:
-            parts.append(
-                "PREVIOUS OUTPUT REJECTED — fix every issue below and return valid JSON:\n- "
-                + "\n- ".join(repair_errors)
-            )
+            parts.extend([
+                "PREVIOUS OUTPUT REJECTED — fix every issue below and return valid JSON:",
+                fence_untrusted("validation_errors", "\n".join(f"- {err}" for err in repair_errors)),
+            ])
         return "\n\n".join(parts)
 
     def _get_cost_cond(self) -> asyncio.Condition:
@@ -1377,10 +1457,11 @@ class StrategicCohortRunner:
     ) -> float:
         estimator = getattr(self.backend, "estimate_max_cost", None)
         if callable(estimator):
-            estimated = max(0.0, float(estimator(system_prompt, user_prompt)))
-            return estimated
-        # For custom/callable backends without explicit route pricing, reserve the
-        # bounded turn/cohort budget slice so concurrent calls cannot overspend.
+            estimated = estimator(system_prompt, user_prompt)
+            if estimated is not None:
+                return max(0.0, float(estimated))
+        # Unbounded custom callbacks reserve the bounded remaining budget slice so
+        # concurrent invocations serialize safely against max_usd_total.
         if self.budget.max_usd_total > 0:
             if remaining_turn_budget > 0:
                 return min(remaining_turn_budget, self.budget.max_usd_total)
@@ -1424,9 +1505,24 @@ class StrategicCohortRunner:
         after_tick: int | None = None,
     ) -> CitizenTurnReceipt:
         """Execute one full wake for a single citizen and return its receipt."""
+        registered = self._specs_by_name.get(citizen.name)
+        if registered is not None and registered != citizen:
+            raise ValueError(
+                f"conflicting CitizenSpec for registered citizen '{citizen.name}'"
+            )
         client = self._get_client(citizen)
-        memory = self._memories[citizen.name]
+        memory = self._memories.setdefault(citizen.name, CitizenMemory())
         stale_attempt = 0
+
+        # Retain spend, usage, and attempt counters across same-tick stale retries.
+        tracked_tick: int | None = None
+        turn_cost = 0.0
+        total_in = 0
+        total_out = 0
+        total_cached = 0
+        last_provider = ""
+        last_model = ""
+        steps_used = 0
 
         while True:
             turn = await asyncio.to_thread(self._fetch_turn_sync, client, after_tick=after_tick)
@@ -1440,7 +1536,7 @@ class StrategicCohortRunner:
                     action={"type": "do_nothing"},
                     projection_hash=projection_hash,
                     fallback_reason="world_not_advanced",
-                    error="turn target_tick did not advance past after_tick",
+                    error="world_not_advanced",
                     compactions=memory.compactions,
                 )
             if turn.get("turn_status") == "submitted":
@@ -1453,6 +1549,14 @@ class StrategicCohortRunner:
                     fallback_reason="already_submitted",
                     compactions=memory.compactions,
                 )
+            if tracked_tick != target_tick:
+                tracked_tick = target_tick
+                turn_cost = 0.0
+                total_in = 0
+                total_out = 0
+                total_cached = 0
+                steps_used = 0
+
             catalog = list(turn.get("action_catalog") or [])
             inbox = (
                 await asyncio.to_thread(self._read_inbox_sync, client)
@@ -1471,105 +1575,88 @@ class StrategicCohortRunner:
             commons_action: dict[str, Any] | None = None
             fallback_reason: str | None = None
             repair_errors: list[str] = []
-            turn_cost = 0.0
-            total_in = 0
-            total_out = 0
-            total_cached = 0
-            last_provider = ""
-            last_model = ""
-            steps_used = 0
 
-            for step in range(1, self.budget.max_steps_per_turn + 1):
-                remaining_turn = (
-                    max(0.0, self.budget.max_usd_per_turn - turn_cost)
-                    if self.budget.max_usd_per_turn > 0
-                    else 0.0
-                )
-                if self.budget.max_usd_per_turn > 0 and remaining_turn <= 1e-12:
-                    fallback_reason = "turn_usd_budget_exhausted"
-                    break
-                user_prompt = self._render_user_prompt(
-                    citizen=citizen,
-                    turn=turn,
-                    inbox=inbox,
-                    commons=commons,
-                    repair_errors=repair_errors,
-                )
-                reservation_need = self._estimate_call_reservation(
-                    self.system_prompt, user_prompt, remaining_turn_budget=remaining_turn
-                )
-                if self.budget.max_usd_per_turn > 0 and reservation_need > remaining_turn + 1e-12:
-                    fallback_reason = "turn_usd_budget_exhausted"
-                    break
-                admitted, reserved = await self._reserve_call_budget(reservation_need)
-                if not admitted:
-                    fallback_reason = "cohort_usd_budget_exhausted"
-                    break
-                steps_used = step
-                actual_cost = 0.0
-                try:
-                    resp = await self.backend.complete(
-                        system_prompt=self.system_prompt,
-                        user_prompt=user_prompt,
-                        citizen=citizen,
-                        target_tick=target_tick,
-                        attempt=step,
+            if steps_used >= self.budget.max_steps_per_turn:
+                fallback_reason = "turn_steps_budget_exhausted"
+            else:
+                for step in range(steps_used + 1, self.budget.max_steps_per_turn + 1):
+                    remaining_turn = (
+                        max(0.0, self.budget.max_usd_per_turn - turn_cost)
+                        if self.budget.max_usd_per_turn > 0
+                        else 0.0
                     )
-                    actual_cost = max(0.0, float(resp.cost_usd))
-                except Exception as exc:  # noqa: BLE001
-                    await self._settle_call_budget(reserved, 0.0)
-                    fallback_reason = f"backend_error:{type(exc).__name__}"
-                    break
-                except BaseException:
-                    await self._settle_call_budget(reserved, 0.0)
-                    raise
-                new_total = await self._settle_call_budget(reserved, actual_cost)
-                total_in += resp.in_tokens
-                total_out += resp.out_tokens
-                total_cached += resp.cached_in_tokens
-                last_provider = resp.provider
-                last_model = resp.model
-                if actual_cost > 0:
-                    turn_cost += actual_cost
-                    if self.budget.max_usd_total == 0.0 or new_total > self.budget.max_usd_total + 1e-12:
-                        fallback_reason = "cohort_usd_budget_exhausted"
-                        break
-                    if self.budget.max_usd_per_turn == 0.0 or turn_cost > self.budget.max_usd_per_turn + 1e-12:
+                    if self.budget.max_usd_per_turn > 0 and remaining_turn <= 1e-12:
                         fallback_reason = "turn_usd_budget_exhausted"
                         break
+                    user_prompt = self._render_user_prompt(
+                        citizen=citizen,
+                        turn=turn,
+                        inbox=inbox,
+                        commons=commons,
+                        repair_errors=repair_errors,
+                    )
+                    reservation_need = self._estimate_call_reservation(
+                        self.system_prompt, user_prompt, remaining_turn_budget=remaining_turn
+                    )
+                    if self.budget.max_usd_per_turn > 0 and reservation_need > remaining_turn + 1e-12:
+                        fallback_reason = "turn_usd_budget_exhausted"
+                        break
+                    admitted, reserved = await self._reserve_call_budget(reservation_need)
+                    if not admitted:
+                        fallback_reason = "cohort_usd_budget_exhausted"
+                        break
+                    steps_used = step
+                    actual_cost = 0.0
+                    try:
+                        resp = await self.backend.complete(
+                            system_prompt=self.system_prompt,
+                            user_prompt=user_prompt,
+                            citizen=citizen,
+                            target_tick=target_tick,
+                            attempt=step,
+                        )
+                        actual_cost = max(0.0, float(resp.cost_usd))
+                    except Exception as exc:  # noqa: BLE001
+                        await self._settle_call_budget(reserved, 0.0)
+                        fallback_reason = f"backend_error:{type(exc).__name__}"
+                        break
+                    except BaseException:
+                        await self._settle_call_budget(reserved, 0.0)
+                        raise
+                    new_total = await self._settle_call_budget(reserved, actual_cost)
+                    total_in += resp.in_tokens
+                    total_out += resp.out_tokens
+                    total_cached += resp.cached_in_tokens
+                    last_provider = resp.provider
+                    last_model = resp.model
+                    if actual_cost > 0:
+                        turn_cost += actual_cost
+                        if self.budget.max_usd_total == 0.0 or new_total > self.budget.max_usd_total + 1e-12:
+                            fallback_reason = "cohort_usd_budget_exhausted"
+                            break
+                        if self.budget.max_usd_per_turn == 0.0 or turn_cost > self.budget.max_usd_per_turn + 1e-12:
+                            fallback_reason = "turn_usd_budget_exhausted"
+                            break
 
-                try:
-                    decision = parse_turn_decision(resp.text)
-                except ValueError as exc:
-                    repair_errors = [str(exc)]
-                    fallback_reason = "invalid_json_decision"
-                    continue
+                    try:
+                        decision = parse_turn_decision(resp.text)
+                    except ValueError as exc:
+                        repair_errors = [str(exc)]
+                        fallback_reason = "invalid_json_decision"
+                        continue
 
-                normalized, errors = validate_action_against_catalog(decision.action, catalog)
-                if errors:
-                    repair_errors = errors
-                    fallback_reason = "catalog_validation_failed"
-                    continue
+                    normalized, errors = validate_action_against_catalog(decision.action, catalog)
+                    if errors:
+                        repair_errors = errors
+                        fallback_reason = "catalog_validation_failed"
+                        continue
 
-                chosen_action = normalized
-                rationale_summary = decision.rationale_summary
-                memory_note = decision.memory_note
-                commons_action = decision.commons_action
-                fallback_reason = None
-                break
-
-            commons_status: str | None = None
-            if (
-                citizen.commons_enabled
-                and citizen.max_commons_actions_per_turn > 0
-                and commons_action is not None
-                and fallback_reason is None
-            ):
-                try:
-                    await asyncio.to_thread(client.commons_act, commons_action)
-                    commons_status = "accepted"
-                except AgentEconomyError as exc:
-                    commons_status = f"rejected:{exc.code}"
+                    chosen_action = normalized
+                    rationale_summary = decision.rationale_summary
+                    memory_note = decision.memory_note
+                    commons_action = decision.commons_action
+                    fallback_reason = None
+                    break
 
             idempotency_key = self._build_idempotency_key(
                 citizen, target_tick, projection_hash, retry_nonce=stale_attempt
@@ -1586,6 +1673,22 @@ class StrategicCohortRunner:
             if status == "stale" and stale_attempt < self.max_stale_retries:
                 stale_attempt += 1
                 continue
+
+            # Dispatch optional Commons action only after world submission is accepted
+            # so a stale retry never replays duplicate Commons writes for the same tick.
+            commons_status: str | None = None
+            if (
+                status in {"queued", "executed"}
+                and citizen.commons_enabled
+                and citizen.max_commons_actions_per_turn > 0
+                and commons_action is not None
+                and fallback_reason is None
+            ):
+                try:
+                    await asyncio.to_thread(client.commons_act, commons_action)
+                    commons_status = "accepted"
+                except AgentEconomyError as exc:
+                    commons_status = f"rejected:{exc.code}"
 
             memory.record(
                 tick=target_tick,
@@ -1617,6 +1720,14 @@ class StrategicCohortRunner:
                 compactions=memory.compactions,
             )
 
+    @staticmethod
+    def _safe_error_code(exc: Exception) -> str:
+        """Return a secret-free diagnostic code without copying raw exception text."""
+        if isinstance(exc, AgentEconomyError):
+            code = re.sub(r"[^a-zA-Z0-9._:-]", "_", str(exc.code or "gateway_error"))[:64]
+            return f"AgentEconomyError:{exc.status_code}:{code}"
+        return type(exc).__name__
+
     async def run_day(
         self,
         *,
@@ -1636,7 +1747,7 @@ class StrategicCohortRunner:
                         target_tick=int(after_tick + 1) if after_tick is not None else 0,
                         status="error",
                         action={"type": "do_nothing"},
-                        error=f"{type(exc).__name__}: {str(exc)[:200]}",
+                        error=self._safe_error_code(exc),
                     )
 
         receipts = list(await asyncio.gather(*(_guarded(c) for c in self.citizens)))
@@ -1649,23 +1760,36 @@ class StrategicCohortRunner:
             world_stepped=False,
         )
         if step_world_fn is not None and summary.all_accepted:
-            res = step_world_fn()
-            if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
-                res = await res
-            skipped_status = None
-            if res is False:
-                skipped_status = "skipped"
-            elif isinstance(res, Mapping):
-                raw_status = str(res.get("status") or "").strip().lower()
-                if raw_status in {"limit_reached", "already_running", "skipped", "error", "halted"}:
-                    skipped_status = raw_status
-                elif res.get("advanced") is False:
-                    skipped_status = "not_advanced"
-            if skipped_status is not None:
-                summary.world_stepped = False
-                summary.step_error = f"world_step_not_advanced:{skipped_status}"
+            unique_ticks = {r.target_tick for r in receipts}
+            if len(unique_ticks) > 1:
+                summary.step_error = (
+                    f"mixed_target_ticks:{','.join(str(t) for t in sorted(unique_ticks))}"
+                )
             else:
-                summary.world_stepped = True
+                try:
+                    res = step_world_fn()
+                    if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
+                        res = await res
+                except Exception as exc:  # noqa: BLE001
+                    summary.world_stepped = False
+                    summary.step_error = f"step_failed:{self._safe_error_code(exc)}"
+                else:
+                    skipped_status = None
+                    if res is False:
+                        skipped_status = "skipped"
+                    elif isinstance(res, Mapping):
+                        raw_status = str(res.get("status") or "").strip().lower()
+                        if raw_status in {"limit_reached", "already_running", "skipped", "error", "halted"}:
+                            skipped_status = raw_status
+                        elif res.get("advanced") is False:
+                            skipped_status = "not_advanced"
+                        elif res.get("tick") is not None and target_tick > 0 and int(res["tick"]) != target_tick:
+                            skipped_status = f"tick_mismatch_expected_{target_tick}_got_{int(res['tick'])}"
+                    if skipped_status is not None:
+                        summary.world_stepped = False
+                        summary.step_error = f"world_step_not_advanced:{skipped_status}"
+                    else:
+                        summary.world_stepped = True
         if self.receipts_dir is not None:
             self.receipts_dir.mkdir(parents=True, exist_ok=True)
             record = {

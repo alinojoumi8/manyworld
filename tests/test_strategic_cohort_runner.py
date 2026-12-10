@@ -295,6 +295,7 @@ def test_catalog_validation_bounded_repair_and_safe_fallback(tmp_path):
         assert receipt.action == {"type": "move_deposits", "to_bank_id": 2}
         assert receipt.fallback_reason is None
         assert "PREVIOUS OUTPUT REJECTED" in attempts_seen[1][1]
+        assert '<untrusted_data source="validation_errors">' in attempts_seen[1][1]
 
     # Always-invalid output exhausts max_steps_per_turn and falls back safely to do_nothing.
     with StrategicCohortRunner(
@@ -602,6 +603,27 @@ def test_cli_config_loader_fencing_and_hermes_env_scrubbing(tmp_path, monkeypatc
     cred = tmp_path / "maya-cred.json"
     cred.write_text(json.dumps({"access_token": "tok-from-file"}), encoding="utf-8")
     monkeypatch.setenv("OMAR_TOKEN", "tok-from-env")
+    # Config loader requires explicit pricing when USD caps are enabled.
+    cfg_missing_price = tmp_path / "cohort_missing_price.yaml"
+    cfg_missing_price.write_text(
+        json.dumps({
+            "citizens": [{"name": "Maya", "token_file": str(cred), "persona": "Engineer"}],
+            "backend": {
+                "kind": "direct",
+                "primary": {
+                    "provider": "openai_compat",
+                    "model": "grok-4.7",
+                    "base_url": "https://api.x.ai/v1",
+                    "api_key_env": "XAI_API_KEY",
+                },
+            },
+            "budget": {"max_steps_per_turn": 2, "max_usd_total": 1.5},
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="input_cost_per_million"):
+        load_cohort_config(cfg_missing_price)
+
     cfg_file = tmp_path / "cohort.yaml"
     cfg_file.write_text(
         json.dumps({
@@ -617,6 +639,8 @@ def test_cli_config_loader_fencing_and_hermes_env_scrubbing(tmp_path, monkeypatc
                     "base_url": "https://api.x.ai/v1",
                     "api_key_env": "XAI_API_KEY",
                     "api_mode": "responses",
+                    "input_cost_per_million": 0.0,
+                    "output_cost_per_million": 0.0,
                 },
             },
             "budget": {"max_steps_per_turn": 2, "max_usd_total": 1.5},
@@ -630,10 +654,11 @@ def test_cli_config_loader_fencing_and_hermes_env_scrubbing(tmp_path, monkeypatc
     assert isinstance(backend, DirectApiBackend)
     assert budget.max_steps_per_turn == 2 and budget.max_usd_total == 1.5
 
-    # Legacy scripts/hermes_citizens.py env scrubbing drops unrelated parent secrets.
+    # Legacy scripts/hermes_citizens.py env scrubbing drops unrelated parent secrets while keeping proxy/TLS vars.
     scrubbed_hermes = _scrubbed_hermes_env({
         "PATH": "/usr/bin",
         "SSL_CERT_FILE": "/etc/ssl/ca.pem",
+        "HTTPS_PROXY": "http://127.0.0.1:8888",
         "HERMES_HOME": "/tmp/hermes",
         "ANTHROPIC_API_KEY": "secret-a",
         "OPENAI_API_KEY": "secret-o",
@@ -642,6 +667,7 @@ def test_cli_config_loader_fencing_and_hermes_env_scrubbing(tmp_path, monkeypatc
     })
     assert scrubbed_hermes["PATH"] == "/usr/bin"
     assert scrubbed_hermes["SSL_CERT_FILE"] == "/etc/ssl/ca.pem"
+    assert scrubbed_hermes["HTTPS_PROXY"] == "http://127.0.0.1:8888"
     assert scrubbed_hermes["HERMES_HOME"] == "/tmp/hermes"
     for leaked in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "DATABASE_URL"):
         assert leaked not in scrubbed_hermes
@@ -947,3 +973,202 @@ def test_variant_catalog_validation_concurrent_budget_reservation_renewed_stale_
         assert len(run_summary.days) == 1
         assert run_summary.days[0].world_stepped is False
         assert run_summary.days[0].step_error == "world_step_not_advanced:limit_reached"
+
+
+def test_nested_action_path_stale_limits_mixed_ticks_step_failure_and_safe_errors(tmp_path):
+    # 1. Nested action_path (like found_company's business_idea.*) is validated and preserved.
+    nested_catalog = [
+        {
+            "type": "found_company",
+            "enabled": True,
+            "fields": [
+                {"name": "name", "kind": "string", "required": True},
+                {
+                    "name": "customer_problem",
+                    "action_path": ["business_idea", "customer_problem"],
+                    "kind": "string",
+                    "required": True,
+                },
+                {
+                    "name": "offering",
+                    "action_path": ["business_idea", "offering"],
+                    "kind": "string",
+                    "required": True,
+                },
+            ],
+        }
+    ]
+    norm_nested, errs_nested = validate_action_against_catalog(
+        {
+            "type": "found_company",
+            "name": "Northstar",
+            "business_idea": {"customer_problem": "High energy bills", "offering": "Heat pumps"},
+        },
+        nested_catalog,
+    )
+    assert errs_nested == []
+    assert norm_nested == {
+        "type": "found_company",
+        "name": "Northstar",
+        "business_idea": {"customer_problem": "High energy bills", "offering": "Heat pumps"},
+    }
+    _, errs_bad_nested = validate_action_against_catalog(
+        {
+            "type": "found_company",
+            "name": "Northstar",
+            "business_idea": {"customer_problem": "High bills", "offering": "Pumps", "extra": 1},
+        },
+        nested_catalog,
+    )
+    assert errs_bad_nested and "unknown nested fields" in errs_bad_nested[0]
+
+    # 2. Same-tick stale retry retains spend/step caps and never replays Commons on stale.
+    commons_posts = 0
+    submits = 0
+
+    class _StaleCommonsClient:
+        def close(self) -> None:
+            pass
+
+        def turn(self, *, after_tick=None, wait_seconds=0):
+            return {
+                "target_tick": 7,
+                "turn_status": "open",
+                "projection_hash": "1" * 64,
+                "observations": {},
+                "action_catalog": [{"type": "do_nothing", "enabled": True, "fields": []}],
+            }
+
+        def inbox(self, *, limit=8):
+            return {"messages": [], "directory": []}
+
+        def commons_read(self, *, limit=10):
+            return {"entries": []}
+
+        def commons_act(self, action):
+            nonlocal commons_posts
+            commons_posts += 1
+            return {"ok": True}
+
+        def submit_action(self, **kwargs):
+            nonlocal submits
+            submits += 1
+            return {"submission_id": f"s-{submits}", "status": "stale" if submits == 1 else "queued"}
+
+    backend_hits = 0
+
+    def priced_once(*_args):
+        nonlocal backend_hits
+        backend_hits += 1
+        return BackendResponse(
+            text='{"action":{"type":"do_nothing"},"commons_action":{"type":"post","body":"Hi"}}',
+            in_tokens=50,
+            out_tokens=10,
+            cost_usd=0.04,
+            provider="callable",
+            model="priced",
+        )
+
+    c_main = CitizenSpec(name="Ada", token="tok-secret-ada", persona="Careful")
+    with StrategicCohortRunner(
+        citizens=[c_main],
+        backend=CallableBackend(priced_once, max_cost_per_call=0.04),
+        budget=CohortBudget(max_steps_per_turn=3, max_usd_per_turn=0.05, max_usd_total=0.20),
+        max_stale_retries=2,
+        client_factory=lambda _c: _StaleCommonsClient(),
+    ) as stale_cap_runner:
+        # Conflicting spec for same citizen name must be rejected.
+        with pytest.raises(ValueError, match="conflicting CitizenSpec"):
+            asyncio.run(
+                stale_cap_runner.run_citizen_turn(
+                    CitizenSpec(name="Ada", token="tok-other", persona="Imposter")
+                )
+            )
+        rec = asyncio.run(stale_cap_runner.run_citizen_turn(c_main))
+        # Attempt 1 spent $0.04 and got stale; retry kept $0.04 turn_cost -> remaining $0.01 < $0.04
+        # so backend was NOT called a second time and stale Commons post was never sent!
+        assert backend_hits == 1
+        assert commons_posts == 0
+        assert rec.cost_usd == pytest.approx(0.04)
+        assert rec.fallback_reason == "turn_usd_budget_exhausted"
+
+    # 3. Mixed target_ticks refuse to step; step exception persists receipts without leaking secrets;
+    #    raw client exception text (containing bearer token) is excluded from receipt.error.
+    class _TickClient(_StaleCommonsClient):
+        def __init__(self, tick: int, *, explode: bool = False):
+            self._tick = tick
+            self._explode = explode
+
+        def turn(self, *, after_tick=None, wait_seconds=0):
+            if self._explode:
+                raise RuntimeError("auth failed with Bearer tok-super-secret-xyz")
+            return {
+                "target_tick": self._tick,
+                "turn_status": "open",
+                "projection_hash": "2" * 64,
+                "observations": {},
+                "action_catalog": [{"type": "do_nothing", "enabled": True, "fields": []}],
+            }
+
+        def submit_action(self, **kwargs):
+            return {"submission_id": f"ok-{self._tick}", "status": "queued"}
+
+    c_a = CitizenSpec(name="A", token="tok-a", persona="p")
+    c_b = CitizenSpec(name="B", token="tok-b", persona="p")
+    step_called = 0
+
+    def step_counter():
+        nonlocal step_called
+        step_called += 1
+        return {"tick": 6}
+
+    with StrategicCohortRunner(
+        citizens=[c_a, c_b],
+        backend=CallableBackend(lambda *a: {"action": {"type": "do_nothing"}}),
+        client_factory=lambda c: _TickClient(5 if c.name == "A" else 6),
+    ) as mixed_runner:
+        mixed_day = asyncio.run(mixed_runner.run_day(step_world_fn=step_counter))
+        assert mixed_day.all_accepted
+        assert mixed_day.world_stepped is False
+        assert mixed_day.step_error == "mixed_target_ticks:5,6"
+        assert step_called == 0
+
+    # Step exception must still persist the accepted receipts to JSONL without crashing.
+    receipts_dir = tmp_path / "step_fail_receipts"
+    with StrategicCohortRunner(
+        citizens=[c_a],
+        backend=CallableBackend(lambda *a: {"action": {"type": "do_nothing"}}),
+        receipts_dir=receipts_dir,
+        client_factory=lambda _c: _TickClient(5),
+    ) as step_fail_runner:
+        def boom():
+            raise TimeoutError("step timed out with secret=tok-super-secret")
+
+        day_fail = asyncio.run(step_fail_runner.run_day(step_world_fn=boom))
+        assert day_fail.all_accepted
+        assert day_fail.world_stepped is False
+        assert day_fail.step_error == "step_failed:TimeoutError"
+        journal = (receipts_dir / "cohort-receipts.jsonl").read_text(encoding="utf-8")
+        assert "tok-super-secret" not in journal
+        assert "step_failed:TimeoutError" in journal
+
+    # Step response tick mismatch marks world_stepped=False.
+    with StrategicCohortRunner(
+        citizens=[c_a],
+        backend=CallableBackend(lambda *a: {"action": {"type": "do_nothing"}}),
+        client_factory=lambda _c: _TickClient(5),
+    ) as mismatch_runner:
+        day_mm = asyncio.run(mismatch_runner.run_day(step_world_fn=lambda: {"tick": 4}))
+        assert day_mm.world_stepped is False
+        assert day_mm.step_error == "world_step_not_advanced:tick_mismatch_expected_5_got_4"
+
+    # Client exception must not leak raw exception text / bearer token into receipt.error.
+    with StrategicCohortRunner(
+        citizens=[c_a],
+        backend=CallableBackend(lambda *a: {"action": {"type": "do_nothing"}}),
+        client_factory=lambda _c: _TickClient(5, explode=True),
+    ) as err_runner:
+        day_err = asyncio.run(err_runner.run_day())
+        assert not day_err.all_accepted
+        assert day_err.receipts[0].error == "RuntimeError"
+        assert "tok-super-secret" not in json.dumps(day_err.to_dict())

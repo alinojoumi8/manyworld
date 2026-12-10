@@ -79,7 +79,19 @@ def _load_citizen_token(entry: dict[str, Any], *, base_dir: Path) -> str:
     raise RuntimeError(f"citizen '{entry.get('name')}' requires token_env or token_file")
 
 
-def _build_route(cfg: dict[str, Any]) -> ModelRoute:
+def _build_route(cfg: dict[str, Any], *, require_explicit_pricing: bool = False) -> ModelRoute:
+    if require_explicit_pricing:
+        missing = [
+            key
+            for key in ("input_cost_per_million", "output_cost_per_million")
+            if key not in cfg or cfg[key] is None
+        ]
+        if missing:
+            raise ValueError(
+                f"direct route '{cfg.get('model', '')}' must explicitly specify "
+                f"{', '.join(missing)} when USD budget caps are enabled "
+                "(use 0.0 explicitly for a free route)"
+            )
     return ModelRoute(
         provider=str(cfg.get("provider", "openai_compat")),
         model=str(cfg.get("model", "")),
@@ -119,6 +131,17 @@ def load_cohort_config(config_path: str | Path) -> tuple[list[CitizenSpec], Deci
         for item in citizen_rows
     ]
 
+    bcfg = raw.get("budget") or {}
+    budget = CohortBudget(
+        max_steps_per_turn=int(bcfg.get("max_steps_per_turn", 3)),
+        max_usd_per_turn=float(bcfg.get("max_usd_per_turn", 0.25)),
+        max_usd_total=float(bcfg.get("max_usd_total", 10.0)),
+        context_char_budget=int(bcfg.get("context_char_budget", 24_000)),
+        compaction_ratio=float(bcfg.get("compaction_ratio", 0.75)),
+        max_memory_entries=int(bcfg.get("max_memory_entries", 24)),
+    )
+    usd_caps_enabled = budget.max_usd_per_turn > 0 or budget.max_usd_total > 0
+
     backend_cfg = raw.get("backend")
     if not isinstance(backend_cfg, dict):
         raise ValueError("cohort config must define a 'backend' mapping")
@@ -130,8 +153,12 @@ def load_cohort_config(config_path: str | Path) -> tuple[list[CitizenSpec], Deci
             raise ValueError("direct backend requires a 'primary' model route")
         fallback_cfgs = backend_cfg.get("fallbacks") or []
         backend = DirectApiBackend(
-            _build_route(primary_cfg),
-            fallbacks=[_build_route(f) for f in fallback_cfgs if isinstance(f, dict)],
+            _build_route(primary_cfg, require_explicit_pricing=usd_caps_enabled),
+            fallbacks=[
+                _build_route(f, require_explicit_pricing=usd_caps_enabled)
+                for f in fallback_cfgs
+                if isinstance(f, dict)
+            ],
             max_retries=int(backend_cfg.get("max_retries", 3)),
             retry_base_seconds=float(backend_cfg.get("retry_base_seconds", 0.5)),
             retry_max_seconds=float(backend_cfg.get("retry_max_seconds", 8.0)),
@@ -148,15 +175,6 @@ def load_cohort_config(config_path: str | Path) -> tuple[list[CitizenSpec], Deci
     else:
         raise ValueError(f"unsupported backend kind '{kind}'; expected 'direct' or 'cli'")
 
-    bcfg = raw.get("budget") or {}
-    budget = CohortBudget(
-        max_steps_per_turn=int(bcfg.get("max_steps_per_turn", 3)),
-        max_usd_per_turn=float(bcfg.get("max_usd_per_turn", 0.25)),
-        max_usd_total=float(bcfg.get("max_usd_total", 10.0)),
-        context_char_budget=int(bcfg.get("context_char_budget", 24_000)),
-        compaction_ratio=float(bcfg.get("compaction_ratio", 0.75)),
-        max_memory_entries=int(bcfg.get("max_memory_entries", 24)),
-    )
     return citizens, backend, budget
 
 
