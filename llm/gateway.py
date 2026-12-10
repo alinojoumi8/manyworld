@@ -733,7 +733,9 @@ class Gateway:
                             role=req.role, purpose=req.purpose, tick=req.tick)
             raise ProviderConfigurationError([f"routed provider '{provider}' is unavailable"])
         cache_key = self._cache_key(req, provider, model)
-        provider_cache_key = f"{self.run_id}:{req.role}:{req.purpose}:{req.agent_id or 'shared'}"
+        # Share provider KV-cache routing buckets across citizens of the same
+        # run, role, and purpose instead of sharding by agent_id.
+        provider_cache_key = f"{self.run_id}:{req.role}:{req.purpose}"
         attempt_ids: list[int] = []
         logical_deadline = time.monotonic() + self.logical_deadline_s
         operational_log(logger, logging.DEBUG, "llm.request.started",

@@ -39,10 +39,12 @@ from .prompt_slices import (
     INSTITUTIONAL_ACTIONS_SUFFIX,
     LABOR_IPO_ACTIONS_SUFFIX,
     NUMERIC_GROUNDING_SUFFIX,
+    PROMPT_HARDENING_SEMANTICS_VERSION,
     SEMANTICS7_INSTITUTIONAL_ACTIONS_SUFFIX,
     STARTUP_ACTIONS_SUFFIX,
     SYSTEM_PREFIX,
     assemble_domain_system_prompt,
+    fence_untrusted_data,
     render_cognition_and_civic_user_slices,
 )
 
@@ -2480,19 +2482,34 @@ class ContextBuilder:
                     str(item[0]),
                 ))
             lines.append("[BELIEFS] " + ", ".join(f"{k}={v}" for k, v in belief_items[:8]))
+        fence_untrusted = int(
+            getattr(self, "engine_semantics_version", config.get("engine_semantics_version", 2))
+        ) >= PROMPT_HARDENING_SEMANTICS_VERSION
         mems = context.get("memories", [])
         if mems:
             label = (
                 "[MEMORIES - HISTORICAL; NUMERIC VALUES MAY BE STALE]"
                 if grounding_active else "[MEMORIES]"
             )
-            lines.append(label + "\n- " + "\n- ".join(mems[:6]))
+            body = "- " + "\n- ".join(mems[:6])
+            lines.append(
+                f"{label}\n{fence_untrusted_data('memories', body)}"
+                if fence_untrusted else f"{label}\n{body}"
+            )
         news = context.get("news", [])
         if news:
-            lines.append("[TODAY — NEWS]\n- " + "\n- ".join(n["headline"] for n in news[:5]))
+            body = "- " + "\n- ".join(n["headline"] for n in news[:5])
+            lines.append(
+                f"[TODAY — NEWS]\n{fence_untrusted_data('news', body)}"
+                if fence_untrusted else f"[TODAY — NEWS]\n{body}"
+            )
         heard = context.get("heard", [])
         if heard:
-            lines.append("[HEARD]\n- " + "\n- ".join(h["text"] for h in heard[:5]))
+            body = "- " + "\n- ".join(h["text"] for h in heard[:5])
+            lines.append(
+                f"[HEARD]\n{fence_untrusted_data('heard', body)}"
+                if fence_untrusted else f"[HEARD]\n{body}"
+            )
         inbox = context.get("authorized_inbox", [])
         if inbox:
             lines.append(

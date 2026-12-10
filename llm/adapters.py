@@ -185,8 +185,41 @@ class MockAdapter(Adapter):
 # ─────────────────────────────────────────────────────────────────────────────
 # OpenAI-compatible (Kimi / MiniMax / OpenRouter / vLLM / Ollama)
 # ─────────────────────────────────────────────────────────────────────────────
+SCRUBBED_CLI_ENV_ALLOWLIST = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE",
+    "TMPDIR", "TEMP", "TMP",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE",
+    "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+    "SYSTEMROOT", "COMSPEC", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT", "WINDIR",
+})
+
+
+def build_scrubbed_cli_env(
+    base_env: Optional[dict[str, str]] = None,
+    extra_env: Optional[dict[str, str]] = None,
+    *,
+    pass_env: tuple[str, ...] | list[str] = (),
+) -> dict[str, str]:
+    """Build a minimal subprocess env that never leaks parent API keys or tokens."""
+    source = os.environ if base_env is None else base_env
+    allowed = set(SCRUBBED_CLI_ENV_ALLOWLIST) | {str(k) for k in pass_env if str(k).strip()}
+    clean: dict[str, str] = {
+        key: str(value)
+        for key, value in source.items()
+        if key in allowed
+    }
+    clean.setdefault("TERM", "dumb")
+    clean.setdefault("LANG", "C.UTF-8")
+    if extra_env:
+        for key, value in extra_env.items():
+            clean[str(key)] = str(value)
+    return clean
+
+
 class OpenAICompatAdapter(Adapter):
     name = "openai_compat"
+    API_MODES = {"chat_completions", "responses"}
 
     def __init__(self, config: dict):
         self.base_url = str(config["base_url"]).rstrip("/")
@@ -196,6 +229,12 @@ class OpenAICompatAdapter(Adapter):
         self.timeout = float(config.get("timeout_s", 60.0))
         self.healthcheck_path = str(config.get("healthcheck_path", "/models"))
         self.max_tokens_field = str(config.get("max_tokens_field", "max_tokens"))
+        self.api_mode = str(config.get("api_mode", "chat_completions")).strip().lower()
+        if self.api_mode not in self.API_MODES:
+            raise ValueError(
+                f"unsupported openai_compat api_mode '{self.api_mode}'; "
+                f"expected one of {sorted(self.API_MODES)}"
+            )
         self.request_defaults = dict(config.get("request_defaults", {}) or {})
         # `prompt_cache_key` is the backwards-compatible alias for profiles
         # that predate the explicit provider cache contract.
@@ -205,6 +244,10 @@ class OpenAICompatAdapter(Adapter):
 
     async def complete(self, model, messages, *, purpose="", context=None, max_tokens=700,
                        temperature=0.7, cache_key="") -> AdapterResult:
+        if self.api_mode == "responses":
+            return await self._complete_responses(
+                model, messages, purpose=purpose, context=context,
+                max_tokens=max_tokens, temperature=temperature, cache_key=cache_key)
         import httpx
         headers = {"Content-Type": "application/json"}
         if not self.auth_none:
@@ -258,6 +301,88 @@ class OpenAICompatAdapter(Adapter):
             reported_usage=(usage["prompt_tokens"], usage["completion_tokens"])
             if "prompt_tokens" in usage and "completion_tokens" in usage else None)
 
+    async def _complete_responses(self, model, messages, *, purpose="", context=None,
+                                  max_tokens=700, temperature=0.7, cache_key="") -> AdapterResult:
+        """OpenAI/xAI Responses API (`/v1/responses`) wire path (`store: false`)."""
+        import httpx
+        headers = {"Content-Type": "application/json"}
+        if not self.auth_none:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        instructions = "\n".join(
+            str(m.get("content", "")) for m in messages if m.get("role") == "system"
+        )
+        input_items = [
+            {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
+            for m in messages if m.get("role") != "system"
+        ]
+        body: dict[str, Any] = {
+            "model": model,
+            "input": input_items,
+            "temperature": temperature,
+            "store": False,
+            "text": {"format": {"type": "json_object"}},
+        }
+        if instructions:
+            body["instructions"] = instructions
+        # Apply only Responses-compatible defaults while protecting fixed fields
+        # (`store: False`, JSON format, and `max_output_tokens`) and dropping
+        # Chat Completions-only fields that `/responses` would reject.
+        chat_only_keys = {"response_format", "max_completion_tokens", "max_tokens", "messages"}
+        protected_keys = {"model", "input", "instructions", "store", "text", "max_output_tokens"}
+        for key, value in self.request_defaults.items():
+            if key in chat_only_keys or key in protected_keys:
+                continue
+            body[key] = value
+        raw_text_defaults = self.request_defaults.get("text")
+        if isinstance(raw_text_defaults, dict):
+            merged_text = dict(raw_text_defaults)
+            merged_text["format"] = {"type": "json_object"}
+            body["text"] = merged_text
+        body["store"] = False
+        body["max_output_tokens"] = max_tokens
+        if self.prompt_cache_mode == "openai_key" and cache_key:
+            body["prompt_cache_key"] = cache_key
+        endpoint = f"{self.base_url}/responses"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.post(endpoint, headers=headers, json=body)
+                try:
+                    resp.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    _raise_http_error(resp, self.base_url, exc)
+                data = resp.json()
+        except httpx.TimeoutException as exc:
+            raise AdapterTimeoutError(self.base_url, self.timeout) from exc
+        text = str(data.get("output_text") or "")
+        if not text and isinstance(data.get("output"), list):
+            parts: list[str] = []
+            for item in data["output"]:
+                if not isinstance(item, dict):
+                    continue
+                for block in item.get("content") or []:
+                    if isinstance(block, dict) and block.get("type") in {"output_text", "text"}:
+                        parts.append(str(block.get("text", "")))
+            text = "".join(parts)
+        usage = data.get("usage", {}) or {}
+        in_details = usage.get("input_tokens_details", {}) or {}
+        cached_in = int(
+            in_details.get("cached_tokens", 0)
+            or usage.get("cache_read_input_tokens", 0)
+            or 0
+        )
+        in_tok_raw = usage.get("input_tokens")
+        out_tok_raw = usage.get("output_tokens")
+        return AdapterResult(
+            text=text,
+            in_tokens=int(in_tok_raw or 0) or sum(estimate_tokens(m["content"]) for m in messages),
+            out_tokens=int(out_tok_raw or 0) or estimate_tokens(text),
+            cached_in_tokens=cached_in,
+            raw=data,
+            reported_cost_usd=float(usage["cost"]) if (context or {}).get("_evaluation") is not None
+                and finite_number(usage.get("cost"), 0, 1_000_000) else None,
+            reported_usage=(int(in_tok_raw), int(out_tok_raw))
+            if in_tok_raw is not None and out_tok_raw is not None else None)
+
     async def healthcheck(self, model: str) -> dict:
         import httpx
         headers = {}
@@ -291,6 +416,7 @@ class OpenAICompatAdapter(Adapter):
 
 class AnthropicAdapter(Adapter):
     name = "anthropic"
+    AUTH_MODES = {"x-api-key", "bearer"}
 
     def __init__(self, config: dict | str | None = None, *, timeout: float = 60.0):
         # Accept the historical string constructor for third-party callers.
@@ -299,9 +425,24 @@ class AnthropicAdapter(Adapter):
         config = config or {}
         api_key_env = str(config.get("api_key_env", "ANTHROPIC_API_KEY"))
         self.api_key = os.environ.get(api_key_env, "")
+        self.base_url = str(config.get("base_url", "https://api.anthropic.com")).rstrip("/")
+        self.auth_mode = str(config.get("auth_mode", "x-api-key")).strip().lower()
+        if self.auth_mode not in self.AUTH_MODES:
+            raise ValueError(
+                f"unsupported anthropic auth_mode '{self.auth_mode}'; "
+                f"expected one of {sorted(self.AUTH_MODES)}"
+            )
+        self.anthropic_version = str(config.get("anthropic_version", "2023-06-01"))
         self.timeout = float(config.get("timeout_s", timeout))
         self.prompt_cache_mode = normalize_prompt_cache_mode(
             config.get("prompt_cache_mode"))
+
+    def _messages_endpoint(self) -> str:
+        if self.base_url.endswith("/v1/messages"):
+            return self.base_url
+        if self.base_url.endswith("/v1"):
+            return f"{self.base_url}/messages"
+        return f"{self.base_url}/v1/messages"
 
     async def complete(self, model, messages, *, purpose="", context=None, max_tokens=700,
                        temperature=0.7, cache_key="") -> AdapterResult:
@@ -314,11 +455,17 @@ class AnthropicAdapter(Adapter):
                 "cache_control": {"type": "ephemeral"},
             }]
         convo = [{"role": m["role"], "content": m["content"]} for m in messages if m["role"] != "system"]
-        headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01",
-                   "content-type": "application/json"}
+        headers = {
+            "anthropic-version": self.anthropic_version,
+            "content-type": "application/json",
+        }
+        if self.auth_mode == "bearer":
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        else:
+            headers["x-api-key"] = self.api_key
         body = {"model": model, "system": system, "messages": convo,
                 "max_tokens": max_tokens, "temperature": temperature}
-        endpoint = "https://api.anthropic.com/v1/messages"
+        endpoint = self._messages_endpoint()
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 resp = await client.post(endpoint, headers=headers, json=body)
@@ -346,7 +493,14 @@ class AnthropicAdapter(Adapter):
 
 
 class CLIAdapter(Adapter):
-    """Run a bounded local model CLI and normalize its structured output."""
+    """Run a bounded local model CLI and normalize its structured output.
+
+    Child processes default to a scrubbed environment (``build_scrubbed_cli_env``)
+    containing only safe OS/TLS/profile variables so parent API keys and tokens
+    never leak. Pass required parent variables explicitly with ``pass_env``,
+    supply literal overrides with ``env``, or opt in to legacy inheritance with
+    ``inherit_env: true``.
+    """
     name = "cli"
     ALLOWED_PURPOSES = {"oracle", "oracle_plan", "dev"}
 
@@ -378,6 +532,11 @@ class CLIAdapter(Adapter):
             str(key): os.path.expandvars(str(value))
             for key, value in raw_env.items()
         }
+        self.inherit_env = bool(config.get("inherit_env", False))
+        raw_pass_env = config.get("pass_env", []) or []
+        if not isinstance(raw_pass_env, list) or not all(isinstance(v, str) for v in raw_pass_env):
+            raise TypeError("CLI adapter pass_env must be a list of strings")
+        self.pass_env = tuple(v.strip() for v in raw_pass_env if v.strip())
 
         raw_purposes = config.get("allowed_purposes")
         if raw_purposes is None:
@@ -562,9 +721,11 @@ class CLIAdapter(Adapter):
                 max_tokens=max_tokens, temperature=temperature)
             for arg in self.args
         ]
-        process_env = None
-        if self.env:
-            process_env = {**os.environ, **self.env}
+        if self.inherit_env:
+            process_env = {**os.environ, **self.env} if self.env else None
+        else:
+            process_env = build_scrubbed_cli_env(
+                extra_env=self.env, pass_env=self.pass_env)
         process_kwargs: dict[str, Any] = {
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
