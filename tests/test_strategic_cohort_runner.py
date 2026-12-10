@@ -36,7 +36,11 @@ from agent_economy.cohort import (  # noqa: E402
     validate_action_against_catalog,
 )
 from scripts.hermes_citizens import _scrubbed_hermes_env  # noqa: E402
-from scripts.strategic_citizens import _validate_url, load_cohort_config  # noqa: E402
+from scripts.strategic_citizens import (  # noqa: E402
+    _validate_step_response,
+    _validate_url,
+    load_cohort_config,
+)
 
 
 def _make_world(tmp_path: Path, *, name: str = "cohort") -> World:
@@ -127,8 +131,7 @@ def test_strategic_cohort_end_to_end_rest_and_mcp_with_comms_and_commons(tmp_pat
                         "rationale_summary": "Greet the town and stay active.",
                         "memory_note": f"Greeted neighbors on day {target_tick}.",
                         "commons_action": {
-                            "type": "create_post",
-                            "title": f"Day {target_tick} Update",
+                            "type": "post",
                             "body": "Checking in on local wages and prices.",
                         },
                     }
@@ -158,7 +161,7 @@ def test_strategic_cohort_end_to_end_rest_and_mcp_with_comms_and_commons(tmp_pat
                 by_name = {r.citizen: r for r in day_rest.receipts}
                 assert by_name["Maya Chen"].action["type"] == "say_public"
                 assert by_name["Omar Haddad"].action == {"type": "do_nothing"}
-                assert by_name["Maya Chen"].commons_status is not None
+                assert by_name["Maya Chen"].commons_status == "accepted"
                 assert rest_runner.memory_for("Maya Chen").entries
 
             # Day 2 over MCP transport.
@@ -175,6 +178,14 @@ def test_strategic_cohort_end_to_end_rest_and_mcp_with_comms_and_commons(tmp_pat
                 assert day_mcp.all_accepted
                 assert day_mcp.world_stepped is True
                 assert day_mcp.target_tick == 3
+
+            # Verify Omar's Day 2 prompt actually received Maya's Day 1 Commons entry via `entries`.
+            omar_day2_prompts = [up for name, _, up in seen_prompts if name == "Omar Haddad"]
+            assert any(
+                '<untrusted_data source="commons">' in up
+                and "Checking in on local wages and prices." in up
+                for up in omar_day2_prompts
+            )
 
             # Verify identical static system prefix across all citizens & fenced untrusted data.
             system_prompts = {sp for _, sp, _ in seen_prompts}
@@ -749,3 +760,190 @@ def test_already_submitted_stale_retry_and_commons_opt_out(monkeypatch):
         assert receipt_sub.status == "queued"
         assert receipt_sub.fallback_reason == "already_submitted"
         assert backend_calls == 0
+
+
+def test_variant_catalog_validation_concurrent_budget_reservation_renewed_stale_and_skipped_step():
+    # 1. Action catalog variants (send_message direct/public & reply_message) are preserved and validated.
+    variant_catalog = [
+        {
+            "type": "send_message",
+            "variant": "direct-5",
+            "enabled": True,
+            "fields": [
+                {"name": "audience", "kind": "hidden", "default": {"kind": "direct", "agent_ids": [5]}},
+                {"name": "subject", "kind": "string", "required": True},
+                {"name": "body", "kind": "string", "required": True},
+            ],
+        },
+        {
+            "type": "send_message",
+            "variant": "public",
+            "enabled": True,
+            "fields": [
+                {"name": "audience", "kind": "hidden", "default": {"kind": "public"}},
+                {"name": "subject", "kind": "string", "required": True},
+                {"name": "body", "kind": "string", "required": True},
+            ],
+        },
+        {
+            "type": "reply_message",
+            "variant": "reply-9",
+            "enabled": True,
+            "fields": [
+                {"name": "parent_message_id", "kind": "hidden", "default": 9},
+                {"name": "body", "kind": "string", "required": True},
+            ],
+        },
+    ]
+    norm_direct, errs_direct = validate_action_against_catalog(
+        {"type": "send_message", "variant": "direct-5", "subject": "Hi", "body": "Let's trade"},
+        variant_catalog,
+    )
+    assert errs_direct == []
+    assert norm_direct == {
+        "type": "send_message",
+        "variant": "direct-5",
+        "audience": {"kind": "direct", "agent_ids": [5]},
+        "subject": "Hi",
+        "body": "Let's trade",
+    }
+
+    # Missing variant when multiple variants exist must fail cleanly with available variants.
+    _, errs_missing_variant = validate_action_against_catalog(
+        {"type": "send_message", "subject": "Hi", "body": "Ambiguous"},
+        variant_catalog,
+    )
+    assert errs_missing_variant and "requires 'variant'" in errs_missing_variant[0]
+
+    # Single non-default variant (reply-9) resolves and preserves variant + hidden parent_message_id.
+    norm_reply, errs_reply = validate_action_against_catalog(
+        {"type": "reply_message", "body": "Agreed"},
+        variant_catalog,
+    )
+    assert errs_reply == []
+    assert norm_reply == {
+        "type": "reply_message",
+        "variant": "reply-9",
+        "parent_message_id": 9,
+        "body": "Agreed",
+    }
+
+    # Mismatched hidden field is rejected.
+    _, errs_hidden = validate_action_against_catalog(
+        {"type": "send_message", "variant": "direct-5", "audience": {"kind": "public"}, "subject": "x", "body": "y"},
+        variant_catalog,
+    )
+    assert errs_hidden and "hidden field 'audience'" in errs_hidden[0]
+
+    # 2. Duplicate citizen names are rejected before caching clients/memories.
+    with pytest.raises(ValueError, match="duplicate citizen names"):
+        StrategicCohortRunner(
+            citizens=[
+                CitizenSpec(name="Same Name", token="tok-a", persona="First"),
+                CitizenSpec(name="Same Name", token="tok-b", persona="Second"),
+            ],
+            backend=CallableBackend(lambda *a: {"action": {"type": "do_nothing"}}),
+        )
+
+    # 3. Concurrent spend reservation prevents 8 concurrent citizens from overspending a $0.05 cap.
+    class _FastClient:
+        def close(self) -> None:
+            pass
+
+        def turn(self, *, after_tick=None, wait_seconds=0):
+            return {
+                "target_tick": 1,
+                "turn_status": "open",
+                "projection_hash": "f" * 64,
+                "observations": {},
+                "action_catalog": [{"type": "do_nothing", "enabled": True, "fields": []}],
+            }
+
+        def inbox(self, *, limit=8):
+            return {"messages": [], "directory": []}
+
+        def commons_read(self, *, limit=10):
+            return {"entries": []}
+
+        def submit_action(self, **kwargs):
+            return {"submission_id": "s-ok", "status": "queued"}
+
+    concurrent_calls = 0
+
+    class _PricedAsyncBackend:
+        def estimate_max_cost(self, system_prompt: str, user_prompt: str) -> float:
+            return 0.04
+
+        async def complete(self, *, system_prompt, user_prompt, citizen, target_tick, attempt):
+            nonlocal concurrent_calls
+            concurrent_calls += 1
+            await asyncio.sleep(0.02)
+            return BackendResponse(
+                text='{"action":{"type":"do_nothing"}}',
+                in_tokens=100,
+                out_tokens=10,
+                cost_usd=0.04,
+                provider="openai_compat",
+                model="test-priced",
+            )
+
+    eight_citizens = [
+        CitizenSpec(name=f"Agent {i}", token=f"tok-{i}", persona="Test")
+        for i in range(8)
+    ]
+    with StrategicCohortRunner(
+        citizens=eight_citizens,
+        backend=_PricedAsyncBackend(),
+        budget=CohortBudget(max_usd_per_turn=0.05, max_usd_total=0.05),
+        concurrency=8,
+        client_factory=lambda _c: _FastClient(),
+    ) as conc_runner:
+        day_conc = asyncio.run(conc_runner.run_day())
+        assert concurrent_calls == 1
+        assert conc_runner.total_cost_usd == pytest.approx(0.04)
+        exhausted = [r for r in day_conc.receipts if r.fallback_reason == "cohort_usd_budget_exhausted"]
+        assert len(exhausted) == 7
+
+    # 4. Renewed stale turn with identical (target_tick, projection_hash) uses a fresh idempotency_key.
+    seen_keys: list[str] = []
+
+    class _RenewedStaleClient(_FastClient):
+        def submit_action(self, **kwargs):
+            seen_keys.append(kwargs["idempotency_key"])
+            if len(seen_keys) == 1:
+                return {"submission_id": "sub-stale", "status": "stale"}
+            return {"submission_id": "sub-fresh", "status": "queued"}
+
+    solo = CitizenSpec(name="Solo", token="tok-solo", persona="Solo")
+    with StrategicCohortRunner(
+        citizens=[solo],
+        backend=CallableBackend(lambda *a: {"action": {"type": "do_nothing"}}),
+        max_stale_retries=2,
+        client_factory=lambda _c: _RenewedStaleClient(),
+    ) as stale_runner:
+        res_stale = asyncio.run(stale_runner.run_citizen_turn(solo))
+        assert res_stale.status == "queued"
+        assert res_stale.submission_id == "sub-fresh"
+        assert len(seen_keys) == 2
+        assert seen_keys[0] != seen_keys[1]
+        assert seen_keys[1].endswith("-r1")
+
+    # 5. Skipped world-step responses (limit_reached / already_running) mark world_stepped=False.
+    assert _validate_step_response({"status": "limit_reached", "tick": 10})["advanced"] is False
+    assert _validate_step_response({"status": "already_running"})["advanced"] is False
+    assert _validate_step_response({"tick": 11, "paused": True})["tick"] == 11
+
+    with StrategicCohortRunner(
+        citizens=[solo],
+        backend=CallableBackend(lambda *a: {"action": {"type": "do_nothing"}}),
+        client_factory=lambda _c: _FastClient(),
+    ) as step_runner:
+        run_summary = asyncio.run(
+            step_runner.run_days(
+                2,
+                step_world_fn=lambda: _validate_step_response({"status": "limit_reached", "tick": 1}),
+            )
+        )
+        assert len(run_summary.days) == 1
+        assert run_summary.days[0].world_stepped is False
+        assert run_summary.days[0].step_error == "world_step_not_advanced:limit_reached"

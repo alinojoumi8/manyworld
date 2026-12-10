@@ -184,6 +184,27 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_SKIPPED_STEP_STATUSES = frozenset({
+    "limit_reached",
+    "already_running",
+    "skipped",
+    "error",
+    "halted",
+})
+
+
+def _validate_step_response(payload: Any) -> dict[str, Any]:
+    """Ensure POST /api/run/step actually advanced the world instead of skipping."""
+    if not isinstance(payload, dict):
+        return {"status": "error", "advanced": False}
+    status = str(payload.get("status") or "").strip().lower()
+    if status in _SKIPPED_STEP_STATUSES:
+        return {**payload, "status": status, "advanced": False}
+    if payload.get("tick") is None:
+        return {**payload, "status": status or "skipped", "advanced": False}
+    return payload
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.days < 1:
@@ -202,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
             assert control_client is not None
             resp = control_client.post("/api/run/step", json={})
             resp.raise_for_status()
-            return resp.json()
+            return _validate_step_response(resp.json())
 
         step_fn = _step_world
 
@@ -219,7 +240,12 @@ def main(argv: list[str] | None = None) -> int:
         ) as runner:
             summary = asyncio.run(runner.run_days(args.days, step_world_fn=step_fn))
         print(json.dumps(summary.to_dict(), indent=2), flush=True)
-        return 0 if all(day.all_accepted for day in summary.days) else 1
+        succeeded = (
+            len(summary.days) == args.days
+            and all(day.all_accepted for day in summary.days)
+            and (not args.step_world or all(day.world_stepped for day in summary.days))
+        )
+        return 0 if succeeded else 1
     finally:
         if control_client is not None:
             control_client.close()
