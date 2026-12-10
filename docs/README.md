@@ -15,6 +15,8 @@ each audience can find the authoritative level of detail.
   discipline, metrics, Oracle evidence, and interpretation limits.
 - [Model description](research/model-description.md) — entities, scheduling,
   mechanism assumptions, input provenance, measurement contracts and limits.
+- [W9 validation and held-out reference](research/w9-validation.md) — in-progress
+  independent data, variance pilot, sizing and scale/horizon evidence boundaries.
 - [Price Discovery Lab](research/price-lab.md) — historical inspector, goods/equity observations,
   strict study drafts, provider-free pilots, replay receipts and findings.
 - [Policy studies in the operator workspace](plans/2026-09-07-policy-operator-workflow.md) — private model designs,

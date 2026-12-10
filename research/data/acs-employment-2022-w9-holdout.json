@@ -1,0 +1,418 @@
+{
+  "contract": "w9-acs-employment-holdout-v1",
+  "definition": "Civilian employed / (all population - Armed Forces), all published sexes in age band",
+  "limitations": [
+    "Independent reference, not used for world initialization, behavior or calibration.",
+    "ACS annual survey estimates differ from fictional daily worlds in population, time basis and institutions.",
+    "No empirical fitness assertion until comparability, uncertainty, and experimental design are established."
+  ],
+  "moments": {
+    "25_54": {
+      "civilian_employed": 103424856,
+      "civilian_population": 128890596,
+      "combined_moe": null,
+      "combined_moe_limitation": "Published component MOEs retained; no combined ratio MOE asserted.",
+      "fraction": 0.8024235996239788,
+      "source_cells": [
+        {
+          "age": "25 to 29",
+          "estimate": 11245260,
+          "estimate_variable": "B23001_024E",
+          "measure": "population",
+          "moe_variable": "B23001_024M",
+          "published_moe_90": 22926,
+          "sex": "Male"
+        },
+        {
+          "age": "25 to 29",
+          "estimate": 238441,
+          "estimate_variable": "B23001_026E",
+          "measure": "armed_forces",
+          "moe_variable": "B23001_026M",
+          "published_moe_90": 8642,
+          "sex": "Male"
+        },
+        {
+          "age": "25 to 29",
+          "estimate": 9107388,
+          "estimate_variable": "B23001_028E",
+          "measure": "civilian_employed",
+          "moe_variable": "B23001_028M",
+          "published_moe_90": 33018,
+          "sex": "Male"
+        },
+        {
+          "age": "30 to 34",
+          "estimate": 11785090,
+          "estimate_variable": "B23001_031E",
+          "measure": "population",
+          "moe_variable": "B23001_031M",
+          "published_moe_90": 18217,
+          "sex": "Male"
+        },
+        {
+          "age": "30 to 34",
+          "estimate": 172622,
+          "estimate_variable": "B23001_033E",
+          "measure": "armed_forces",
+          "moe_variable": "B23001_033M",
+          "published_moe_90": 8137,
+          "sex": "Male"
+        },
+        {
+          "age": "30 to 34",
+          "estimate": 9856871,
+          "estimate_variable": "B23001_035E",
+          "measure": "civilian_employed",
+          "moe_variable": "B23001_035M",
+          "published_moe_90": 28775,
+          "sex": "Male"
+        },
+        {
+          "age": "35 to 44",
+          "estimate": 22262365,
+          "estimate_variable": "B23001_038E",
+          "measure": "population",
+          "moe_variable": "B23001_038M",
+          "published_moe_90": 21601,
+          "sex": "Male"
+        },
+        {
+          "age": "35 to 44",
+          "estimate": 241852,
+          "estimate_variable": "B23001_040E",
+          "measure": "armed_forces",
+          "moe_variable": "B23001_040M",
+          "published_moe_90": 9181,
+          "sex": "Male"
+        },
+        {
+          "age": "35 to 44",
+          "estimate": 18845682,
+          "estimate_variable": "B23001_042E",
+          "measure": "civilian_employed",
+          "moe_variable": "B23001_042M",
+          "published_moe_90": 35592,
+          "sex": "Male"
+        },
+        {
+          "age": "45 to 54",
+          "estimate": 20300592,
+          "estimate_variable": "B23001_045E",
+          "measure": "population",
+          "moe_variable": "B23001_045M",
+          "published_moe_90": 21231,
+          "sex": "Male"
+        },
+        {
+          "age": "45 to 54",
+          "estimate": 72290,
+          "estimate_variable": "B23001_047E",
+          "measure": "armed_forces",
+          "moe_variable": "B23001_047M",
+          "published_moe_90": 4811,
+          "sex": "Male"
+        },
+        {
+          "age": "45 to 54",
+          "estimate": 17068549,
+          "estimate_variable": "B23001_049E",
+          "measure": "civilian_employed",
+          "moe_variable": "B23001_049M",
+          "published_moe_90": 37929,
+          "sex": "Male"
+        },
+        {
+          "age": "25 to 29",
+          "estimate": 10762368,
+          "estimate_variable": "B23001_110E",
+          "measure": "population",
+          "moe_variable": "B23001_110M",
+          "published_moe_90": 22118,
+          "sex": "Female"
+        },
+        {
+          "age": "25 to 29",
+          "estimate": 53230,
+          "estimate_variable": "B23001_112E",
+          "measure": "armed_forces",
+          "moe_variable": "B23001_112M",
+          "published_moe_90": 4376,
+          "sex": "Female"
+        },
+        {
+          "age": "25 to 29",
+          "estimate": 8258416,
+          "estimate_variable": "B23001_114E",
+          "measure": "civilian_employed",
+          "moe_variable": "B23001_114M",
+          "published_moe_90": 32401,
+          "sex": "Female"
+        },
+        {
+          "age": "30 to 34",
+          "estimate": 11440546,
+          "estimate_variable": "B23001_117E",
+          "measure": "population",
+          "moe_variable": "B23001_117M",
+          "published_moe_90": 18915,
+          "sex": "Female"
+        },
+        {
+          "age": "30 to 34",
+          "estimate": 36234,
+          "estimate_variable": "B23001_119E",
+          "measure": "armed_forces",
+          "moe_variable": "B23001_119M",
+          "published_moe_90": 3887,
+          "sex": "Female"
+        },
+        {
+          "age": "30 to 34",
+          "estimate": 8710971,
+          "estimate_variable": "B23001_121E",
+          "measure": "civilian_employed",
+          "moe_variable": "B23001_121M",
+          "published_moe_90": 29868,
+          "sex": "Female"
+        },
+        {
+          "age": "35 to 44",
+          "estimate": 21785279,
+          "estimate_variable": "B23001_124E",
+          "measure": "population",
+          "moe_variable": "B23001_124M",
+          "published_moe_90": 21131,
+          "sex": "Female"
+        },
+        {
+          "age": "35 to 44",
+          "estimate": 41671,
+          "estimate_variable": "B23001_126E",
+          "measure": "armed_forces",
+          "moe_variable": "B23001_126M",
+          "published_moe_90": 4188,
+          "sex": "Female"
+        },
+        {
+          "age": "35 to 44",
+          "estimate": 16403480,
+          "estimate_variable": "B23001_128E",
+          "measure": "civilian_employed",
+          "moe_variable": "B23001_128M",
+          "published_moe_90": 39896,
+          "sex": "Female"
+        },
+        {
+          "age": "45 to 54",
+          "estimate": 20175854,
+          "estimate_variable": "B23001_131E",
+          "measure": "population",
+          "moe_variable": "B23001_131M",
+          "published_moe_90": 19783,
+          "sex": "Female"
+        },
+        {
+          "age": "45 to 54",
+          "estimate": 10418,
+          "estimate_variable": "B23001_133E",
+          "measure": "armed_forces",
+          "moe_variable": "B23001_133M",
+          "published_moe_90": 1515,
+          "sex": "Female"
+        },
+        {
+          "age": "45 to 54",
+          "estimate": 15173499,
+          "estimate_variable": "B23001_135E",
+          "measure": "civilian_employed",
+          "moe_variable": "B23001_135M",
+          "published_moe_90": 38164,
+          "sex": "Female"
+        }
+      ]
+    },
+    "55_64": {
+      "civilian_employed": 27174816,
+      "civilian_population": 42118741,
+      "combined_moe": null,
+      "combined_moe_limitation": "Published component MOEs retained; no combined ratio MOE asserted.",
+      "fraction": 0.6451953537737513,
+      "source_cells": [
+        {
+          "age": "55 to 59",
+          "estimate": 10163454,
+          "estimate_variable": "B23001_052E",
+          "measure": "population",
+          "moe_variable": "B23001_052M",
+          "published_moe_90": 41061,
+          "sex": "Male"
+        },
+        {
+          "age": "55 to 59",
+          "estimate": 6659,
+          "estimate_variable": "B23001_054E",
+          "measure": "armed_forces",
+          "moe_variable": "B23001_054M",
+          "published_moe_90": 1476,
+          "sex": "Male"
+        },
+        {
+          "age": "55 to 59",
+          "estimate": 7783541,
+          "estimate_variable": "B23001_056E",
+          "measure": "civilian_employed",
+          "moe_variable": "B23001_056M",
+          "published_moe_90": 39783,
+          "sex": "Male"
+        },
+        {
+          "age": "60 and 61",
+          "estimate": 4281710,
+          "estimate_variable": "B23001_059E",
+          "measure": "population",
+          "moe_variable": "B23001_059M",
+          "published_moe_90": 30970,
+          "sex": "Male"
+        },
+        {
+          "age": "60 and 61",
+          "estimate": 468,
+          "estimate_variable": "B23001_061E",
+          "measure": "armed_forces",
+          "moe_variable": "B23001_061M",
+          "published_moe_90": 368,
+          "sex": "Male"
+        },
+        {
+          "age": "60 and 61",
+          "estimate": 2969719,
+          "estimate_variable": "B23001_063E",
+          "measure": "civilian_employed",
+          "moe_variable": "B23001_063M",
+          "published_moe_90": 28148,
+          "sex": "Male"
+        },
+        {
+          "age": "62 to 64",
+          "estimate": 6210778,
+          "estimate_variable": "B23001_066E",
+          "measure": "population",
+          "moe_variable": "B23001_066M",
+          "published_moe_90": 36013,
+          "sex": "Male"
+        },
+        {
+          "age": "62 to 64",
+          "estimate": 138,
+          "estimate_variable": "B23001_068E",
+          "measure": "armed_forces",
+          "moe_variable": "B23001_068M",
+          "published_moe_90": 200,
+          "sex": "Male"
+        },
+        {
+          "age": "62 to 64",
+          "estimate": 3587476,
+          "estimate_variable": "B23001_070E",
+          "measure": "civilian_employed",
+          "moe_variable": "B23001_070M",
+          "published_moe_90": 31274,
+          "sex": "Male"
+        },
+        {
+          "age": "55 to 59",
+          "estimate": 10390161,
+          "estimate_variable": "B23001_138E",
+          "measure": "population",
+          "moe_variable": "B23001_138M",
+          "published_moe_90": 41393,
+          "sex": "Female"
+        },
+        {
+          "age": "55 to 59",
+          "estimate": 1036,
+          "estimate_variable": "B23001_140E",
+          "measure": "armed_forces",
+          "moe_variable": "B23001_140M",
+          "published_moe_90": 490,
+          "sex": "Female"
+        },
+        {
+          "age": "55 to 59",
+          "estimate": 7007663,
+          "estimate_variable": "B23001_142E",
+          "measure": "civilian_employed",
+          "moe_variable": "B23001_142M",
+          "published_moe_90": 37067,
+          "sex": "Female"
+        },
+        {
+          "age": "60 and 61",
+          "estimate": 4429211,
+          "estimate_variable": "B23001_145E",
+          "measure": "population",
+          "moe_variable": "B23001_145M",
+          "published_moe_90": 35104,
+          "sex": "Female"
+        },
+        {
+          "age": "60 and 61",
+          "estimate": 426,
+          "estimate_variable": "B23001_147E",
+          "measure": "armed_forces",
+          "moe_variable": "B23001_147M",
+          "published_moe_90": 441,
+          "sex": "Female"
+        },
+        {
+          "age": "60 and 61",
+          "estimate": 2614274,
+          "estimate_variable": "B23001_149E",
+          "measure": "civilian_employed",
+          "moe_variable": "B23001_149M",
+          "published_moe_90": 25992,
+          "sex": "Female"
+        },
+        {
+          "age": "62 to 64",
+          "estimate": 6652154,
+          "estimate_variable": "B23001_152E",
+          "measure": "population",
+          "moe_variable": "B23001_152M",
+          "published_moe_90": 35472,
+          "sex": "Female"
+        },
+        {
+          "age": "62 to 64",
+          "estimate": 0,
+          "estimate_variable": "B23001_154E",
+          "measure": "armed_forces",
+          "moe_variable": "B23001_154M",
+          "published_moe_90": 210,
+          "sex": "Female"
+        },
+        {
+          "age": "62 to 64",
+          "estimate": 3212143,
+          "estimate_variable": "B23001_156E",
+          "measure": "civilian_employed",
+          "moe_variable": "B23001_156M",
+          "published_moe_90": 28771,
+          "sex": "Female"
+        }
+      ]
+    }
+  },
+  "role": "holdout_reference_only",
+  "source": {
+    "agency": "U.S. Census Bureau",
+    "geography": "0100000US",
+    "metadata_sha256": "ef92f695890ec776914d6933e6f5d67845f5bac7a6b1971211afe1a25ae79ccf",
+    "metadata_url": "https://api.census.gov/data/2022/acs/acs1/groups/B23001.json",
+    "source_sha256": "9884c6e33ee83615de07497dbe2810e4aa0485a482898c26ed33a7f0c128a30a",
+    "source_url": "https://www2.census.gov/programs-surveys/acs/summary_file/2022/table-based-SF/data/1YRData/acsdt1y2022-b23001.dat",
+    "survey": "2022 ACS 1-year estimates",
+    "table": "B23001"
+  }
+}
