@@ -108,6 +108,15 @@ def _build_route(cfg: dict[str, Any], *, require_explicit_pricing: bool = False)
     )
 
 
+def _strict_bool(entry: dict[str, Any], key: str, *, default: bool) -> bool:
+    if key not in entry or entry[key] is None:
+        return default
+    value = entry[key]
+    if not isinstance(value, bool):
+        raise ValueError(f"citizen '{entry.get('name')}' field '{key}' must be a boolean")
+    return value
+
+
 def load_cohort_config(config_path: str | Path) -> tuple[list[CitizenSpec], DecisionBackend, CohortBudget]:
     path = Path(config_path).resolve()
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -123,8 +132,8 @@ def load_cohort_config(config_path: str | Path) -> tuple[list[CitizenSpec], Deci
             token=_load_citizen_token(item, base_dir=path.parent),
             persona=str(item.get("persona") or item.get("goal") or "Act prudently in character."),
             occupation=str(item.get("occupation", "")),
-            commons_enabled=bool(item.get("commons_enabled", True)),
-            inbox_enabled=bool(item.get("inbox_enabled", True)),
+            commons_enabled=_strict_bool(item, "commons_enabled", default=True),
+            inbox_enabled=_strict_bool(item, "inbox_enabled", default=True),
             max_commons_actions_per_turn=int(item.get("max_commons_actions_per_turn", 1)),
             key_prefix=str(item.get("key_prefix", "")),
         )

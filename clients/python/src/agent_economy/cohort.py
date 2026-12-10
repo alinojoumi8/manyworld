@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -162,6 +163,13 @@ class ModelRoute:
             )
         if not self.model.strip():
             raise ValueError("model is required")
+        if (
+            not math.isfinite(self.input_cost_per_million)
+            or not math.isfinite(self.output_cost_per_million)
+            or self.input_cost_per_million < 0
+            or self.output_cost_per_million < 0
+        ):
+            raise ValueError("model pricing rates must be finite and non-negative")
         if provider == "openai_compat":
             if not self.base_url.strip():
                 raise ValueError("openai_compat route requires base_url")
@@ -169,6 +177,10 @@ class ModelRoute:
                 raise ValueError(f"unsupported api_mode '{self.api_mode}'")
         elif self.auth_mode.strip().lower() not in {"x-api-key", "bearer"}:
             raise ValueError(f"unsupported anthropic auth_mode '{self.auth_mode}'")
+
+    @property
+    def normalized_provider(self) -> str:
+        return self.provider.strip().lower()
 
     def resolve_api_key(self) -> str:
         if self.api_key:
@@ -182,9 +194,23 @@ class ModelRoute:
             return self.base_url.strip().rstrip("/")
         return "https://api.anthropic.com"
 
-    def estimate_cost(self, in_tokens: int, out_tokens: int) -> float:
+    def estimate_cost(
+        self,
+        in_tokens: int,
+        out_tokens: int,
+        *,
+        cache_write_tokens: int = 0,
+        cache_read_tokens: int = 0,
+    ) -> float:
+        # Anthropic ephemeral 5-minute cache writes bill at 1.25x input rate and
+        # cache reads bill at 0.1x input rate.
+        effective_input = (
+            max(0, int(in_tokens))
+            + 1.25 * max(0, int(cache_write_tokens))
+            + 0.1 * max(0, int(cache_read_tokens))
+        )
         return (
-            (max(0, int(in_tokens)) * self.input_cost_per_million)
+            (effective_input * self.input_cost_per_million)
             + (max(0, int(out_tokens)) * self.output_cost_per_million)
         ) / 1_000_000.0
 
@@ -203,8 +229,13 @@ class CohortBudget:
     def __post_init__(self) -> None:
         if self.max_steps_per_turn < 1:
             raise ValueError("max_steps_per_turn must be >= 1")
-        if self.max_usd_per_turn < 0 or self.max_usd_total < 0:
-            raise ValueError("USD budgets must be non-negative")
+        if (
+            not math.isfinite(self.max_usd_per_turn)
+            or not math.isfinite(self.max_usd_total)
+            or self.max_usd_per_turn < 0
+            or self.max_usd_total < 0
+        ):
+            raise ValueError("USD budgets must be finite and non-negative")
         if self.context_char_budget < 2000:
             raise ValueError("context_char_budget must be >= 2000")
         if not 0.25 <= self.compaction_ratio <= 0.95:
@@ -647,8 +678,11 @@ def validate_action_against_catalog(
                 continue
             try:
                 val = float(raw_val)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 errors.append(f"field '{display_name}' must be a number")
+                continue
+            if not math.isfinite(val):
+                errors.append(f"field '{display_name}' must be a finite number")
                 continue
         elif kind == "select":
             options = fspec.get("options")
@@ -749,7 +783,14 @@ class DirectApiBackend:
         """
         in_tok_upper = len(system_prompt) + len(user_prompt) + 256
         return max(
-            (route.estimate_cost(in_tok_upper, route.max_tokens) for route in self.routes),
+            (
+                route.estimate_cost(
+                    0, route.max_tokens, cache_write_tokens=in_tok_upper
+                )
+                if route.normalized_provider == "anthropic"
+                else route.estimate_cost(in_tok_upper, route.max_tokens)
+                for route in self.routes
+            ),
             default=0.0,
         )
 
@@ -784,7 +825,7 @@ class DirectApiBackend:
         ) as client:
             for retry in range(self.max_retries + 1):
                 try:
-                    if route.provider == "anthropic":
+                    if route.normalized_provider == "anthropic":
                         return await self._call_anthropic(client, route, system_prompt, user_prompt)
                     if route.api_mode.strip().lower() == "responses":
                         return await self._call_openai_responses(
@@ -955,19 +996,26 @@ class DirectApiBackend:
             if isinstance(b, dict) and b.get("type") == "text"
         )
         usage = data.get("usage") or {}
+        uncached_in = int(usage.get("input_tokens", 0) or 0)
         cached = int(usage.get("cache_read_input_tokens", 0) or 0)
         cache_write = int(usage.get("cache_creation_input_tokens", 0) or 0)
-        in_tok = int(usage.get("input_tokens", 0)) + cached + cache_write
+        in_tok = uncached_in + cached + cache_write
         if in_tok <= 0:
-            in_tok = _estimate_tokens(system_prompt + user_prompt)
+            uncached_in = _estimate_tokens(system_prompt + user_prompt)
+            in_tok = uncached_in
         out_tok = int(usage.get("output_tokens", 0)) or _estimate_tokens(text)
         return BackendResponse(
             text=text,
             in_tokens=in_tok,
             out_tokens=out_tok,
             cached_in_tokens=cached,
-            cost_usd=route.estimate_cost(in_tok, out_tok),
-            provider=route.provider,
+            cost_usd=route.estimate_cost(
+                uncached_in,
+                out_tok,
+                cache_write_tokens=cache_write,
+                cache_read_tokens=cached,
+            ),
+            provider=route.normalized_provider,
             model=route.model,
         )
 
@@ -1069,7 +1117,10 @@ class ScrubbedCliBackend:
                 )
             except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
                 self._terminate_process_tree(proc)
-                await proc.wait()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
                 if isinstance(exc, asyncio.TimeoutError):
                     raise TimeoutError(
                         f"{self.cli_kind} CLI timed out after {self.timeout_seconds:.1f}s"
@@ -1598,7 +1649,7 @@ class StrategicCohortRunner:
                     reservation_need = self._estimate_call_reservation(
                         self.system_prompt, user_prompt, remaining_turn_budget=remaining_turn
                     )
-                    if self.budget.max_usd_per_turn > 0 and reservation_need > remaining_turn + 1e-12:
+                    if reservation_need > remaining_turn + 1e-12:
                         fallback_reason = "turn_usd_budget_exhausted"
                         break
                     admitted, reserved = await self._reserve_call_budget(reservation_need)
@@ -1783,8 +1834,14 @@ class StrategicCohortRunner:
                             skipped_status = raw_status
                         elif res.get("advanced") is False:
                             skipped_status = "not_advanced"
-                        elif res.get("tick") is not None and target_tick > 0 and int(res["tick"]) != target_tick:
-                            skipped_status = f"tick_mismatch_expected_{target_tick}_got_{int(res['tick'])}"
+                        elif res.get("tick") is not None and target_tick > 0:
+                            try:
+                                step_tick = int(res["tick"])
+                            except (TypeError, ValueError):
+                                skipped_status = "malformed_tick"
+                            else:
+                                if step_tick != target_tick:
+                                    skipped_status = f"tick_mismatch_expected_{target_tick}_got_{step_tick}"
                     if skipped_status is not None:
                         summary.world_stepped = False
                         summary.step_error = f"world_step_not_advanced:{skipped_status}"

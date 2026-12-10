@@ -384,7 +384,8 @@ def test_direct_api_backend_429_retry_fallback_responses_and_anthropic():
     assert res.cached_in_tokens == 80
     assert res.in_tokens == 200
     assert res.out_tokens == 20
-    assert res.cost_usd == pytest.approx((200 * 1.0 + 20 * 2.0) / 1_000_000.0)
+    # 120 uncached input @ $1/M + 80 cache-read @ 0.1*$1/M + 20 output @ $2/M
+    assert res.cost_usd == pytest.approx((120 * 1.0 + 80 * 0.1 + 20 * 2.0) / 1_000_000.0)
     assert sleeps == [0.1]
     # Primary /responses call sent store: False + prompt_cache_key.
     assert seen_calls[0][2]["store"] is False
@@ -623,6 +624,32 @@ def test_cli_config_loader_fencing_and_hermes_env_scrubbing(tmp_path, monkeypatc
     )
     with pytest.raises(ValueError, match="input_cost_per_million"):
         load_cohort_config(cfg_missing_price)
+
+    # Config loader rejects quoted string booleans like "false" instead of enabling access.
+    cfg_bad_bool = tmp_path / "cohort_bad_bool.yaml"
+    cfg_bad_bool.write_text(
+        json.dumps({
+            "citizens": [
+                {"name": "Maya", "token_file": str(cred), "persona": "E", "commons_enabled": "false"}
+            ],
+            "backend": {"kind": "cli", "cli_kind": "claude"},
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="must be a boolean"):
+        load_cohort_config(cfg_bad_bool)
+
+    # Non-finite or negative budgets / route prices are rejected; overflowing numbers enter repair.
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        CohortBudget(max_usd_total=float("nan"))
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        ModelRoute(provider="Anthropic", model="claude", input_cost_per_million=-1.0)
+    assert ModelRoute(provider="Anthropic", model="claude").normalized_provider == "anthropic"
+    _, errs_overflow = validate_action_against_catalog(
+        {"type": "place_order", "limit_price": 10**400},
+        [{"type": "place_order", "enabled": True, "fields": [{"name": "limit_price", "kind": "number", "required": True}]}],
+    )
+    assert errs_overflow and "must be a number" in errs_overflow[0]
 
     cfg_file = tmp_path / "cohort.yaml"
     cfg_file.write_text(
