@@ -1459,11 +1459,20 @@ class Conversations:
         )
         acct = self.store.query_one(
             "SELECT a.balance_cents, a.currency_code, b.name AS bank_name "
-            "FROM accounts a LEFT JOIN banks b ON b.id=a.bank_id "
-            "WHERE a.owner_type='agent' AND a.owner_id=? AND a.kind='checking' "
-            "ORDER BY a.id LIMIT 1",
+            "FROM agents ag "
+            "LEFT JOIN accounts a ON a.id=ag.checking_account_id "
+            "LEFT JOIN banks b ON b.id=a.bank_id "
+            "WHERE ag.id=?",
             (int(agent_id),),
         )
+        if acct is None or acct["balance_cents"] is None:
+            acct = self.store.query_one(
+                "SELECT a.balance_cents, a.currency_code, b.name AS bank_name "
+                "FROM accounts a LEFT JOIN banks b ON b.id=a.bank_id "
+                "WHERE a.owner_type='agent' AND a.owner_id=? AND a.kind='checking' "
+                "ORDER BY a.id DESC LIMIT 1",
+                (int(agent_id),),
+            )
         mems = [
             str(text)[:180] for (text,) in self.store.query_tuples(
                 "SELECT text FROM memories WHERE agent_id=? AND demoted=0 AND tick<=? "

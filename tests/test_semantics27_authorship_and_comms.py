@@ -640,3 +640,123 @@ def test_workforce_recovery_never_acts_for_external_citizen_on_skipped_wake(tmp_
         assert not any(int(d["agent_id"]) == actor_id for d in decisions)
     finally:
         world.close()
+
+
+def test_external_turn_does_not_mark_newly_delivered_same_tick_mail_read(tmp_path):
+    """Mail delivered in tick T's INBOX_DELIVERY must stay unread if the actor
+    already submitted their tick-T turn before tick T ran."""
+    world = _make_world(tmp_path, semantics=AGENT_HARNESS_SEMANTICS_VERSION, name="same_tick_mail")
+    try:
+        alice = _create_actor(world, owner="owner-a", name="Daily External", wake_interval_ticks=1)
+        asyncio.run(world.step())  # tick 1: spawn arrival
+        alice_id = int(
+            world.store.scalar(
+                "SELECT actor_id FROM external_agent_connections WHERE id=?",
+                (alice["connection"]["id"],),
+            )
+        )
+        native_id = int(
+            world.store.scalar(
+                "SELECT id FROM agents WHERE alive=1 AND kind='citizen' AND id<>? ORDER BY id LIMIT 1",
+                (alice_id,),
+            )
+        )
+        # Native sends a direct message on tick 1 -> due in INBOX_DELIVERY of tick 2.
+        executor = ActionExecutor(world.economy)
+        res = executor.execute_actions(
+            1,
+            native_id,
+            [{
+                "type": "send_message",
+                "audience": {"kind": "direct", "agent_ids": [alice_id]},
+                "subject": "Arrives on tick 2",
+                "body": "Important note delivered during tick 2.",
+            }],
+        )
+        assert res[0]["ok"], res
+
+        # Before tick 2 starts, Alice reads inbox (empty) and submits her tick-2 action.
+        service = world.runtime.external
+        auth = service.authenticate(alice["credential"]["token"], rate_limit=False)
+        assert service.inbox(auth)["messages"] == []
+        turn2 = service.turn(auth)
+        assert turn2["target_tick"] == 2
+        service.submit_action(auth, {
+            "target_tick": 2,
+            "action": {"type": "do_nothing"},
+            "observed_projection_hash": turn2["projection_hash"],
+            "idempotency_key": "daily-tick-2",
+        })
+
+        # Step tick 2: INBOX_DELIVERY delivers the message at delivery_tick=2, then MORNING runs.
+        asyncio.run(world.step())
+
+        # Message delivered on tick 2 MUST still be unread and visible in inbox()!
+        read_tick_after_2 = world.store.scalar(
+            "SELECT read_tick FROM comm_deliveries WHERE recipient_agent_id=?",
+            (alice_id,),
+        )
+        assert read_tick_after_2 is None
+        inbox_after_2 = service.inbox(auth)
+        assert [m["subject"] for m in inbox_after_2["messages"]] == ["Arrives on tick 2"]
+
+        # Now Alice submits for tick 3 after observing the mail -> tick 3 marks it read.
+        turn3 = service.turn(auth)
+        assert turn3["target_tick"] == 3
+        service.submit_action(auth, {
+            "target_tick": 3,
+            "action": {"type": "do_nothing"},
+            "observed_projection_hash": turn3["projection_hash"],
+            "idempotency_key": "daily-tick-3",
+        })
+        asyncio.run(world.step())
+
+        read_tick_after_3 = world.store.scalar(
+            "SELECT read_tick FROM comm_deliveries WHERE recipient_agent_id=?",
+            (alice_id,),
+        )
+        assert read_tick_after_3 == 3
+        assert service.inbox(auth)["messages"] == []
+    finally:
+        world.close()
+
+
+def test_grounded_speaker_state_uses_primary_checking_account_after_move_deposits(tmp_path):
+    """After move_deposits, _grounded_speaker_state must report the destination bank
+    and balance from agents.checking_account_id rather than the emptied source account."""
+    cfg = load_config("runs/world-os-external.yaml")
+    cfg["engine_semantics_version"] = AGENT_HARNESS_SEMANTICS_VERSION
+    cfg["population"]["size"] = 4
+    cfg["firms"]["count"] = 2
+    cfg["firms"]["listed"] = 1
+    cfg["banks"]["count"] = 2
+    cfg["checkpoint_every"] = 0
+    cfg["checkpoint_dir"] = str(tmp_path / "checkpoints_banks")
+    store = Store(str(tmp_path / "banks.db"))
+    store.init_run_meta("banks-grounding", 42, cfg)
+    world = World(store, cfg)
+    world.initialize()
+    try:
+        banks = world.store.query("SELECT id, name FROM banks WHERE status='open' ORDER BY id")
+        assert len(banks) >= 2
+        agent = world.store.query_one(
+            "SELECT a.id, a.checking_account_id, acc.bank_id "
+            "FROM agents a JOIN accounts acc ON acc.id=a.checking_account_id "
+            "WHERE a.alive=1 AND a.kind='citizen' AND acc.balance_cents > 0 ORDER BY a.id LIMIT 1"
+        )
+        assert agent is not None
+        aid = int(agent["id"])
+        src_bank_id = int(agent["bank_id"])
+        dest_bank = next(b for b in banks if int(b["id"]) != src_bank_id)
+        dest_bank_id = int(dest_bank["id"])
+        dest_bank_name = str(dest_bank["name"])
+
+        executor = ActionExecutor(world.economy)
+        res = executor.execute_actions(1, aid, [{"type": "move_deposits", "to_bank_id": dest_bank_id}])
+        assert res[0]["ok"], res
+
+        grounded = world.conversations._grounded_speaker_state(aid, 1)
+        assert grounded["state"]["bank_name"] == dest_bank_name
+        assert grounded["state"]["checking_balance_cents"] > 0
+    finally:
+        world.close()

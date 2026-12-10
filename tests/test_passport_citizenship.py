@@ -350,6 +350,8 @@ def test_standard_oauth_consent_pkce_tools_and_revocation(citizen_client):
         "ae_actions_list",
         "ae_action_submit",
         "ae_action_receipt_get",
+        "ae_inbox_read",
+        "ae_events_list",
         "ae_commons_read",
         "ae_commons_act",
     }

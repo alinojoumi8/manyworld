@@ -1366,13 +1366,14 @@ class ExternalAgentService:
         actor_id = int(auth["actor_id"]) if auth.get("actor_id") is not None else None
         if actor_id is None:
             raise ExternalAgentError(409, "dedicated actor is pending", "actor_pending")
-        eval_tick = self.store.tick + 1
+        completed_tick = self.store.tick
+        eval_tick = completed_tick + 1
         agent = self.store.query_one("SELECT alive,kind FROM agents WHERE id=?", (actor_id,))
         if agent is None or not bool(agent["alive"]) or agent["kind"] != "citizen":
             return {
                 "version": "ae.inbox.v1",
                 "actor_id": actor_id,
-                "completed_tick": self.store.tick,
+                "completed_tick": completed_tick,
                 "as_of_tick": eval_tick,
                 "read_context_key": None,
                 "messages": [],
@@ -1380,7 +1381,9 @@ class ExternalAgentService:
                 "untrusted_world_data": True,
             }
         projection = self.participant.ctx.communication_projection
-        projected = projection.build(actor_id, eval_tick)
+        projected = projection.build(
+            actor_id, eval_tick, max_delivery_tick=completed_tick
+        )
         messages = list(projected.get("items", []))
         if limit is not None:
             bounded = max(1, min(int(limit), projection.max_messages))
@@ -1419,7 +1422,13 @@ class ExternalAgentService:
             if decision.get("purpose") != "external_agent":
                 continue
             actor_id = int(decision["agent_id"])
-            projected = projection.build(actor_id, tick)
+            # External turns for target_tick=tick are submitted before tick starts,
+            # so only deliveries already completed before tick (<= tick - 1) were
+            # observable by the actor; mail delivered during tick's INBOX_DELIVERY
+            # stays unread for the actor's next inbox read.
+            projected = projection.build(
+                actor_id, tick, max_delivery_tick=tick - 1
+            )
             projection.persist_read_context(actor_id, tick, projected)
             decision["communication_read_context_key"] = projected.get("read_context_key")
 
