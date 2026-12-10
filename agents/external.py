@@ -21,6 +21,7 @@ from engine.event_visibility import (
     public_event_payload,
 )
 from engine.local_participation import residence_changed_after, is_local
+from engine.semantics import AGENT_HARNESS_SEMANTICS_VERSION
 from engine.store import load_json, open_read_only_connection
 from .external_contract import MAX_OAUTH_CLIENTS, ExternalAgentError, hash_external_credential
 from .participant import ParticipantError, ParticipantService
@@ -1352,6 +1353,85 @@ class ExternalAgentService:
         next_cursor = int(rows[-1]["id"]) if rows else max(0, int(cursor))
         return {"events": events, "cursor": next_cursor}
 
+    def inbox(self, auth: dict[str, Any], *, limit: int | None = None,
+              include_directory: bool = True) -> dict[str, Any]:
+        """Return the bound citizen's own authorized inbox and contact directory.
+
+        Strictly read-only so HTTP/MCP polling never mutates deterministic
+        world tables or events out of band; read-context persistence happens
+        deterministically during MORNING execution for submitted turns.
+        """
+        if SCOPE_WORLD_READ not in auth["scopes"]:
+            raise ExternalAgentError(403, "world.read scope required", "insufficient_scope")
+        actor_id = int(auth["actor_id"]) if auth.get("actor_id") is not None else None
+        if actor_id is None:
+            raise ExternalAgentError(409, "dedicated actor is pending", "actor_pending")
+        completed_tick = self.store.tick
+        eval_tick = completed_tick + 1
+        agent = self.store.query_one("SELECT alive,kind FROM agents WHERE id=?", (actor_id,))
+        if agent is None or not bool(agent["alive"]) or agent["kind"] != "citizen":
+            return {
+                "version": "ae.inbox.v1",
+                "actor_id": actor_id,
+                "completed_tick": completed_tick,
+                "as_of_tick": eval_tick,
+                "read_context_key": None,
+                "messages": [],
+                "directory": [],
+                "untrusted_world_data": True,
+            }
+        projection = self.participant.ctx.communication_projection
+        projected = projection.build(
+            actor_id, eval_tick, max_delivery_tick=completed_tick
+        )
+        messages = list(projected.get("items", []))
+        if limit is not None:
+            bounded = max(1, min(int(limit), projection.max_messages))
+            messages = messages[:bounded]
+        directory = (
+            projection.contact_directory(actor_id, eval_tick, messages)
+            if include_directory else []
+        )
+        return {
+            "version": "ae.inbox.v1",
+            "actor_id": actor_id,
+            "completed_tick": self.store.tick,
+            "as_of_tick": eval_tick,
+            "read_context_key": projected.get("read_context_key"),
+            "messages": messages,
+            "directory": directory,
+            "untrusted_world_data": True,
+        }
+
+    def _local_external_actor_ids(self) -> set[int]:
+        rows = self.store.query(
+            "SELECT DISTINCT c.actor_id FROM external_agent_connections c "
+            "JOIN agents a ON a.id=c.actor_id WHERE c.actor_id IS NOT NULL")
+        actor_ids: set[int] = set()
+        for row in rows:
+            actor_id = int(row["actor_id"])
+            if self._local_actor(actor_id) and self._turn_actor(actor_id):
+                actor_ids.add(actor_id)
+        return actor_ids
+
+    def _persist_external_read_context(self, decisions: list[dict[str, Any]], tick: int) -> None:
+        if self.economy.engine_semantics_version < AGENT_HARNESS_SEMANTICS_VERSION:
+            return
+        projection = self.participant.ctx.communication_projection
+        for decision in decisions:
+            if decision.get("purpose") != "external_agent":
+                continue
+            actor_id = int(decision["agent_id"])
+            # External turns for target_tick=tick are submitted before tick starts,
+            # so only deliveries already completed before tick (<= tick - 1) were
+            # observable by the actor; mail delivered during tick's INBOX_DELIVERY
+            # stays unread for the actor's next inbox read.
+            projected = projection.build(
+                actor_id, tick, max_delivery_tick=tick - 1
+            )
+            projection.persist_read_context(actor_id, tick, projected)
+            decision["communication_read_context_key"] = projected.get("read_context_key")
+
     # -- deterministic runtime/replay integration ---------------------------
     def _expire_queued_before(self, tick: int) -> None:
         """Close submissions that can no longer be selected for execution."""
@@ -1387,7 +1467,11 @@ class ExternalAgentService:
         self._expire_queued_before(tick)
         replay = self._replay_decisions(tick)
         if replay:
-            return {int(item["agent_id"]) for item in replay}, replay
+            controlled = {int(item["agent_id"]) for item in replay}
+            if self.economy.engine_semantics_version >= AGENT_HARNESS_SEMANTICS_VERSION:
+                controlled |= self._local_external_actor_ids()
+                self._persist_external_read_context(replay, tick)
+            return controlled, replay
         controlled: set[int] = set()
         decisions: list[dict[str, Any]] = []
         rows = self.store.query(
@@ -1402,6 +1486,8 @@ class ExternalAgentService:
             self._close_obsolete_residence_turns(str(row["id"]), actor_id)
             interval = int(row["wake_interval_ticks"])
             if (tick - int(row["created_tick"])) % interval != 0:
+                if local_actor and self.economy.engine_semantics_version >= AGENT_HARNESS_SEMANTICS_VERSION:
+                    controlled.add(actor_id)
                 continue
             if local_actor:
                 controlled.add(actor_id)
@@ -1482,6 +1568,7 @@ class ExternalAgentService:
                                   "reasoning": "Deterministic external-agent safe policy.",
                                   "llm_call_id": None, "external_submission_id": None,
                                   "external_connection_id": str(row["id"])})
+        self._persist_external_read_context(decisions, tick)
         return controlled, decisions
 
     def complete(self, submission_id: str | None, results: list[dict[str, Any]], tick: int,

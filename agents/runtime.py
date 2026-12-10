@@ -18,6 +18,7 @@ from engine.core import Economy
 from engine.inventory_audit import InventoryAudit
 from engine.keyed_random import policy_seed
 from engine.local_participation import is_local
+from engine.semantics import AGENT_HARNESS_SEMANTICS_VERSION
 from engine.store import load_json
 from engine.types import positive_integer_id
 from causal import CausalLinkService
@@ -524,25 +525,34 @@ class AgentRuntime:
                             scheduled_agents=len(agents))
             raise RuntimeError(
                 f"LLM outage suspected: {errors}/{len(agents)} decisions failed at tick {tick}")
+        recovery_excluded_ids = (
+            set(external_agent_ids)
+            if int(self.config.get("engine_semantics_version", 1)) >= AGENT_HARNESS_SEMANTICS_VERSION
+            else set()
+        )
         self._replace_operational_workforce_actions(
             tick,
             decisions,
             participant_agent_id=participant_agent_id,
+            excluded_agent_ids=recovery_excluded_ids,
         )
         decisions.extend(self._workforce_recovery_decisions(
             tick,
             decisions,
             participant_agent_id=participant_agent_id,
+            excluded_agent_ids=recovery_excluded_ids,
         ))
         decisions.extend(self._workforce_recovery_candidate_decisions(
             tick,
             decisions,
             participant_agent_id=participant_agent_id,
+            excluded_agent_ids=recovery_excluded_ids,
         ))
         self._coordinate_workforce_recovery_candidate_acceptances(
             tick,
             decisions,
             participant_agent_id=participant_agent_id,
+            excluded_agent_ids=recovery_excluded_ids,
         )
         # deterministic execution order
         decisions.sort(key=lambda d: d["agent_id"])
@@ -550,7 +560,8 @@ class AgentRuntime:
 
     def _replace_operational_workforce_actions(
             self, tick: int, decisions: list[dict], *,
-            participant_agent_id: int | None) -> None:
+            participant_agent_id: int | None,
+            excluded_agent_ids: set[int] | frozenset[int] = frozenset()) -> None:
         """Reserve recovery staffing transitions for the deterministic overlay."""
         firms_config = self.config.get("firms", {})
         activation_tick = firms_config.get(
@@ -586,6 +597,7 @@ class AgentRuntime:
             agent_id = int(decision["agent_id"])
             if (
                 agent_id not in eligible_founders
+                or agent_id in excluded_agent_ids
                 or (
                     participant_agent_id is not None
                     and agent_id == participant_agent_id
@@ -619,7 +631,8 @@ class AgentRuntime:
 
     def _workforce_recovery_decisions(
             self, tick: int, existing_decisions: list[dict], *,
-            participant_agent_id: int | None) -> list[dict]:
+            participant_agent_id: int | None,
+            excluded_agent_ids: set[int] | frozenset[int] = frozenset()) -> list[dict]:
         """Advance every eligible legacy firm's labor pipeline without LLM cadence."""
         firms_config = self.config.get("firms", {})
         activation_tick = firms_config.get(
@@ -653,8 +666,11 @@ class AgentRuntime:
             agent_id = int(founder["id"])
             firm_id = int(founder["recovery_firm_id"])
             if (
-                participant_agent_id is not None
-                and agent_id == participant_agent_id
+                agent_id in excluded_agent_ids
+                or (
+                    participant_agent_id is not None
+                    and agent_id == participant_agent_id
+                )
             ):
                 continue
             if str(founder["recovery_sector"] or "").strip().lower() in excluded_sectors:
@@ -767,7 +783,8 @@ class AgentRuntime:
 
     def _workforce_recovery_candidate_decisions(
             self, tick: int, existing_decisions: list[dict], *,
-            participant_agent_id: int | None) -> list[dict]:
+            participant_agent_id: int | None,
+            excluded_agent_ids: set[int] | frozenset[int] = frozenset()) -> list[dict]:
         """Wake unscheduled candidates to answer fair, already-recorded offers."""
         firms_config = self.config.get("firms", {})
         activation_tick = firms_config.get(
@@ -811,6 +828,7 @@ class AgentRuntime:
             firm_id = int(offer["firm_id"])
             if (
                 candidate_id in already_scheduled
+                or candidate_id in excluded_agent_ids
                 or (
                     participant_agent_id is not None
                     and candidate_id == participant_agent_id
@@ -850,7 +868,8 @@ class AgentRuntime:
 
     def _coordinate_workforce_recovery_candidate_acceptances(
             self, tick: int, decisions: list[dict], *,
-            participant_agent_id: int | None) -> None:
+            participant_agent_id: int | None,
+            excluded_agent_ids: set[int] | frozenset[int] = frozenset()) -> None:
         """Make scheduled and recovery candidate acceptances race-free."""
         firms_config = self.config.get("firms", {})
         activation_tick = firms_config.get(
@@ -936,8 +955,11 @@ class AgentRuntime:
                     == str(offer["firm_currency"] or "USD")
                 )
                 if (
-                    participant_agent_id is not None
-                    and candidate_id == participant_agent_id
+                    candidate_id in excluded_agent_ids
+                    or (
+                        participant_agent_id is not None
+                        and candidate_id == participant_agent_id
+                    )
                 ):
                     if valid:
                         participant_jobs.add(int(offer["job_id"]))
@@ -1982,6 +2004,14 @@ class AgentRuntime:
                 minors = {int(row["id"]) for row in self.store.query("SELECT id FROM agents WHERE age<18")}
                 weekly_rows = [dict(row, population_tier="periphery") if int(row["agent_id"]) in minors else row
                                for row in weekly_rows]
+            if int(self.config.get("engine_semantics_version", 1)) >= AGENT_HARNESS_SEMANTICS_VERSION:
+                external_ids = {
+                    int(row["actor_id"]) for row in self.store.query(
+                        "SELECT DISTINCT actor_id FROM external_agent_connections WHERE actor_id IS NOT NULL"
+                    )
+                }
+                if external_ids:
+                    weekly_rows = [row for row in weekly_rows if int(row["agent_id"]) not in external_ids]
             weekly_ids = [
                 int(r["agent_id"]) for r in weekly_rows
                 if not living_world or r["population_tier"] == "core"

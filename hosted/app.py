@@ -91,6 +91,7 @@ _EXTERNAL_AGENT_STATIC_ROUTES = {
     ("GET", "turn"),
     ("POST", "actions"),
     ("GET", "events"),
+    ("GET", "inbox"),
     ("GET", "commons"),
     ("POST", "commons"),
 }

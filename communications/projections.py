@@ -23,10 +23,13 @@ class AgentKnowledgeProjection:
             1, min(20, int(communication.get("prompt_contact_limit", 20))))
         self.policy = CommunicationPolicy(store)
 
-    def build(self, agent_id: int, tick: int) -> dict:
+    def build(
+        self, agent_id: int, tick: int, *, max_delivery_tick: int | None = None,
+    ) -> dict:
         read_context_key = hashlib.sha256(
             f"semantics8:scheduled-deliberation:{agent_id}:{tick}".encode("utf-8")
         ).hexdigest()
+        delivery_ceiling = int(tick) if max_delivery_tick is None else int(max_delivery_tick)
         rows = self.store.query(
             "SELECT d.id AS delivery_id,d.message_id,d.memory_id,d.delivery_tick,d.grant_basis,"
             "m.thread_id,m.sender_agent_id,m.created_tick,m.visibility,t.subject,m.body_text,"
@@ -46,7 +49,7 @@ class AgentKnowledgeProjection:
             "ORDER BY (d.read_tick IS NOT NULL),d.delivery_tick,d.id LIMIT ?",
             (
                 int(agent_id), int(agent_id),
-                int(agent_id), int(tick), int(tick) - self.max_unread_age,
+                int(agent_id), delivery_ceiling, int(tick) - self.max_unread_age,
                 read_context_key, self.max_messages,
             ),
         )

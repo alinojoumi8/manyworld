@@ -112,6 +112,13 @@ class AgentEconomyClient:
         return self._request("GET", "/api/v2/agent/events", params={
             "cursor": cursor, "limit": limit})
 
+    def inbox(self, *, limit: int | None = None,
+              include_directory: bool = True) -> dict[str, Any]:
+        params: dict[str, Any] = {"include_directory": str(bool(include_directory)).lower()}
+        if limit is not None:
+            params["limit"] = int(limit)
+        return self._request("GET", "/api/v2/agent/inbox", params=params)
+
     def commons_read(
         self, *, kind: str = "chronological", community_id: int | None = None,
         limit: int = 30,

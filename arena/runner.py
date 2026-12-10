@@ -67,10 +67,14 @@ def _builtin_policy(name: str) -> Callable[[dict[str, Any]], AgentDecision]:
     def conservative(turn: dict[str, Any]) -> AgentDecision:
         catalog = turn.get("action_catalog") or []
         observations = turn.get("observations") or {}
-        self_obs = observations.get("self") or observations.get("agent") or {}
+        self_obs = observations.get("actor") or observations.get("self") or observations.get("agent") or {}
         banks = observations.get("banks") or []
+        move_entry = next(
+            (item for item in catalog if item.get("type") == "move_deposits" and item.get("enabled", True)),
+            None,
+        )
         my_bank_id = self_obs.get("bank_id")
-        if any(item.get("type") == "move_deposits" for item in catalog) and my_bank_id is not None:
+        if move_entry is not None and my_bank_id is not None and banks:
             my_bank = next((b for b in banks if b.get("id") == my_bank_id), None)
             if my_bank and str(my_bank.get("confidence_signal", "")).lower() in {
                 "strained", "distressed", "critical"
@@ -91,6 +95,29 @@ def _builtin_policy(name: str) -> Callable[[dict[str, Any]], AgentDecision]:
                         action={"type": "move_deposits", "to_bank_id": int(safer["id"])},
                         rationale_summary=f"Moving deposits from bank {my_bank_id} to safer bank {safer['id']}.",
                     )
+        if move_entry is not None:
+            metrics = observations.get("metrics") or {}
+            to_field = next(
+                (f for f in (move_entry.get("fields") or []) if f.get("name") == "to_bank_id"),
+                None,
+            )
+            options = list((to_field or {}).get("options") or [])
+            if options and isinstance(metrics, dict):
+                # Canonical `observe()` reports bank reserve ratios under `metrics`;
+                # move to the highest-reserve advertised destination when any bank is strained.
+                reserve_by_bank = {
+                    int(k.rsplit(":", 1)[-1]): float(v)
+                    for k, v in metrics.items()
+                    if isinstance(k, str) and k.startswith("bank_reserve_ratio:") and k.rsplit(":", 1)[-1].isdigit()
+                }
+                if reserve_by_bank and min(reserve_by_bank.values()) < 0.08:
+                    dest_ids = [int(opt["value"]) for opt in options if opt.get("value") is not None]
+                    best_dest = max(dest_ids, key=lambda bid: reserve_by_bank.get(bid, 0.0), default=None)
+                    if best_dest is not None and reserve_by_bank.get(best_dest, 0.0) >= 0.12:
+                        return AgentDecision(
+                            action={"type": "move_deposits", "to_bank_id": best_dest},
+                            rationale_summary=f"Moving deposits to higher-reserve bank {best_dest}.",
+                        )
         return AgentDecision(action={"type": "do_nothing"}, rationale_summary="Preserving capital.")
 
     def _catalog_exact(
