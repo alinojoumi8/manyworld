@@ -27,6 +27,25 @@ from dotenv import dotenv_values
 
 ROOT = Path(__file__).resolve().parents[1]
 LINUX_GUARDIAN = sys.platform == "linux"
+_HERMES_SAFE_ENV_KEYS = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE",
+    "TMPDIR", "TEMP", "TMP",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE",
+    "VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME",
+    "HERMES_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+    "SYSTEMROOT", "COMSPEC", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT", "WINDIR",
+})
+
+
+def _scrubbed_hermes_env(base_env=None):
+    """Build a minimal subprocess env so unrelated parent API keys never leak to Hermes."""
+    source = os.environ if base_env is None else base_env
+    return {
+        str(key): str(value)
+        for key, value in source.items()
+        if str(key) in _HERMES_SAFE_ENV_KEYS or str(key).startswith("HERMES_")
+    }
 COHORT = [
     ("maya-chen", "Maya Chen", "engineer", "Practical and careful. Seek engineering work and improve useful skills."),
     ("omar-haddad", "Omar Haddad", "small_business", "Entrepreneurial but cost-conscious. Look for unmet needs and viable business opportunities."),
@@ -398,12 +417,13 @@ class CohortOperator:
         session = output / "session.json"
         if session.exists():
             command += ["--resume", read_json(session)["session_id"], "--no-restore-cwd"]
-        env = os.environ.copy()
+        env = _scrubbed_hermes_env()
         # Resolve OAuth through Hermes' profile/global auth store. Never clone
-        # rotating ChatGPT tokens or require an unrelated provider's API key.
+        # rotating ChatGPT tokens or leak unrelated parent provider API keys.
         if model["provider"] == "deepseek":
             key = (dotenv_values(home / ".env").get("DEEPSEEK_API_KEY")
-                   or dotenv_values(self.world_root / ".env").get("DEEPSEEK_API_KEY") or env.get("DEEPSEEK_API_KEY"))
+                   or dotenv_values(self.world_root / ".env").get("DEEPSEEK_API_KEY")
+                   or os.environ.get("DEEPSEEK_API_KEY"))
             if not key:
                 raise RuntimeError("DEEPSEEK_API_KEY is unavailable; no substitute agent will act")
             env["DEEPSEEK_API_KEY"] = key
