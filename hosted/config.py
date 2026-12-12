@@ -378,7 +378,7 @@ def _validate_public_url(value: str) -> None:
     if not parsed.hostname or parsed.username is not None or parsed.password is not None:
         raise ValueError("hosted public_base_url must be an absolute URL without credentials")
     try:
-        parsed.port
+        _ = parsed.port
     except ValueError as exc:
         raise ValueError("hosted public_base_url contains an invalid port") from exc
     if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:

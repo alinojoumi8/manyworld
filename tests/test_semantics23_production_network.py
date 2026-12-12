@@ -1,6 +1,7 @@
 """Known-answer physical production and supplier/capital accounting."""
 import json
 import random
+import sqlite3
 
 import pytest
 
@@ -503,3 +504,34 @@ def test_cross_bank_purchase_uses_existing_settlement_on_reserve_shortfall(store
     assert _buy(e,owners[2],1,2,20,"clearing",1)["idempotent_retry"]
     e.production_network.check_invariants()
     assert e.ledger.reconcile()[0]
+
+
+def test_production_journals_block_replace_into_conflict_rewrites(network):
+    e, owners = network
+    _day(e, 1)
+    bought = _buy(e, owners[2], 1, 2, 20, "immutable-order", 1)
+    assert bought["ok"]
+    order = e.store.query_one("SELECT * FROM supplier_orders WHERE id=?", (bought["order_id"],))
+    with pytest.raises(sqlite3.IntegrityError, match="production network journal is permanent"):
+        e.store.execute(
+            "INSERT OR REPLACE INTO production_sites("
+            "firm_id,product_key,opening_inventory,resource_units,capital_product_key,"
+            "machine_daily_units,machine_lifetime_units) VALUES (1,'forged',99,99,NULL,NULL,NULL)"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="production network journal is permanent"):
+        e.store.execute(
+            "REPLACE INTO supplier_orders("
+            "id,tick,actor_id,request_key,buyer_firm_id,supplier_firm_id,product_key,quantity,"
+            "unit_price_cents,currency_code,buyer_account_id,supplier_account_id,status,reason,transaction_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                order["id"], order["tick"], order["actor_id"], order["request_key"],
+                order["buyer_firm_id"], order["supplier_firm_id"], order["product_key"],
+                order["quantity"] + 1, order["unit_price_cents"], order["currency_code"],
+                order["buyer_account_id"], order["supplier_account_id"],
+                order["status"], order["reason"], order["transaction_id"],
+            ),
+        )
+    assert e.store.scalar("SELECT product_key FROM production_sites WHERE firm_id=1") == "ore"
+    assert e.store.scalar("SELECT quantity FROM supplier_orders WHERE id=?", (order["id"],)) == 2
+    e.production_network.check_invariants()

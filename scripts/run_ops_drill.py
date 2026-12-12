@@ -8,8 +8,13 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import sys
 import time
 from uuid import uuid4
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from scripts.docker_preflight import ensure_ready
 
