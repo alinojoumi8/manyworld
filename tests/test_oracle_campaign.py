@@ -3422,8 +3422,3 @@ def test_oracle_calibration_report_rejects_run_tick_mode(monkeypatch, capsys):
         main()
     assert exc.value.code == 2
     assert "--ticks" in capsys.readouterr().err
-    _expected_replay_tracker,
-    finalize_sqlite_artifact,
-    mark_oracle_campaign_initialized,
-    write_oracle_source_receipt,
-    write_replay_execution_receipt,

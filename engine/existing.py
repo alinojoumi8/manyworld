@@ -43,6 +43,7 @@ def open_existing(value, validate):
     conn.row_factory = sqlite3.Row
     try:
         conn.execute('PRAGMA foreign_keys=ON')
+        conn.execute('PRAGMA recursive_triggers=ON')
         conn.execute('PRAGMA busy_timeout=0')
         conn.execute('PRAGMA query_only=ON')
         validate(conn)

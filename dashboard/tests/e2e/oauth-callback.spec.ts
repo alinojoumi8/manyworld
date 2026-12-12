@@ -1,10 +1,19 @@
 import { expect, test } from "@playwright/test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+
+function resolveTestPython(repoRoot: string): string {
+  if (process.env.AE_TEST_PYTHON) return process.env.AE_TEST_PYTHON;
+  const candidate = process.platform === "win32"
+    ? resolve(repoRoot, ".venv", "Scripts", "python.exe")
+    : resolve(repoRoot, ".venv", "bin", "python");
+  return existsSync(candidate) ? candidate : "python";
+}
 
 test.describe("real browser OAuth callback", () => {
   test.describe.configure({ mode: "serial" });
@@ -17,9 +26,10 @@ test.describe("real browser OAuth callback", () => {
 
   test.beforeAll(async ({ request }) => {
     directory = await mkdtemp(resolve(tmpdir(), "ae-oauth-browser-"));
-    app = spawn(process.env.AE_TEST_PYTHON || "python", [
+    const repoRoot = resolve(process.cwd(), "..");
+    app = spawn(resolveTestPython(repoRoot), [
       "scripts/oauth_browser_fixture.py", "--directory", directory,
-    ], { cwd: resolve(process.cwd(), ".."), stdio: "ignore", windowsHide: true });
+    ], { cwd: repoRoot, stdio: "ignore", windowsHide: true });
     let startupError: Error | undefined;
     app.on("error", error => { startupError = error; });
     await expect.poll(async () => {

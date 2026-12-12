@@ -47,3 +47,20 @@ def test_docker_preflight_exits_on_failure_without_restart(monkeypatch):
     result = docker_preflight.ensure_ready("docker", wait_seconds=0)
     assert result["status"] == "unavailable"
     assert result["desktop_started"] is False
+
+
+def test_run_ops_drill_supports_direct_script_invocation():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, str(repo_root / "scripts" / "run_ops_drill.py"), "--help"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "--output" in proc.stdout

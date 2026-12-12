@@ -99,3 +99,52 @@ def test_v13_action_proposal_hash_normalizes_equivalent_key_spelling(tmp_path):
         finally:
             store.close()
     assert digests[0]==digests[1]
+
+
+def test_recursive_triggers_block_replace_into_immutable_journals(tmp_path):
+    """Store and existing-run connections enforce BEFORE DELETE triggers under REPLACE."""
+    db_path = tmp_path / "immutability.db"
+    store = Store(str(db_path))
+    try:
+        assert store.scalar("PRAGMA recursive_triggers") == 1
+        store.init_run_meta("immutability", 1, {"engine_semantics_version": 23})
+        store.insert(
+            "external_security_audit",
+            id=1,
+            connection_id=None,
+            tick=0,
+            event_kind="audit_seed",
+            outcome="allowed",
+            details_json="{}",
+            created_at="2026-01-01T00:00:00+00:00",
+        )
+        store.commit()
+        # Conflict replacement must trigger BEFORE DELETE and abort instead of rewriting history.
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            store.execute(
+                "INSERT OR REPLACE INTO external_security_audit("
+                "id,connection_id,tick,event_kind,outcome,details_json,created_at) "
+                "VALUES (1,NULL,0,'audit_forged','denied','{}','2026-01-01T00:00:01+00:00')"
+            )
+        assert store.scalar("SELECT event_kind FROM external_security_audit WHERE id=1") == "audit_seed"
+        # Legitimate operational INSERT OR REPLACE on mutable stats table still works.
+        store.execute("INSERT OR REPLACE INTO runtime_tick_stats(tick, wall_ms) VALUES (1, 12.5)")
+        store.execute("INSERT OR REPLACE INTO runtime_tick_stats(tick, wall_ms) VALUES (1, 15.0)")
+        store.commit()
+        assert store.scalar("SELECT wall_ms FROM runtime_tick_stats WHERE tick=1") == 15.0
+    finally:
+        store.close()
+
+    # Re-opening via strict existing_only=True must keep the same recursive-trigger guard.
+    existing = Store(str(db_path), existing_only=True)
+    try:
+        assert existing.scalar("PRAGMA recursive_triggers") == 1
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            existing.execute(
+                "REPLACE INTO external_security_audit("
+                "id,connection_id,tick,event_kind,outcome,details_json,created_at) "
+                "VALUES (1,NULL,0,'audit_forged_again','denied','{}','2026-01-01T00:00:02+00:00')"
+            )
+        assert existing.scalar("SELECT event_kind FROM external_security_audit WHERE id=1") == "audit_seed"
+    finally:
+        existing.close()

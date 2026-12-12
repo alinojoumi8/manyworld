@@ -203,6 +203,7 @@ class Store:
         self.conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         configure_payload_reads(self.conn)
         self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA recursive_triggers = ON")
         self.conn.execute("PRAGMA busy_timeout = 5000")
         try:
             # Compatibility is checked inside initialize_schema before its

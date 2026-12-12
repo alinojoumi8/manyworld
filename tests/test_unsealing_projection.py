@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -416,7 +418,21 @@ def test_unsealing_enforces_lag_unlocks_receipts_and_keeps_view_key_consistent(e
         app.state.operator_workspace.close()
 
 
-def test_unsealing_is_pure_projection_and_preserves_exact_world_hash(tmp_path: Path) -> None:
+def test_unsealing_is_pure_projection_and_preserves_exact_world_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import llm.gateway as llm_gateway
+
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 1, tzinfo=tz or timezone.utc)
+
+    # Freeze gateway wall-clock timestamps across the two independent live runs
+    # so scripted llm_calls.latency_ms does not jitter between 0 ms and 1 ms
+    # under host load while verify_replay keeps checking every column strictly.
+    monkeypatch.setattr(llm_gateway, "datetime", _FixedDateTime)
+
     base_cfg = tiny_profile()
     base_cfg["engine_semantics_version"] = 8
     base_cfg["communications"] = {
